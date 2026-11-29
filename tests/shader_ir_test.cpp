@@ -1623,11 +1623,13 @@ static void test_cfg_cleanup() {
     IrVal x = thread_id(m, 0);
     IrVal c = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
     for (u32 k = 0; k < 4; k++) {
+        // Computed before each guard, so the joins between guards hold arithmetic: it moves up front.
+        IrVal value = ir_binop(m, IR_MUL, x, i32c(k + 3));
         IrBlock then = ir_block(m), join = ir_block(m);
         ir_cbr(m, c, then, join);
         ir_seal(m, then);
         ir_set_block(m, then);
-        ir_store(m, mem, i32c(k), ir_binop(m, IR_ADD, x, i32c(k)));
+        ir_store(m, mem, i32c(k), value);
         ir_br(m, join);
         ir_seal(m, join);
         ir_set_block(m, join);
@@ -1659,7 +1661,7 @@ static void test_cfg_cleanup() {
         bool inside = input < 8;
         CHECK(!st.failed && n == (inside ? 5u : 1u));
         for (u32 k = 0; inside && k < 4 && k < n; k++)
-            CHECK(st.stores[k][0] == k && st.stores[k][1] == input + k);
+            CHECK(st.stores[k][0] == k && st.stores[k][1] == input * (k + 3));
         CHECK(n && st.stores[n - 1][0] == 10 && st.stores[n - 1][1] == 2);
     }
 

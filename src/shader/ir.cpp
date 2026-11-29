@@ -2778,14 +2778,15 @@ static void add_pred_like(IrModule* m, IrBlock b, IrBlock pred, u32 like) {
 
 // Whether condition `c` is decided on the edge from `p` into `into`: 1 true, 0 false, -1 unknown. It is
 // when `p` branches on `c`, or when `p` is reached only through a chain of unconditional branches from a
-// block that branches on `c`.
-static int known_on_edge(const IrModule* m, IrBlock p, IrBlock into, IrVal c) {
+// block that branches on `c`. `*decider` gets the block that branches on `c`.
+static int known_on_edge(const IrModule* m, IrBlock p, IrBlock into, IrVal c, IrBlock* decider) {
     for (u32 steps = 0; steps < 16; steps++) {
         const Inst& t = terminator_of(m, p);
         if (t.opcode == IR_OP_CBR) {
             IrBlock a = m->operands.data[t.blocks], b = m->operands.data[t.blocks + 1];
             if (resolve(m, m->operands.data[t.args]) != c || a == b)
                 return -1;
+            *decider = p;
             return a == into ? 1 : 0;
         }
         const Block& pb = m->blocks.data[p];
@@ -2800,19 +2801,43 @@ static int known_on_edge(const IrModule* m, IrBlock p, IrBlock into, IrVal c) {
     return -1;
 }
 
-// Skips blocks that hold nothing but a branch on a condition their predecessors decide: such a predecessor
-// branches straight to the target the condition picks. Loop headers stay (redirecting their back edges
-// could make loops with two entries); every other block J keeps the graph reducible, and the target's
-// phis take for the new edge what they took from J, which J (holding no instructions) passes on from its
-// dominators, which dominate J's predecessors too.
+// An instruction that may run where (and in lanes where) it did not before: plain arithmetic but division
+// (undefined by zero), and invariant buffer reads (out of bounds they read zero). Other dx.op calls stay:
+// wave operations and derivatives see the lanes that run them. Array loads stay too (an index that is
+// only in bounds under the branch is undefined behaviour elsewhere).
+static bool can_speculate(const Inst& in) {
+    switch (in.opcode) {
+    case IR_OP_BINOP:
+        return in.sub != IR_UDIV && in.sub != IR_SDIV && in.sub != IR_UREM && in.sub != IR_SREM &&
+               in.sub != IR_FDIV && in.sub != IR_FREM;
+    case IR_OP_ICMP:
+    case IR_OP_FCMP:
+    case IR_OP_SELECT:
+    case IR_OP_CAST:
+    case IR_OP_EXTRACT:
+        return true;
+    case IR_OP_DXOP:
+        return (in.flags & INST_INVARIANT) != 0;
+    default:
+        return false;
+    }
+}
+
+// Skips blocks J that branch on a condition their predecessors decide: such a predecessor branches straight
+// to the target the condition picks, and the target's phis take for the new edge what they took from J.
+// A J with instructions before its branch is skipped only when every predecessor is decided by one block
+// D, which then dominates J: J's instructions (pure ones only) move to the end of D, where their operands
+// (defined in dominators of J, which D's direct edge to J makes dominators of D) are available and which
+// dominates all their uses. Loop headers stay (redirecting their back edges could make loops with two
+// entries); for every other J the graph stays reducible.
 static bool thread_known_branches(IrModule* m) {
     const Dominators& d = m->dom;
     bool changed = false;
     for (IrBlock j = 1; j < m->blocks.count; j++) {
         Block& jb = m->blocks[j];
-        if (jb.removed || jb.phis.count || jb.body.count != 1 || d.rpo_index[j] == ~0u)
+        if (jb.removed || jb.phis.count || !jb.body.count || d.rpo_index[j] == ~0u)
             continue;
-        const Inst& t = m->insts[jb.body[0]];
+        const Inst& t = m->insts[jb.body.last()];
         if (t.opcode != IR_OP_CBR)
             continue;
         IrVal c = resolve(m, m->operands[t.args]);
@@ -2824,9 +2849,46 @@ static bool thread_known_branches(IrModule* m) {
             header = dominates(d, j, m->operands[jb.preds + p]);
         if (header)
             continue;
+        // Instructions to move: then every edge must be decided, by one block.
+        bool moves = false, movable = true;
+        for (u32 i = 0; i + 1 < jb.body.count && movable; i++) {
+            const Inst& in = m->insts[jb.body[i]];
+            if (in.flags & INST_DEAD)
+                continue;
+            moves = true;
+            movable = can_speculate(in);
+        }
+        if (!movable)
+            continue;
+        if (moves) {
+            IrBlock decider = IR_NO_BLOCK;
+            bool all = jb.pred_count > 0;
+            for (u32 i = 0; i < jb.pred_count && all; i++) {
+                IrBlock p = m->operands[jb.preds + i], by = IR_NO_BLOCK;
+                int known = known_on_edge(m, p, j, c, &by);
+                all = known >= 0 && (decider == IR_NO_BLOCK || by == decider) &&
+                      find_pred(m, known ? x : y, p) == ~0u;
+                decider = by;
+            }
+            if (!all || decider == j)
+                continue;
+            // Before the decider's branch, in order.
+            Block& db = m->blocks[decider];
+            u32 branch = db.body.pop();
+            for (u32 i = 0; i + 1 < jb.body.count; i++) {
+                Inst& in = m->insts[jb.body[i]];
+                if (in.flags & INST_DEAD)
+                    continue;
+                in.block = decider;
+                db.body.push(jb.body[i]);
+            }
+            db.body.push(branch);
+            jb.body[0] = jb.body.last();
+            jb.body.count = 1;
+        }
         for (u32 i = 0; i < m->blocks[j].pred_count;) {
-            IrBlock p = m->operands[m->blocks[j].preds + i];
-            int known = known_on_edge(m, p, j, c);
+            IrBlock p = m->operands[m->blocks[j].preds + i], by;
+            int known = known_on_edge(m, p, j, c, &by);
             IrBlock target = known == 1 ? x : y;
             if (known < 0 || find_pred(m, target, p) != ~0u) {
                 i++;
