@@ -662,6 +662,51 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
     }
 }
 
+// Parameter exports and pixel shader attributes are numbered by register, system values left out; pixel
+// shader inputs the code never reads (`used_only`) get no attribute.
+static u32 register_rank(const ContainerInput* list, u32 count, u8 reg, bool used_only) {
+    bool below[256] = {};
+    u32 rank = 0;
+    for (u32 i = 0; i < count; i++)
+        if (list[i].reg < reg && !below[list[i].reg] && (!used_only || list[i].used)) {
+            below[list[i].reg] = true;
+            rank++;
+        }
+    return rank;
+}
+
+// The console runtime links container pipelines by semantic: a pixel shader input reads the export of the
+// vertex shader output with its semantic. Links translation can't express (a semantic the vertex shader
+// doesn't output, values at other components, two attributes from one export) leave attribute i reading
+// export i.
+static void link_pixel_inputs(const ConsoleContainerShader& vs, const ConsoleContainerShader& ps,
+                              ShaderInfo* info) {
+    u8 link[32] = {};
+    u32 used = 0;
+    bool moved = false;
+    for (u32 k = 0; k < ps.input_count; k++) {
+        const ContainerInput& in = ps.inputs[k];
+        if (!in.used)
+            continue;
+        const ContainerInput* out = nullptr;
+        for (u32 j = 0; j < vs.output_count && !out; j++)
+            if (vs.outputs[j].semantic_index == in.semantic_index &&
+                _stricmp(vs.outputs[j].semantic, in.semantic) == 0)
+                out = &vs.outputs[j];
+        if (!out || (in.mask & (0u - in.mask)) != (out->mask & (0u - out->mask)))
+            return;
+        u32 attr = register_rank(ps.inputs, ps.input_count, in.reg, true);
+        u32 param = register_rank(vs.outputs, vs.output_count, out->reg, false);
+        if (attr >= 32 || param >= 32 || (link[attr] ? link[attr] != param + 1 : (used >> param) & 1))
+            return;
+        used |= 1u << param;
+        link[attr] = (u8)(param + 1);
+        moved |= attr != param;
+    }
+    if (moved)
+        memcpy(info->ps_input_param, link, sizeof(link));
+}
+
 // Programs from the stream's shader containers.
 static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
     const ConsoleRootSignature* rs = pso->root_signature;
@@ -681,19 +726,22 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
     memcpy(info.elements, pso->fixed.elements, sizeof(info.elements));
     fetch_layout(sp.layout, vs, &info);
     pso->programs[0] = shader_program_get(vs.code, vs.code_size, info);
-    console_container_close(&vs);
     if (sp.ps.pShaderBytecode && sp.ps.BytecodeLength) {
-        if (!console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why))
+        if (!console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why)) {
+            console_container_close(&vs);
             return false;
+        }
         memset(&info, 0, sizeof(info));
         info.stage = SHADER_PIXEL;
         console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
         info.user_sgprs = ps.user_sgprs;
         info.ps_input_addr = ps.ps_input_addr;
         info.ps_color_format = ps.ps_color_format;
+        link_pixel_inputs(vs, ps, &info);
         pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
         console_container_close(&ps);
     }
+    console_container_close(&vs);
     return pso->programs[0] != nullptr;
 }
 
