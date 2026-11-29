@@ -21,18 +21,6 @@ Runs console x64 binaries natively on Windows by reimplementing the console plat
 
 ---
 
-## Status
-
-| Subsystem | Status | Notes |
-|---|:---:|---|
-| Loader, Memory & CPU Compat | **Working** | PE mapping, 64 KiB aliased page frames, AMD instruction fallbacks |
-| D3D12 & Texture Layouts | **Partial** | Core command list, shared render target tiles, and Series X\|S detiling implemented |
-| Shader Recompiler | **Partial** | RDNA2 → HLSL → DXIL with persistent disk cache |
-| FidelityFX | **Partial** | Bridges console FSR 3 calls to the desktop FidelityFX SDK |
-| DirectStorage & Audio | **Partial** | zlib/BCPack decompression, XMA/Opus decoding, and DSP (no SHAPE yet) |
-| Game Runtime | **Partial** | Core services implemented; missing methods log and return `E_NOTIMPL` |
-| Mesh Shading & Ray Tracing | **Not started** | Stubbed / skipped |
-
 ## Building
 
 ### Prerequisites
