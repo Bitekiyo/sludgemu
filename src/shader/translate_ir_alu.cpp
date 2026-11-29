@@ -1,0 +1,2057 @@
+// Console shader translation to the IR: scalar and vector ALU instructions, mirroring translate_alu.cpp op
+// for op. The IR front end runs programs with exact lanes only (compute), so the HLSL emitter's paths for
+// graphics (masks read across a desktop wave of unknown size) have no counterpart here. HLSL intrinsics
+// and helper functions become the IR DXC makes of them (intrinsics as dx.op calls, the helpers' bodies in
+// line), so both paths compute the same.
+
+#include <string.h>
+
+#include "shader/translate_ir_internal.h"
+
+// --- helpers -----------------------------------------------------------------------------------------
+
+static IrVal src(IrTranslator& x, const RdnaInst& in, u32 i, u32 part = 0) {
+    return ti_src_u32(x, in, i, TYPE_32, part);
+}
+
+// The destination register's old value, which accumulating and half-writing instructions read (the lane
+// analysis must know: see lane_write_replaces).
+static IrVal dst_value(IrTranslator& x, const RdnaInst& in) {
+    if (lane_write_replaces(x.t, in))
+        x.t.lane_check_failed = true;
+    return ti_vgpr_data(x, in.dst[0].reg);
+}
+
+static IrVal src64(IrTranslator& x, const RdnaInst& in, u32 i) {
+    return x.wide(src(x, in, i, 0), src(x, in, i, 1));
+}
+
+static bool is_exec_dword(u32 reg) {
+    reg &= 127;
+    return reg == SRC_EXEC_LO || reg == SRC_EXEC_HI;
+}
+
+static bool writes_exec_dword(const RdnaOperand& d) {
+    if (d.kind != OPND_SPECIAL)
+        return false;
+    for (u32 k = 0; k < (d.count ? d.count : 1u); k++)
+        if (is_exec_dword(d.reg + k))
+            return true;
+    return false;
+}
+
+static void write64(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
+    ti_write_sgpr(x, dst, 0, x.trunc(value));
+    ti_write_sgpr(x, dst, 1, x.hi32(value));
+}
+
+// A 64-bit result and SCC = (result != 0), from the value (data written to EXEC becomes the mask form,
+// which SCC must not be read back from). The HLSL emitter reads SCC back from the destination registers
+// where it isn't EXEC, which is the same but for a null destination.
+static void write64_scc(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
+    write64(x, dst, value);
+    ti_set_scc(x, x.nonzero(value));
+}
+
+static IrVal logic(IrTranslator& x, RdnaOp op, IrVal a, IrVal b) {
+    switch (op) {
+    case OP_S_AND_B32:
+    case OP_S_AND_B64:
+        return x.band(a, b);
+    case OP_S_OR_B32:
+    case OP_S_OR_B64:
+        return x.bor(a, b);
+    case OP_S_XOR_B32:
+    case OP_S_XOR_B64:
+        return x.bxor(a, b);
+    case OP_S_ANDN2_B32:
+    case OP_S_ANDN2_B64:
+        return x.band(a, x.bnot(b));
+    case OP_S_ORN2_B32:
+    case OP_S_ORN2_B64:
+        return x.bor(a, x.bnot(b));
+    case OP_S_NAND_B32:
+    case OP_S_NAND_B64:
+        return x.bnot(x.band(a, b));
+    case OP_S_NOR_B32:
+    case OP_S_NOR_B64:
+        return x.bnot(x.bor(a, b));
+    case OP_S_XNOR_B32:
+    case OP_S_XNOR_B64:
+        return x.bnot(x.bxor(a, b));
+    default:
+        return x.k(0);
+    }
+}
+
+// Whether a scalar source holds a mask (constants are data).
+static bool source_is_mask(IrTranslator& x, const RdnaInst& in, u32 i, u32 part = 0) {
+    const RdnaOperand& o = in.src[i];
+    if (o.kind == OPND_SGPR || (o.kind == OPND_SPECIAL && o.reg < 128 && o.reg != SRC_NULL))
+        return ti_sgpr_is_mask(x, o.reg + part);
+    return false;
+}
+
+// The new EXEC of a SAVEEXEC or WREXEC operation from source `s` and EXEC `e` (one dword).
+static IrVal saveexec_value(IrTranslator& x, RdnaOp op, IrVal s, IrVal e, bool* wrexec) {
+    *wrexec = false;
+    switch (op) {
+    case OP_S_AND_SAVEEXEC_B64:
+    case OP_S_AND_SAVEEXEC_B32:
+        return x.band(s, e);
+    case OP_S_OR_SAVEEXEC_B64:
+    case OP_S_OR_SAVEEXEC_B32:
+        return x.bor(s, e);
+    case OP_S_XOR_SAVEEXEC_B64:
+    case OP_S_XOR_SAVEEXEC_B32:
+        return x.bxor(s, e);
+    case OP_S_ANDN2_SAVEEXEC_B64:
+    case OP_S_ANDN2_SAVEEXEC_B32:
+        return x.band(s, x.bnot(e));
+    case OP_S_ORN2_SAVEEXEC_B64:
+    case OP_S_ORN2_SAVEEXEC_B32:
+        return x.bor(s, x.bnot(e));
+    case OP_S_NAND_SAVEEXEC_B64:
+    case OP_S_NAND_SAVEEXEC_B32:
+        return x.bnot(x.band(s, e));
+    case OP_S_NOR_SAVEEXEC_B64:
+    case OP_S_NOR_SAVEEXEC_B32:
+        return x.bnot(x.bor(s, e));
+    case OP_S_XNOR_SAVEEXEC_B64:
+    case OP_S_XNOR_SAVEEXEC_B32:
+        return x.bnot(x.bxor(s, e));
+    case OP_S_ANDN1_SAVEEXEC_B64:
+    case OP_S_ANDN1_SAVEEXEC_B32:
+        return x.band(x.bnot(s), e);
+    case OP_S_ORN1_SAVEEXEC_B64:
+    case OP_S_ORN1_SAVEEXEC_B32:
+        return x.bor(x.bnot(s), e);
+    case OP_S_ANDN1_WREXEC_B64:
+    case OP_S_ANDN1_WREXEC_B32:
+        *wrexec = true;
+        return x.band(x.bnot(s), e);
+    case OP_S_ANDN2_WREXEC_B64:
+    case OP_S_ANDN2_WREXEC_B32:
+        *wrexec = true;
+        return x.band(s, x.bnot(e));
+    default:
+        return IR_NONE;
+    }
+}
+
+// SCC of a mask result (one or two dwords): any lane set. A wave operation: only where SCC is read.
+static void set_mask_scc(IrTranslator& x, IrVal lo, IrVal hi) {
+    if (!ti_scc_needed(x))
+        return;
+    IrVal any = x.ne(lo, x.k(0));
+    if (hi && x.t.lanes == 2)
+        any = x.lor(any, x.ne(hi, x.k(0)));
+    ti_set_scc(x, ti_wave_any(x, any));
+}
+
+// Two lanes per thread: EXEC dword by dword, each in its half.
+static bool emit_saveexec_halves(IrTranslator& x, const RdnaInst& in) {
+    if (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32) {
+        translator_fail(x.t, "%s in a wave64 program at 0x%x", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    bool wrexec = false;
+    IrVal old0 = ti_sgpr(x, SRC_EXEC_LO), old1 = ti_sgpr(x, SRC_EXEC_HI);
+    IrVal n0 = saveexec_value(x, in.op, ti_mask_operand(x, in, 0, 0), old0, &wrexec);
+    IrVal n1 = saveexec_value(x, in.op, ti_mask_operand(x, in, 0, 1), old1, &wrexec);
+    if (!n0 || !n1) {
+        translator_fail(x.t, "unsupported %s", rdna_op_name(in.op));
+        return false;
+    }
+    ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], n0);
+    ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], n1);
+    ti_write_sgpr(x, in.dst[0], 0, wrexec ? n0 : old0);
+    ti_write_sgpr(x, in.dst[0], 1, wrexec ? n1 : old1);
+    set_mask_scc(x, ti_sgpr(x, SRC_EXEC_LO), ti_sgpr(x, SRC_EXEC_HI));
+    return true;
+}
+
+// The SAVEEXEC and WREXEC families: SAVEEXEC writes the old EXEC to dst, WREXEC writes the new EXEC.
+static bool emit_saveexec(IrTranslator& x, const RdnaInst& in) {
+    if (x.t.lanes == 2)
+        return emit_saveexec_halves(x, in);
+    bool wrexec = false;
+    IrVal old = ti_sgpr(x, SRC_EXEC_LO);
+    IrVal value = saveexec_value(x, in.op, ti_mask_operand(x, in, 0, 0), old, &wrexec);
+    if (!value) {
+        translator_fail(x.t, "unsupported %s", rdna_op_name(in.op));
+        return false;
+    }
+    ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], value);
+    ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], value);
+    ti_write_sgpr(x, in.dst[0], 0, wrexec ? value : old);
+    if (!x.t.wave32)
+        ti_write_sgpr(x, in.dst[0], 1, wrexec ? value : old);
+    set_mask_scc(x, ti_sgpr(x, SRC_EXEC_LO), IR_NONE);
+    return true;
+}
+
+// A moved scalar dword. It keeps its form (mask or data, the tags follow), except into EXEC, which only
+// holds masks.
+static IrVal moved(IrTranslator& x, const RdnaInst& in, u32 part) {
+    if (is_exec_dword(in.dst[0].reg + part) && in.dst[0].kind == OPND_SPECIAL)
+        return ti_mask_operand(x, in, 0, part);
+    return ti_raw_operand(x, in, 0, part);
+}
+
+// A conditional move's dword: both outcomes must have one form.
+static IrVal moved_if(IrTranslator& x, const RdnaInst& in, u32 part) {
+    if (!(in.dst[0].kind == OPND_SPECIAL && is_exec_dword(in.dst[0].reg + part)) &&
+        ti_sgpr_is_mask(x, in.dst[0].reg + part) != source_is_mask(x, in, 0, part)) {
+        translator_fail(x.t, "%s at 0x%x moves a lane mask over data or back", rdna_op_name(in.op),
+                        in.offset);
+        return x.k(0);
+    }
+    return moved(x, in, part);
+}
+
+// `if (scc) s<reg> = value;` (the conditional moves write the register directly, as their HLSL does).
+static void write_if_scc(IrTranslator& x, u32 reg, IrVal value) {
+    IrVar var = x.sgpr_var[reg & 127];
+    ir_var_write(x.m, var, x.sel(ti_scc(x), value, ir_var_read(x.m, var)));
+}
+
+// Whether a bitwise operation works on masks: it does if a source is one, or it writes EXEC; data sources
+// are then converted to masks (bitwise operations work on either form alike).
+static bool bitwise_on_masks(IrTranslator& x, const RdnaInst& in) {
+    if (writes_exec_dword(in.dst[0]))
+        return true;
+    for (u32 i = 0; i < in.num_src; i++)
+        if (source_is_mask(x, in, i))
+            return true;
+    return false;
+}
+
+// HLSL helpers of the translated programs (k_preamble in translate_emit.cpp), in line.
+
+// bfe_u32(v, o, w): o &= 31; w &= 31; w == 0 ? 0 : (v >> o) & ((1 << w) - 1)
+static IrVal bfe_u32(IrTranslator& x, IrVal v, IrVal o, IrVal w) {
+    o = x.band(o, x.k(31));
+    w = x.band(w, x.k(31));
+    IrVal field = x.band(x.lshr(v, o), x.sub(x.shl(x.k(1), w), x.k(1)));
+    return x.sel(x.eq(w, x.k(0)), x.k(0), field);
+}
+
+// bfe_i32(v, o, w): o &= 31; w &= 31; w == 0 ? 0 : (int)(v << (32 - o - w)) >> (32 - w)
+static IrVal bfe_i32(IrTranslator& x, IrVal v, IrVal o, IrVal w) {
+    o = x.band(o, x.k(31));
+    w = x.band(w, x.k(31));
+    IrVal field = x.ashr(x.shl(v, x.sub(x.sub(x.k(32), o), w)), x.sub(x.k(32), w));
+    return x.sel(x.eq(w, x.k(0)), x.k(0), field);
+}
+
+static IrVal firstbitlow(IrTranslator& x, IrVal v) {
+    return x.dx(DXOP_FirstbitLo, IR_I32, v);
+}
+
+// ffbh_u32 (v == 0 ? ~0 : 31 - firstbithigh(v)) is FirstbitHi itself (it counts from the top, ~0 for 0).
+static IrVal ffbh_u32(IrTranslator& x, IrVal v) {
+    return x.dx(DXOP_FirstbitHi, IR_I32, v);
+}
+
+// ffbh_i32 likewise is FirstbitSHi.
+static IrVal ffbh_i32(IrTranslator& x, IrVal v) {
+    return x.dx(DXOP_FirstbitSHi, IR_I32, v);
+}
+
+static IrVal countbits(IrTranslator& x, IrVal v) {
+    return x.dx(DXOP_Countbits, IR_I32, v);
+}
+
+static IrVal iabs(IrTranslator& x, IrVal v) {
+    return x.imax(v, x.sub(x.k(0), v)); // abs(int) as DXC lowers it
+}
+
+// lo ? f(lo) : hi ? 32 + f(hi) : ~0, of a 64-bit operand's dwords.
+static IrVal bit64(IrTranslator& x, IrVal first, IrVal second, IrVal f_first, IrVal f_second) {
+    IrVal none = x.k(0xFFFFFFFFu);
+    return x.sel(x.nonzero(first), f_first, x.sel(x.nonzero(second), x.add(x.k(32), f_second), none));
+}
+
+// Each bit of the low or high 16 bits of `v` twice (s_bitreplicate_b64_b32, which widens wave32 masks):
+// the bits spread out by halving shifts, the same as the HLSL's loop.
+static IrVal replicate16(IrTranslator& x, IrVal v) {
+    static const u32 k_masks[4] = {0x00FF00FFu, 0x0F0F0F0Fu, 0x33333333u, 0x55555555u};
+    IrVal r = x.band(v, x.k(0xFFFFu));
+    for (u32 i = 0; i < 4; i++)
+        r = x.band(x.bor(r, x.shli(r, 8u >> i)), x.k(k_masks[i]));
+    return x.bor(r, x.shli(r, 1u));
+}
+
+// --- scalar ------------------------------------------------------------------------------------------
+
+static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in);
+
+static bool emit_scalar(IrTranslator& x, const RdnaInst& in) {
+    // Results that are data (anything but moves, bitwise operations and selects, which handle masks
+    // themselves) are converted where written to EXEC.
+    bool forms = false;
+    switch (in.op) {
+    case OP_S_MOV_B32:
+    case OP_S_MOV_B64:
+    case OP_S_CMOV_B32:
+    case OP_S_CMOV_B64:
+    case OP_S_NOT_B32:
+    case OP_S_NOT_B64:
+    case OP_S_WQM_B32:
+    case OP_S_WQM_B64:
+    case OP_S_CSELECT_B32:
+    case OP_S_CSELECT_B64:
+        forms = true;
+        break;
+    default:
+        forms = (in.op >= OP_S_AND_B32 && in.op <= OP_S_XNOR_B64) ||
+                (in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_XNOR_SAVEEXEC_B64) ||
+                (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32) ||
+                (in.op >= OP_S_ANDN1_SAVEEXEC_B64 && in.op <= OP_S_ANDN2_WREXEC_B64);
+        break;
+    }
+    x.t.exec_bits = !forms;
+    bool ok = emit_scalar_op(x, in);
+    x.t.exec_bits = false;
+    return ok;
+}
+
+static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    const RdnaOperand& d = in.dst[0];
+    IrVal r = IR_NONE; // the cases that break out compute r, written to d (and maybe SCC)
+    switch (in.op) {
+    case OP_S_MOV_B32:
+        ti_write_sgpr(x, d, 0, moved(x, in, 0));
+        return true;
+    case OP_S_MOV_B64: {
+        IrVal lo = moved(x, in, 0), hi = moved(x, in, 1);
+        ti_write_sgpr(x, d, 0, lo);
+        ti_write_sgpr(x, d, 1, hi);
+        return true;
+    }
+    case OP_S_CMOV_B32:
+        write_if_scc(x, d.reg, moved_if(x, in, 0));
+        return true;
+    case OP_S_CMOV_B64: {
+        IrVal lo = moved_if(x, in, 0), hi = moved_if(x, in, 1);
+        write_if_scc(x, d.reg, lo);
+        write_if_scc(x, d.reg + 1, hi);
+        return true;
+    }
+    case OP_S_MOVK_I32:
+        ti_write_sgpr(x, d, 0, x.k((u32)in.simm16));
+        return true;
+    case OP_S_CMOVK_I32: {
+        IrVal k = x.k((u32)in.simm16);
+        bool exec = d.kind == OPND_SPECIAL && is_exec_dword(d.reg);
+        // Into a mask, the register would hold data on one outcome and the mask form on the other.
+        if (!exec && ti_sgpr_is_mask(x, d.reg)) {
+            translator_fail(t, "%s at 0x%x moves data over a lane mask", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        if (t.exec_bits && exec)
+            k = ti_lane_mask(x, k);
+        write_if_scc(x, d.reg, k);
+        return true;
+    }
+    case OP_S_NOT_B32:
+    case OP_S_NOT_B64: {
+        IrVal v[2] = {IR_NONE, IR_NONE};
+        if (bitwise_on_masks(x, in)) {
+            for (u32 i = 0; i < d.count && i < 2; i++)
+                v[i] = x.bnot(ti_mask_operand(x, in, 0, i));
+            for (u32 i = 0; i < d.count && i < 2; i++)
+                ti_write_sgpr(x, d, i, v[i]);
+            set_mask_scc(x, ti_sgpr(x, d.reg), d.count == 2 ? ti_sgpr(x, d.reg + 1) : IR_NONE);
+            return true;
+        }
+        for (u32 i = 0; i < d.count && i < 2; i++)
+            v[i] = x.bnot(src(x, in, 0, i));
+        for (u32 i = 0; i < d.count && i < 2; i++)
+            ti_write_sgpr(x, d, i, v[i]);
+        ti_set_scc(x, x.ne(ti_sgpr(x, d.reg), x.k(0)));
+        return true;
+    }
+    case OP_S_WQM_B32:
+    case OP_S_WQM_B64:
+        // quad_any: a lane is on if any lane of its quad is (QuadReadAcross* of every quad member).
+        for (u32 i = 0; i < d.count && i < 2; i++) {
+            IrVal q = x.bool32(x.ne(ti_mask_operand(x, in, 0, i), x.k(0)));
+            IrVal across =
+                x.bor(x.bor(x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)), x.dx(DXOP_QuadOp, IR_I32, q, x.k(1))),
+                      x.dx(DXOP_QuadOp, IR_I32, q, x.k(2)));
+            ti_write_sgpr(x, d, i, x.mask_of(x.nonzero(x.bor(q, across))));
+        }
+        set_mask_scc(x, ti_sgpr(x, d.reg), d.count == 2 ? ti_sgpr(x, d.reg + 1) : IR_NONE);
+        return true;
+    case OP_S_AND_B32:
+    case OP_S_OR_B32:
+    case OP_S_XOR_B32:
+    case OP_S_ANDN2_B32:
+    case OP_S_ORN2_B32:
+    case OP_S_NAND_B32:
+    case OP_S_NOR_B32:
+    case OP_S_XNOR_B32:
+    case OP_S_AND_B64:
+    case OP_S_OR_B64:
+    case OP_S_XOR_B64:
+    case OP_S_ANDN2_B64:
+    case OP_S_ORN2_B64:
+    case OP_S_NAND_B64:
+    case OP_S_NOR_B64:
+    case OP_S_XNOR_B64: {
+        bool masks = bitwise_on_masks(x, in);
+        IrVal v[2] = {IR_NONE, IR_NONE};
+        for (u32 i = 0; i < d.count && i < 2; i++)
+            v[i] = masks ? logic(x, in.op, ti_mask_operand(x, in, 0, i), ti_mask_operand(x, in, 1, i))
+                         : logic(x, in.op, src(x, in, 0, i), src(x, in, 1, i));
+        for (u32 i = 0; i < d.count && i < 2; i++)
+            ti_write_sgpr(x, d, i, v[i]);
+        if (masks)
+            set_mask_scc(x, v[0], d.count == 2 ? v[1] : IR_NONE);
+        else
+            ti_set_scc(x, x.nonzero(d.count == 2 ? x.bor(v[0], v[1]) : v[0]));
+        return true;
+    }
+    case OP_S_CSELECT_B32:
+    case OP_S_CSELECT_B64: {
+        bool masks = bitwise_on_masks(x, in);
+        IrVal scc = ti_scc(x);
+        IrVal v[2] = {IR_NONE, IR_NONE};
+        for (u32 i = 0; i < d.count && i < 2; i++)
+            v[i] = x.sel(scc, masks ? ti_mask_operand(x, in, 0, i) : src(x, in, 0, i),
+                         masks ? ti_mask_operand(x, in, 1, i) : src(x, in, 1, i));
+        for (u32 i = 0; i < d.count && i < 2; i++)
+            ti_write_sgpr(x, d, i, v[i]);
+        return true;
+    }
+    case OP_S_ADD_U32: {
+        IrVal a = src(x, in, 0), b = src(x, in, 1);
+        r = x.add(a, b);
+        ti_set_scc(x, x.icmp(IR_ICMP_ULT, r, a));
+        break;
+    }
+    case OP_S_SUB_U32: {
+        IrVal a = src(x, in, 0), b = src(x, in, 1);
+        r = x.sub(a, b);
+        ti_set_scc(x, x.icmp(IR_ICMP_UGT, b, a));
+        break;
+    }
+    case OP_S_ADDC_U32: {
+        IrVal a = src(x, in, 0), b = src(x, in, 1), c = x.bool32(ti_scc(x));
+        r = x.add(x.add(a, b), c);
+        ti_set_scc(x, x.lor(x.icmp(IR_ICMP_ULT, r, a), x.land(x.nonzero(c), x.eq(r, a))));
+        break;
+    }
+    case OP_S_SUBB_U32: {
+        IrVal a = src(x, in, 0), b = src(x, in, 1), c = x.bool32(ti_scc(x));
+        r = x.sub(x.sub(a, b), c);
+        ti_set_scc(x, x.icmp(IR_ICMP_UGT, x.add(x.zext(b, IR_I64), x.zext(c, IR_I64)), x.zext(a, IR_I64)));
+        break;
+    }
+    case OP_S_ADD_I32:
+    case OP_S_ADDK_I32: {
+        IrVal a = in.op == OP_S_ADDK_I32 ? ti_sgpr_data(x, d.reg) : src(x, in, 0);
+        IrVal b = in.op == OP_S_ADDK_I32 ? x.k((u32)in.simm16) : src(x, in, 1);
+        r = x.add(a, b);
+        // Signed overflow: the operands agree in sign and the result doesn't.
+        ti_set_scc(x, x.nonzero(x.lshri(x.band(x.bnot(x.bxor(a, b)), x.bxor(a, r)), 31u)));
+        break;
+    }
+    case OP_S_SUB_I32: {
+        IrVal a = src(x, in, 0), b = src(x, in, 1);
+        r = x.sub(a, b);
+        ti_set_scc(x, x.nonzero(x.lshri(x.band(x.bxor(a, b), x.bxor(a, r)), 31u)));
+        break;
+    }
+    case OP_S_MULK_I32:
+        r = x.mul(ti_sgpr_data(x, d.reg), x.k((u32)in.simm16));
+        break;
+    case OP_S_MIN_I32:
+    case OP_S_MAX_I32:
+    case OP_S_MIN_U32:
+    case OP_S_MAX_U32: {
+        bool is_signed = in.op == OP_S_MIN_I32 || in.op == OP_S_MAX_I32;
+        bool is_min = in.op == OP_S_MIN_I32 || in.op == OP_S_MIN_U32;
+        IrVal a = src(x, in, 0), b = src(x, in, 1);
+        IrPred p = is_signed ? (is_min ? IR_ICMP_SLT : IR_ICMP_SGT) : (is_min ? IR_ICMP_ULT : IR_ICMP_UGT);
+        IrVal c = x.icmp(p, a, b);
+        ti_set_scc(x, c);
+        r = x.sel(c, a, b);
+        break;
+    }
+    case OP_S_ABSDIFF_I32:
+        r = iabs(x, x.sub(src(x, in, 0), src(x, in, 1)));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_LSHL_B32:
+        r = x.shl(src(x, in, 0), src(x, in, 1));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_LSHR_B32:
+        r = x.lshr(src(x, in, 0), src(x, in, 1));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_ASHR_I32:
+        r = x.ashr(src(x, in, 0), src(x, in, 1));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_LSHL1_ADD_U32:
+    case OP_S_LSHL2_ADD_U32:
+    case OP_S_LSHL3_ADD_U32:
+    case OP_S_LSHL4_ADD_U32: {
+        u32 shift = (u32)(in.op - OP_S_LSHL1_ADD_U32) + 1;
+        IrVal w = x.add(x.shl(x.zext(src(x, in, 0), IR_I64), x.k64(shift)), x.zext(src(x, in, 1), IR_I64));
+        r = x.trunc(w);
+        ti_set_scc(x, x.nonzero(x.hi32(w)));
+        break;
+    }
+    case OP_S_BFE_U32: {
+        IrVal c = src(x, in, 1);
+        r = bfe_u32(x, src(x, in, 0), c, x.lshri(c, 16u));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    }
+    case OP_S_BFE_I32: {
+        IrVal c = src(x, in, 1);
+        r = bfe_i32(x, src(x, in, 0), c, x.lshri(c, 16u));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    }
+    case OP_S_BFM_B32:
+        r = x.shl(x.sub(x.shl(x.k(1), src(x, in, 0)), x.k(1)), src(x, in, 1));
+        break;
+    case OP_S_MUL_I32:
+        r = x.mul(src(x, in, 0), src(x, in, 1));
+        break;
+    case OP_S_MUL_HI_U32:
+        r = x.hi32(x.mul(x.zext(src(x, in, 0), IR_I64), x.zext(src(x, in, 1), IR_I64)));
+        break;
+    case OP_S_MUL_HI_I32:
+        r = x.hi32(x.mul(x.sext(src(x, in, 0), IR_I64), x.sext(src(x, in, 1), IR_I64)));
+        break;
+    case OP_S_PACK_LL_B32_B16:
+        r = x.bor(x.band(src(x, in, 0), x.k(0xFFFFu)), x.shli(src(x, in, 1), 16u));
+        break;
+    case OP_S_PACK_LH_B32_B16:
+        r = x.bor(x.band(src(x, in, 0), x.k(0xFFFFu)), x.band(src(x, in, 1), x.k(0xFFFF0000u)));
+        break;
+    case OP_S_PACK_HH_B32_B16:
+        r = x.bor(x.lshri(src(x, in, 0), 16u), x.band(src(x, in, 1), x.k(0xFFFF0000u)));
+        break;
+    case OP_S_BREV_B32:
+        r = x.dx(DXOP_Bfrev, IR_I32, src(x, in, 0));
+        break;
+    case OP_S_SEXT_I32_I8:
+        r = x.ashri(x.shli(src(x, in, 0), 24u), 24u);
+        break;
+    case OP_S_SEXT_I32_I16:
+        r = x.ashri(x.shli(src(x, in, 0), 16u), 16u);
+        break;
+    case OP_S_ABS_I32:
+        r = iabs(x, src(x, in, 0));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_BITSET0_B32:
+        r = x.band(ti_sgpr_data(x, d.reg), x.bnot(x.shl(x.k(1), src(x, in, 0))));
+        break;
+    case OP_S_BITSET1_B32:
+        r = x.bor(ti_sgpr_data(x, d.reg), x.shl(x.k(1), src(x, in, 0)));
+        break;
+    // Masks are read as their bits (exact lanes): counting and finding bits works on data.
+    case OP_S_BCNT0_I32_B32:
+        r = countbits(x, x.bnot(src(x, in, 0)));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_BCNT0_I32_B64:
+        r = x.add(countbits(x, x.bnot(src(x, in, 0))), countbits(x, x.bnot(src(x, in, 0, 1))));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_BCNT1_I32_B32:
+        r = countbits(x, src(x, in, 0));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_BCNT1_I32_B64:
+        r = x.add(countbits(x, src(x, in, 0)), countbits(x, src(x, in, 0, 1)));
+        ti_set_scc(x, x.nonzero(r));
+        break;
+    case OP_S_FF0_I32_B32:
+        r = firstbitlow(x, x.bnot(src(x, in, 0)));
+        break;
+    case OP_S_FF0_I32_B64: {
+        IrVal lo = x.bnot(src(x, in, 0)), hi = x.bnot(src(x, in, 0, 1));
+        r = bit64(x, lo, hi, firstbitlow(x, lo), firstbitlow(x, hi));
+        break;
+    }
+    case OP_S_FF1_I32_B32:
+        r = firstbitlow(x, src(x, in, 0));
+        break;
+    case OP_S_FF1_I32_B64: {
+        IrVal lo = src(x, in, 0), hi = src(x, in, 0, 1);
+        r = bit64(x, lo, hi, firstbitlow(x, lo), firstbitlow(x, hi));
+        break;
+    }
+    case OP_S_FLBIT_I32_B32:
+        r = ffbh_u32(x, src(x, in, 0));
+        break;
+    case OP_S_FLBIT_I32_B64: {
+        IrVal lo = src(x, in, 0), hi = src(x, in, 0, 1);
+        r = bit64(x, hi, lo, ffbh_u32(x, hi), ffbh_u32(x, lo));
+        break;
+    }
+    case OP_S_FLBIT_I32:
+        r = ffbh_i32(x, src(x, in, 0));
+        break;
+    case OP_S_FLBIT_I32_I64: {
+        IrVal lo = src(x, in, 0), hi = src(x, in, 0, 1);
+        IrVal neg = x.icmp(IR_ICMP_SLT, hi, x.k(0));
+        IrVal s = x.sel(neg, x.bnot(hi), hi), l = x.sel(neg, x.bnot(lo), lo);
+        r = bit64(x, s, l, ffbh_u32(x, s), ffbh_u32(x, l));
+        break;
+    }
+    case OP_S_LSHL_B64:
+    case OP_S_LSHR_B64:
+    case OP_S_ASHR_I64: {
+        IrVal v = src64(x, in, 0);
+        IrVal s = src(x, in, 1);
+        write64_scc(x, d,
+                    in.op == OP_S_LSHL_B64   ? x.shl(v, s)
+                    : in.op == OP_S_LSHR_B64 ? x.lshr(v, s)
+                                             : x.ashr(v, s));
+        return true;
+    }
+    case OP_S_BFE_U64: {
+        IrVal c = src(x, in, 1);
+        IrVal width = x.band(x.lshri(c, 16u), x.k(127));
+        IrVal field = x.sel(x.icmp(IR_ICMP_UGE, width, x.k(64)), x.k64(~0ull),
+                            x.sub(x.shli(x.k64(1), width), x.k64(1)));
+        write64_scc(x, d, x.band(x.lshr(src64(x, in, 0), c), field));
+        return true;
+    }
+    case OP_S_BFM_B64:
+        // Constant masks written to EXEC (lanes 0-31 and the like) fold, mask form and all.
+        write64(x, d, x.shl(x.sub(x.shl(x.k64(1), src(x, in, 0)), x.k64(1)), src(x, in, 1)));
+        return true;
+    case OP_S_BITREPLICATE_B64_B32: {
+        IrVal v = src(x, in, 0);
+        IrVal lo = replicate16(x, v), hi = replicate16(x, x.lshri(v, 16u));
+        ti_write_sgpr(x, d, 0, lo);
+        ti_write_sgpr(x, d, 1, hi);
+        return true;
+    }
+    case OP_S_GETPC_B64:
+        ti_write_sgpr(x, d, 0, x.k(in.offset + 4));
+        ti_write_sgpr(x, d, 1, x.k(0));
+        return true;
+    case OP_S_SWAPPC_B64:
+        translator_fail(t, "s_swappc_b64 at 0x%x without a fetch subroutine to call", in.offset);
+        return false;
+    case OP_S_SETPC_B64: {
+        // A long branch: the block ends here, jumping to the target decode_program resolved. The register's
+        // constant, folded from the s_getpc_b64 and the add, must say the same.
+        u32 target = 0;
+        if (!sgpr_constant(t.tags, in.src[0].reg, &target) || target != in.branch_target) {
+            translator_fail(t, "long branch at 0x%x whose registers don't hold its target 0x%x", in.offset,
+                            in.branch_target);
+            return false;
+        }
+        return true;
+    }
+    case OP_S_GETREG_B32:
+        ti_write_sgpr(x, d, 0, x.k(0)); // hardware registers: nothing a translated program depends on
+        return true;
+    case OP_S_SETREG_B32:
+    case OP_S_SETREG_IMM32_B32:
+        return true; // float modes and the like
+    case OP_S_CMP_EQ_I32:
+    case OP_S_CMP_LG_I32:
+    case OP_S_CMP_GT_I32:
+    case OP_S_CMP_GE_I32:
+    case OP_S_CMP_LT_I32:
+    case OP_S_CMP_LE_I32:
+    case OP_S_CMP_EQ_U32:
+    case OP_S_CMP_LG_U32:
+    case OP_S_CMP_GT_U32:
+    case OP_S_CMP_GE_U32:
+    case OP_S_CMP_LT_U32:
+    case OP_S_CMP_LE_U32: {
+        static const IrPred k_signed[6] = {IR_ICMP_EQ,  IR_ICMP_NE,  IR_ICMP_SGT,
+                                           IR_ICMP_SGE, IR_ICMP_SLT, IR_ICMP_SLE};
+        static const IrPred k_unsigned[6] = {IR_ICMP_EQ,  IR_ICMP_NE,  IR_ICMP_UGT,
+                                             IR_ICMP_UGE, IR_ICMP_ULT, IR_ICMP_ULE};
+        u32 k = (u32)(in.op - OP_S_CMP_EQ_I32);
+        ti_set_scc(x, x.icmp(k < 6 ? k_signed[k] : k_unsigned[k % 6], src(x, in, 0), src(x, in, 1)));
+        return true;
+    }
+    case OP_S_CMPK_EQ_I32:
+    case OP_S_CMPK_LG_I32:
+    case OP_S_CMPK_GT_I32:
+    case OP_S_CMPK_GE_I32:
+    case OP_S_CMPK_LT_I32:
+    case OP_S_CMPK_LE_I32:
+    case OP_S_CMPK_EQ_U32:
+    case OP_S_CMPK_LG_U32:
+    case OP_S_CMPK_GT_U32:
+    case OP_S_CMPK_GE_U32:
+    case OP_S_CMPK_LT_U32:
+    case OP_S_CMPK_LE_U32: {
+        static const IrPred k_signed[6] = {IR_ICMP_EQ,  IR_ICMP_NE,  IR_ICMP_SGT,
+                                           IR_ICMP_SGE, IR_ICMP_SLT, IR_ICMP_SLE};
+        static const IrPred k_unsigned[6] = {IR_ICMP_EQ,  IR_ICMP_NE,  IR_ICMP_UGT,
+                                             IR_ICMP_UGE, IR_ICMP_ULT, IR_ICMP_ULE};
+        u32 k = (u32)(in.op - OP_S_CMPK_EQ_I32);
+        bool is_signed = k < 6;
+        u32 imm = is_signed ? (u32)in.simm16 : (u32)(u16)in.simm16;
+        ti_set_scc(x, x.icmp(is_signed ? k_signed[k] : k_unsigned[k % 6], ti_sgpr_data(x, d.reg), x.k(imm)));
+        return true;
+    }
+    case OP_S_BITCMP0_B32:
+    case OP_S_BITCMP1_B32: {
+        IrVal bit = x.band(x.lshr(src(x, in, 0), src(x, in, 1)), x.k(1));
+        ti_set_scc(x, in.op == OP_S_BITCMP0_B32 ? x.eq(bit, x.k(0)) : x.nonzero(bit));
+        return true;
+    }
+    case OP_S_CMP_EQ_U64:
+    case OP_S_CMP_LG_U64:
+        ti_set_scc(
+            x, x.icmp(in.op == OP_S_CMP_EQ_U64 ? IR_ICMP_EQ : IR_ICMP_NE, src64(x, in, 0), src64(x, in, 1)));
+        return true;
+    default:
+        if ((in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_XNOR_SAVEEXEC_B64) ||
+            (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32) ||
+            (in.op >= OP_S_ANDN1_SAVEEXEC_B64 && in.op <= OP_S_ANDN2_WREXEC_B64))
+            return emit_saveexec(x, in);
+        translator_fail(t, "unsupported %s", rdna_op_name(in.op));
+        return false;
+    }
+    ti_write_sgpr(x, d, 0, r);
+    return true;
+}
+
+// --- vector operands and results ---------------------------------------------------------------------
+
+static IrVal f(IrTranslator& x, const RdnaInst& in, u32 i) {
+    return ti_src_f32(x, in, i);
+}
+
+static IrVal u(IrTranslator& x, const RdnaInst& in, u32 i) {
+    return ti_src_u32(x, in, i, TYPE_32);
+}
+
+// A half float source: the low or (op_sel) high half, with modifiers, as an f32.
+static IrVal h(IrTranslator& x, const RdnaInst& in, u32 i) {
+    IrVal bits = ti_src_u32(x, in, i, TYPE_16);
+    IrVal v = x.f16tof32((in.op_sel >> i) & 1 ? x.lshri(bits, 16u) : bits);
+    if (in.src[i].abs)
+        v = x.fabs(v);
+    if (in.src[i].neg)
+        v = x.fneg(v);
+    return v;
+}
+
+static IrVal h_bits(IrTranslator& x, const RdnaInst& in, u32 i) {
+    IrVal bits = ti_src_u32(x, in, i, TYPE_16);
+    IrVal v = x.band((in.op_sel >> i) & 1 ? x.lshri(bits, 16u) : bits, x.k(0xFFFFu));
+    if (in.src[i].abs)
+        v = x.band(v, x.k(0x7FFFu));
+    if (in.src[i].neg)
+        v = x.bxor(v, x.k(0x8000u));
+    return v;
+}
+
+static IrVal u16_src(IrTranslator& x, const RdnaInst& in, u32 i, bool is_signed) {
+    IrVal bits = ti_src_u32(x, in, i, TYPE_16);
+    IrVal lo = (in.op_sel >> i) & 1 ? x.lshri(bits, 16u) : bits;
+    return is_signed ? x.ashri(x.shli(lo, 16u), 16u) : x.band(lo, x.k(0xFFFFu));
+}
+
+// A packed 16-bit source: inline float constants apply to both halves.
+static IrVal pk_f16_pair(IrTranslator& x, const RdnaInst& in, u32 i) {
+    IrVal bits = ti_src_u32(x, in, i, TYPE_16);
+    if (in.src[i].kind == OPND_INLINE && in.src[i].reg >= SRC_HALF)
+        return x.bor(bits, x.shli(bits, 16u));
+    return bits;
+}
+
+static void vwrite(IrTranslator& x, const RdnaInst& in, IrVal value) {
+    ti_write_vgpr(x, in, in.dst[0].reg, value);
+}
+
+static void vfloat(IrTranslator& x, const RdnaInst& in, IrVal value) {
+    vwrite(x, in, ti_float_result(x, in, value));
+}
+
+// A 16-bit float result: low half, or the high half with op_sel bit 3; the other half is kept.
+static void vhalf(IrTranslator& x, const RdnaInst& in, IrVal value) {
+    IrVal v = in.clamp ? x.saturate(value) : value;
+    IrVal dst = dst_value(x, in);
+    if (in.op_sel & 8)
+        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(x.f32tof16(v), 16u)));
+    else
+        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), x.f32tof16(v)));
+}
+
+// A 16-bit integer result: low half, or the high half with op_sel bit 3; the other half is kept.
+static void vhalf_u16(IrTranslator& x, const RdnaInst& in, IrVal value) {
+    IrVal dst = dst_value(x, in);
+    IrVal v = x.band(value, x.k(0xFFFFu));
+    if (in.op_sel & 8)
+        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(v, 16u)));
+    else
+        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), v));
+}
+
+// This lane's bit of a mask operand (of the half's dword), as a condition.
+static IrVal lane_bit(IrTranslator& x, const RdnaInst& in, u32 i) {
+    return x.ne(ti_mask_operand(x, in, i, lane_mask_part(x.t)), x.k(0));
+}
+
+// A lane mask result of a per-lane instruction (compare, carry): the lanes being emitted write their own
+// dword.
+static void write_lane_mask(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
+    ti_write_sgpr(x, dst, lane_mask_part(x.t), value);
+}
+
+// The lanes a per-lane result counts in: EXEC, and DPP's lane enable.
+static IrVal lanes_enabled(IrTranslator& x) {
+    IrVal c = ti_exec_cond(x);
+    return x.t.dpp_has_mask ? x.land(c, x.dpp_enable) : c;
+}
+
+// f32_to_u32: NaN 0, saturating, rounding toward zero.
+static IrVal f32_to_u32(IrTranslator& x, IrVal v) {
+    return x.sel(
+        x.fcmp(IR_FCMP_UNE, v, v), x.k(0),
+        x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(4294967040.0f)), x.k(0xFFFFFFFFu),
+              x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(0.0f)), x.k(0), ir_cast(x.m, IR_FPTOUI, IR_I32, v))));
+}
+
+static IrVal f32_to_i32(IrTranslator& x, IrVal v) {
+    return x.sel(x.fcmp(IR_FCMP_UNE, v, v), x.k(0),
+                 x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(2147483520.0f)), x.k(0x7FFFFFFFu),
+                       x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(-2147483648.0f)), x.k(0x80000000u),
+                             ir_cast(x.m, IR_FPTOSI, IR_I32, v))));
+}
+
+static IrVal sitofp(IrTranslator& x, IrVal v) {
+    return ir_cast(x.m, IR_SITOFP, IR_F32, v);
+}
+
+static IrVal uitofp(IrTranslator& x, IrVal v) {
+    return ir_cast(x.m, IR_UITOFP, IR_F32, v);
+}
+
+// mul_legacy: zero if either operand is, whatever the other (infinity, NaN).
+static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
+    IrVal zero = x.kf(0.0f);
+    return x.sel(x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero)), zero, x.fmul(a, b));
+}
+
+static IrVal med3_f32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
+    return x.fmax(x.fmin(a, b), x.fmin(x.fmax(a, b), c));
+}
+
+static IrVal med3_i32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
+    return x.imax(x.imin(a, b), x.imin(x.imax(a, b), c));
+}
+
+static IrVal med3_u32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
+    return x.umax(x.umin(a, b), x.umin(x.umax(a, b), c));
+}
+
+static IrVal iclamp(IrTranslator& x, IrVal v, IrVal lo, IrVal hi) {
+    return x.imin(x.imax(v, lo), hi); // clamp() of ints, as DXC lowers it
+}
+
+static IrVal fclamp(IrTranslator& x, IrVal v, f32 lo, f32 hi) {
+    return x.fmin(x.fmax(v, x.kf(lo)), x.kf(hi));
+}
+
+// sin_rev / cos_rev: the console's sine and cosine take turns, not radians.
+static IrVal sin_rev(IrTranslator& x, DxilOpcode op, IrVal v) {
+    return x.funary(op, x.fmul(v, x.kf(6.28318530718f)));
+}
+
+// frexp as DXC lowers it: the mantissa in [0.5, 1) with the exponent's bits replaced (0 for 0), the
+// exponent from the bits (0 for 0).
+static IrVal frexp_mant(IrTranslator& x, IrVal v) {
+    IrVal bits = x.as_u(v);
+    IrVal mant = x.bor(x.band(bits, x.k(0x007FFFFFu)), x.k(0x3F000000u));
+    return x.as_f(x.sel(x.fcmp(IR_FCMP_UNE, v, x.kf(0.0f)), mant, x.k(0)));
+}
+
+static IrVal frexp_exp(IrTranslator& x, IrVal v) {
+    IrVal e = x.ashri(x.add(x.band(x.as_u(v), x.k(0x7F800000u)), x.k(0xC1000000u)), 23u);
+    return x.sel(x.fcmp(IR_FCMP_UNE, v, x.kf(0.0f)), e, x.k(0));
+}
+
+// cmp_class: which of the ten classes (signaling NaN, quiet NaN, -inf, -normal, -denormal, -0, +0, +denormal,
+// +normal, +inf) a float is in, tested against the class mask `c`. The 16-bit form takes the half's bits.
+static IrVal cmp_class(IrTranslator& x, IrVal bits, IrVal c, bool half) {
+    u32 sign_shift = half ? 15 : 31, mant_bits = half ? 10 : 23;
+    u32 exp_all = half ? 0x1Fu : 0xFFu;
+    if (half)
+        bits = x.band(bits, x.k(0xFFFFu));
+    IrVal neg = x.nonzero(x.lshri(bits, sign_shift));
+    IrVal e = x.band(x.lshri(bits, mant_bits), x.k(exp_all));
+    IrVal m = x.band(bits, x.k((1u << mant_bits) - 1));
+    IrVal mant_zero = x.eq(m, x.k(0));
+    IrVal quiet = x.nonzero(x.band(m, x.k(1u << (mant_bits - 1))));
+    IrVal special = x.sel(mant_zero, x.sel(neg, x.k(2), x.k(9)), x.bool32(quiet));
+    IrVal zero_or_denormal = x.sel(mant_zero, x.sel(neg, x.k(5), x.k(6)), x.sel(neg, x.k(4), x.k(7)));
+    IrVal normal = x.sel(neg, x.k(3), x.k(8));
+    IrVal bit = x.sel(x.eq(e, x.k(exp_all)), special, x.sel(x.eq(e, x.k(0)), zero_or_denormal, normal));
+    return x.nonzero(x.band(x.lshr(c, bit), x.k(1)));
+}
+
+// perm_byte(hi, lo, sel): a byte of {hi, lo}, a sign replicated from one of their words, 0 or 0xff.
+static IrVal perm_byte(IrTranslator& x, IrVal hi, IrVal lo, IrVal sel) {
+    sel = x.band(sel, x.k(0xFFu));
+    IrVal byte =
+        x.band(x.lshr(x.sel(x.icmp(IR_ICMP_ULT, sel, x.k(4)), lo, hi), x.mul(x.band(sel, x.k(3)), x.k(8))),
+               x.k(0xFFu));
+    IrVal b = x.sel(x.eq(sel, x.k(8)), x.lshri(lo, 15u),
+                    x.sel(x.eq(sel, x.k(9)), x.lshri(lo, 31u),
+                          x.sel(x.eq(sel, x.k(10)), x.lshri(hi, 15u), x.lshri(hi, 31u))));
+    IrVal sign = x.sel(x.nonzero(x.band(b, x.k(1))), x.k(0xFFu), x.k(0));
+    IrVal constant = x.sel(x.eq(sel, x.k(12)), x.k(0), x.k(0xFFu));
+    return x.sel(x.icmp(IR_ICMP_ULT, sel, x.k(8)), byte,
+                 x.sel(x.icmp(IR_ICMP_ULT, sel, x.k(12)), sign, constant));
+}
+
+static IrVal perm_b32(IrTranslator& x, IrVal hi, IrVal lo, IrVal s) {
+    IrVal r = perm_byte(x, hi, lo, s);
+    for (u32 i = 1; i < 4; i++)
+        r = x.bor(r, x.shli(perm_byte(x, hi, lo, x.lshri(s, 8 * i)), 8 * i));
+    return r;
+}
+
+// The cube map helpers on a direction (v0, v1, v2): the major axis' face and coordinates.
+enum CubeFn : u8 { CUBE_ID, CUBE_SC, CUBE_TC, CUBE_MA };
+
+static IrVal cube(IrTranslator& x, CubeFn fn, IrVal v0, IrVal v1, IrVal v2) {
+    IrVal a0 = x.fabs(v0), a1 = x.fabs(v1), a2 = x.fabs(v2);
+    IrVal zero = x.kf(0.0f);
+    IrVal z_major = x.land(x.fcmp(IR_FCMP_OGE, a2, a0), x.fcmp(IR_FCMP_OGE, a2, a1));
+    IrVal y_major = x.fcmp(IR_FCMP_OGE, a1, a0);
+    switch (fn) {
+    case CUBE_ID:
+        return x.sel(z_major, x.sel(x.fcmp(IR_FCMP_OLT, v2, zero), x.kf(5.0f), x.kf(4.0f)),
+                     x.sel(y_major, x.sel(x.fcmp(IR_FCMP_OLT, v1, zero), x.kf(3.0f), x.kf(2.0f)),
+                           x.sel(x.fcmp(IR_FCMP_OLT, v0, zero), x.kf(1.0f), x.kf(0.0f))));
+    case CUBE_SC:
+        return x.sel(z_major, x.sel(x.fcmp(IR_FCMP_OLT, v2, zero), x.fneg(v0), v0),
+                     x.sel(y_major, v0, x.sel(x.fcmp(IR_FCMP_OLT, v0, zero), v2, x.fneg(v2))));
+    case CUBE_TC:
+        return x.sel(z_major, x.fneg(v1),
+                     x.sel(y_major, x.sel(x.fcmp(IR_FCMP_OLT, v1, zero), x.fneg(v2), v2), x.fneg(v1)));
+    default:
+        return x.fmul(x.kf(2.0f), x.sel(z_major, v2, x.sel(y_major, v1, v0)));
+    }
+}
+
+// --- compares ----------------------------------------------------------------------------------------
+
+// Compares write EXEC && condition to the destination mask (or EXEC itself for CMPX).
+static void emit_compare_result(IrTranslator& x, const RdnaInst& in, IrVal condition) {
+    bool cmpx = strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
+    IrVal m = x.mask_of(x.land(lanes_enabled(x), condition));
+    if (cmpx)
+        ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(x.t)], m);
+    else
+        write_lane_mask(x, in.dst[0], m);
+}
+
+enum CompareKind : u8 { CMP_FLOAT, CMP_SIGNED, CMP_UNSIGNED };
+
+// a < b and the like by `cond` ("lt", "eq", "le", "gt", "ne", "ge"), as HLSL compares: floats ordered but
+// != (true for NaN).
+static IrVal compare(IrTranslator& x, CompareKind kind, const char* cond, IrVal a, IrVal b) {
+    static const char* const k_names[6] = {"lt", "eq", "le", "gt", "ne", "ge"};
+    static const IrPred k_preds[3][6] = {
+        {IR_FCMP_OLT, IR_FCMP_OEQ, IR_FCMP_OLE, IR_FCMP_OGT, IR_FCMP_UNE, IR_FCMP_OGE},
+        {IR_ICMP_SLT, IR_ICMP_EQ, IR_ICMP_SLE, IR_ICMP_SGT, IR_ICMP_NE, IR_ICMP_SGE},
+        {IR_ICMP_ULT, IR_ICMP_EQ, IR_ICMP_ULE, IR_ICMP_UGT, IR_ICMP_NE, IR_ICMP_UGE},
+    };
+    for (u32 i = 0; i < 6; i++)
+        if (!strcmp(cond, k_names[i]))
+            return kind == CMP_FLOAT ? x.fcmp(k_preds[0][i], a, b) : x.icmp(k_preds[kind][i], a, b);
+    return IR_NONE;
+}
+
+static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
+    const char* name = rdna_op_name(in.op);
+    // v_cmp[x]_<cond>_<type>
+    const char* cond = strstr(name, "_cmp_") ? name + 6 : name + 7;
+    char c[8] = {};
+    for (u32 i = 0; i < 7 && cond[i] && cond[i] != '_'; i++)
+        c[i] = cond[i];
+    const char* type = strrchr(name, '_') + 1;
+    if (strcmp(c, "class") == 0) {
+        if (strcmp(type, "f32") == 0) {
+            emit_compare_result(x, in, cmp_class(x, x.as_u(f(x, in, 0)), u(x, in, 1), false));
+            return true;
+        }
+        if (strcmp(type, "f16") == 0) {
+            emit_compare_result(x, in, cmp_class(x, h_bits(x, in, 0), u(x, in, 1), true));
+            return true;
+        }
+        translator_fail(x.t, "unsupported %s", name);
+        return false;
+    }
+    IrVal a, b;
+    CompareKind kind;
+    if (strcmp(type, "f32") == 0) {
+        a = f(x, in, 0);
+        b = f(x, in, 1);
+        kind = CMP_FLOAT;
+    } else if (strcmp(type, "f16") == 0) {
+        a = h(x, in, 0);
+        b = h(x, in, 1);
+        kind = CMP_FLOAT;
+    } else if (strcmp(type, "i32") == 0 || strcmp(type, "u32") == 0) {
+        a = u(x, in, 0);
+        b = u(x, in, 1);
+        kind = type[0] == 'i' ? CMP_SIGNED : CMP_UNSIGNED;
+    } else if (strcmp(type, "u16") == 0 || strcmp(type, "i16") == 0) {
+        bool s = type[0] == 'i';
+        a = s ? x.ashri(x.shli(u(x, in, 0), 16u), 16u) : x.band(u(x, in, 0), x.k(0xFFFFu));
+        b = s ? x.ashri(x.shli(u(x, in, 1), 16u), 16u) : x.band(u(x, in, 1), x.k(0xFFFFu));
+        kind = s ? CMP_SIGNED : CMP_UNSIGNED;
+    } else if (strcmp(type, "u64") == 0 || strcmp(type, "i64") == 0) {
+        a = x.wide(ti_src_u32(x, in, 0, TYPE_64, 0), ti_src_u32(x, in, 0, TYPE_64, 1));
+        b = x.wide(ti_src_u32(x, in, 1, TYPE_64, 0), ti_src_u32(x, in, 1, TYPE_64, 1));
+        kind = type[0] == 'i' ? CMP_SIGNED : CMP_UNSIGNED;
+    } else {
+        translator_fail(x.t, "unsupported %s", name);
+        return false;
+    }
+    bool is_float = kind == CMP_FLOAT;
+    IrVal e = IR_NONE;
+    // Float "n" conditions are true for unordered (NaN) operands: the negations of ordered compares.
+    if (!strcmp(c, "f"))
+        e = x.kbool(false);
+    else if (!strcmp(c, "t") || !strcmp(c, "tru"))
+        e = x.kbool(true);
+    else if (!strcmp(c, "lg")) // a < b || a > b
+        e = is_float ? x.fcmp(IR_FCMP_ONE, a, b) : x.ne(a, b);
+    else if (!strcmp(c, "nlg"))
+        e = is_float ? x.fcmp(IR_FCMP_UEQ, a, b) : x.eq(a, b);
+    else if (!strcmp(c, "o")) // a == a && b == b
+        e = is_float ? x.fcmp(IR_FCMP_ORD, a, b) : x.kbool(true);
+    else if (!strcmp(c, "u")) // a != a || b != b
+        e = is_float ? x.fcmp(IR_FCMP_UNO, a, b) : x.kbool(false);
+    else if (c[0] != 'n' || !strcmp(c, "ne"))
+        e = compare(x, kind, c, a, b);
+    else if ((e = compare(x, kind, c + 1, a, b)) != IR_NONE) // nge, ngt, nle, nlt, neq
+        e = x.lnot(e);
+    if (!e) {
+        translator_fail(x.t, "unsupported %s", name);
+        return false;
+    }
+    emit_compare_result(x, in, e);
+    return true;
+}
+
+// --- vector ------------------------------------------------------------------------------------------
+
+static IrVal read_lane(IrTranslator& x, IrVal value, IrVal lane) {
+    return x.dx(DXOP_WaveReadLaneAt, IR_I32, value, lane);
+}
+
+static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    if (in.has_dpp && (in.op == OP_V_SWAP_B32 || in.op == OP_V_READFIRSTLANE_B32 ||
+                       in.op == OP_V_READLANE_B32 || in.op == OP_V_WRITELANE_B32)) {
+        translator_fail(t, "DPP on %s", rdna_op_name(in.op));
+        return false;
+    }
+    switch (in.op) {
+    case OP_V_NOP:
+    case OP_V_PIPEFLUSH:
+    case OP_V_CLREXCP:
+        return true;
+    case OP_V_MOV_B32:
+        vwrite(x, in, u(x, in, 0));
+        return true;
+    case OP_V_CNDMASK_B32:
+        if (in.enc == ENC_VOP3 && (in.src[0].abs || in.src[0].neg || in.src[1].abs || in.src[1].neg))
+            vwrite(x, in, x.sel(lane_bit(x, in, 2), x.as_u(f(x, in, 1)), x.as_u(f(x, in, 0))));
+        else
+            vwrite(x, in, x.sel(lane_bit(x, in, 2), u(x, in, 1), u(x, in, 0)));
+        return true;
+    case OP_V_READFIRSTLANE_B32: {
+        t.exec_bits = true; // data, also when written to EXEC
+        IrVal value;
+        if (in.src[0].kind != OPND_VGPR) {
+            value = u(x, in, 0); // the same in every lane
+        } else if (t.lanes == 2) {
+            // The first lane of the console wave's EXEC (lane 0 if none).
+            IrVal b0 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO)),
+                  b1 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_HI));
+            IrVal first = x.sel(x.nonzero(b0), firstbitlow(x, b0),
+                                x.sel(x.nonzero(b1), x.add(x.k(32), firstbitlow(x, b1)), x.k(0)));
+            IrVal v = x.sel(x.icmp(IR_ICMP_ULT, first, x.k(32)), ti_vgpr_half(x, in.src[0].reg, 0),
+                            ti_vgpr_half(x, in.src[0].reg, 1));
+            value = read_lane(x, v, x.band(first, x.k(31)));
+        } else {
+            // read_first: the value of the first lane in EXEC, lane 0's if none.
+            IrVal first = firstbitlow(x, ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO)));
+            value = read_lane(x, u(x, in, 0), x.sel(x.eq(first, x.k(0xFFFFFFFFu)), x.k(0), first));
+        }
+        ti_write_sgpr(x, in.dst[0], 0, value);
+        t.exec_bits = false;
+        return true;
+    }
+    case OP_V_READLANE_B32: {
+        // Spill VGPRs (see find_spill_vgprs) keep one variable per lane, in the form it was written in.
+        u32 lane;
+        u8 slot = in.src[0].kind == OPND_VGPR ? t.spill_slot[in.src[0].reg & 255] : 0xFF;
+        if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
+            t.exec_bits = tag_kind(t.tags.spill_tag[slot][lane]) != TAG_MASK;
+            ti_write_sgpr(x, in.dst[0], 0, ti_spill(x, slot, lane));
+            t.exec_bits = false;
+            return true;
+        }
+        t.exec_bits = true;
+        IrVal value;
+        if (t.lanes == 2 && in.src[0].kind == OPND_VGPR) {
+            // The lane is the same in every thread: so is the half it is in.
+            u32 r = in.src[0].reg;
+            if (constant_lane(t, in.src[1], &lane)) {
+                value = read_lane(x, ti_vgpr_half(x, r, lane >> 5), x.k(lane & 31u));
+            } else {
+                IrVal n = u(x, in, 1);
+                IrVal v = x.sel(x.nonzero(x.band(n, x.k(32))), ti_vgpr_half(x, r, 1), ti_vgpr_half(x, r, 0));
+                value = read_lane(x, v, x.band(n, x.k(31)));
+            }
+        } else {
+            value = read_lane(x, u(x, in, 0), x.band(u(x, in, 1), x.k(31)));
+        }
+        ti_write_sgpr(x, in.dst[0], 0, value);
+        t.exec_bits = false;
+        return true;
+    }
+    case OP_V_WRITELANE_B32: {
+        // Writes the lane whatever EXEC says.
+        u32 lane;
+        u8 slot = in.dst[0].kind == OPND_VGPR ? t.spill_slot[in.dst[0].reg & 255] : 0xFF;
+        if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
+            ir_var_write(x.m, x.spill_var[slot][lane], ti_raw_operand(x, in, 0, 0));
+            return true;
+        }
+        // The value first: reading a mask's bits takes the whole wave.
+        u32 r = in.dst[0].reg;
+        IrVal value = u(x, in, 0);
+        if (t.lanes == 1) {
+            IrVal hit = x.eq(x.lane, x.band(u(x, in, 1), x.k(31)));
+            IrVar var = x.vgpr_var[r & 255][0];
+            ir_var_write(x.m, var, x.sel(hit, value, ir_var_read(x.m, var)));
+        } else if (constant_lane(t, in.src[1], &lane)) {
+            IrVar var = x.vgpr_var[r & 255][lane >> 5];
+            ir_var_write(x.m, var, x.sel(x.eq(x.lane, x.k(lane & 31u)), value, ir_var_read(x.m, var)));
+        } else {
+            IrVal n = x.band(u(x, in, 1), x.k(63));
+            IrVal hit = x.eq(x.lane, x.band(n, x.k(31)));
+            IrVal low = x.icmp(IR_ICMP_ULT, n, x.k(32));
+            for (u32 half = 0; half < 2; half++) {
+                IrVar var = x.vgpr_var[r & 255][half];
+                IrVal take = x.land(hit, half ? x.lnot(low) : low);
+                ir_var_write(x.m, var, x.sel(take, value, ir_var_read(x.m, var)));
+            }
+        }
+        return true;
+    }
+    case OP_V_MBCNT_LO_U32_B32:
+    case OP_V_MBCNT_HI_U32_B32: {
+        // Set bits of the mask (data: a mask operand reads as its bits) in the console lanes below this
+        // one: LO counts lanes 0-31, HI lanes 32-63. The second half's lanes have all of 0-31 below them.
+        bool all = in.src[0].kind == OPND_INLINE && in.src[0].reg == SRC_INT_MAX + 1; // -1
+        bool lo = in.op == OP_V_MBCNT_LO_U32_B32;
+        IrVal below = all ? x.lane : countbits(x, x.band(u(x, in, 0), x.sub(x.shl(x.k(1), x.lane), x.k(1))));
+        IrVal whole = all ? x.k(32) : countbits(x, u(x, in, 0));
+        IrVal count = lo ? (t.half ? whole : below) : (t.half ? below : IR_NONE);
+        vwrite(x, in, count ? x.add(count, u(x, in, 1)) : u(x, in, 1));
+        return true;
+    }
+    // Float arithmetic.
+    case OP_V_ADD_F32:
+        vfloat(x, in, x.fadd(f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_SUB_F32:
+        vfloat(x, in, x.fsub(f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_SUBREV_F32:
+        vfloat(x, in, x.fsub(f(x, in, 1), f(x, in, 0)));
+        return true;
+    case OP_V_MUL_F32:
+        vfloat(x, in, x.fmul(f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_MUL_LEGACY_F32:
+        vfloat(x, in, mul_legacy(x, f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_MIN_F32:
+        vfloat(x, in, x.fmin(f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_MAX_F32:
+        vfloat(x, in, x.fmax(f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_FMAC_F32:
+    case OP_V_MAC_F32:
+        vfloat(x, in, x.fmad(f(x, in, 0), f(x, in, 1), x.as_f(dst_value(x, in))));
+        return true;
+    case OP_V_FMAC_LEGACY_F32:
+        vfloat(x, in, x.fadd(mul_legacy(x, f(x, in, 0), f(x, in, 1)), x.as_f(dst_value(x, in))));
+        return true;
+    case OP_V_FMA_F32:
+    case OP_V_MAD_F32:
+    case OP_V_MADMK_F32:
+    case OP_V_MADAK_F32:
+    case OP_V_FMAMK_F32:
+    case OP_V_FMAAK_F32:
+    case OP_V_DIV_FMAS_F32:
+        vfloat(x, in, x.fmad(f(x, in, 0), f(x, in, 1), f(x, in, 2)));
+        return true;
+    case OP_V_MAD_LEGACY_F32:
+        vfloat(x, in, x.fadd(mul_legacy(x, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        return true;
+    case OP_V_MIN3_F32:
+        vfloat(x, in, x.fmin(x.fmin(f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        return true;
+    case OP_V_MAX3_F32:
+        vfloat(x, in, x.fmax(x.fmax(f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        return true;
+    case OP_V_MED3_F32:
+        vfloat(x, in, med3_f32(x, f(x, in, 0), f(x, in, 1), f(x, in, 2)));
+        return true;
+    case OP_V_FRACT_F32:
+        vfloat(x, in, x.funary(DXOP_Frc, f(x, in, 0)));
+        return true;
+    case OP_V_TRUNC_F32:
+        vfloat(x, in, x.funary(DXOP_Round_z, f(x, in, 0)));
+        return true;
+    case OP_V_CEIL_F32:
+        vfloat(x, in, x.funary(DXOP_Round_pi, f(x, in, 0)));
+        return true;
+    case OP_V_RNDNE_F32:
+        vfloat(x, in, x.funary(DXOP_Round_ne, f(x, in, 0)));
+        return true;
+    case OP_V_FLOOR_F32:
+        vfloat(x, in, x.funary(DXOP_Round_ni, f(x, in, 0)));
+        return true;
+    case OP_V_EXP_F32:
+        vfloat(x, in, x.funary(DXOP_Exp, f(x, in, 0)));
+        return true;
+    case OP_V_LOG_F32:
+        vfloat(x, in, x.funary(DXOP_Log, f(x, in, 0)));
+        return true;
+    case OP_V_RCP_F32:
+    case OP_V_RCP_IFLAG_F32:
+        vfloat(x, in, x.fdiv(x.kf(1.0f), f(x, in, 0))); // rcp() as DXC lowers it
+        return true;
+    case OP_V_RSQ_F32:
+        vfloat(x, in, x.funary(DXOP_Rsqrt, f(x, in, 0)));
+        return true;
+    case OP_V_SQRT_F32:
+        vfloat(x, in, x.funary(DXOP_Sqrt, f(x, in, 0)));
+        return true;
+    case OP_V_SIN_F32:
+        vfloat(x, in, sin_rev(x, DXOP_Sin, f(x, in, 0)));
+        return true;
+    case OP_V_COS_F32:
+        vfloat(x, in, sin_rev(x, DXOP_Cos, f(x, in, 0)));
+        return true;
+    case OP_V_LDEXP_F32: // ldexp(x, e) is x * exp2(e)
+        vfloat(x, in, x.fmul(x.funary(DXOP_Exp, sitofp(x, u(x, in, 1))), f(x, in, 0)));
+        return true;
+    case OP_V_FREXP_MANT_F32:
+        vfloat(x, in, frexp_mant(x, f(x, in, 0)));
+        return true;
+    case OP_V_FREXP_EXP_I32_F32:
+        vwrite(x, in, frexp_exp(x, f(x, in, 0)));
+        return true;
+    case OP_V_DIV_SCALE_F32:
+        // Division is done exactly in DIV_FIXUP; scaling is the identity and never flags.
+        vwrite(x, in, u(x, in, 0));
+        write_lane_mask(x, in.dst[1], x.k(0));
+        return true;
+    case OP_V_DIV_FIXUP_F32:
+        vfloat(x, in, x.fdiv(f(x, in, 2), f(x, in, 1)));
+        return true;
+    case OP_V_CUBEID_F32:
+    case OP_V_CUBESC_F32:
+    case OP_V_CUBETC_F32:
+    case OP_V_CUBEMA_F32: {
+        static const CubeFn k_fn[4] = {CUBE_ID, CUBE_SC, CUBE_TC, CUBE_MA};
+        vfloat(x, in, cube(x, k_fn[in.op - OP_V_CUBEID_F32], f(x, in, 0), f(x, in, 1), f(x, in, 2)));
+        return true;
+    }
+    // Conversions.
+    case OP_V_CVT_F32_I32:
+        vfloat(x, in, sitofp(x, u(x, in, 0)));
+        return true;
+    case OP_V_CVT_F32_U32:
+        vfloat(x, in, uitofp(x, u(x, in, 0)));
+        return true;
+    case OP_V_CVT_U32_F32:
+        vwrite(x, in, f32_to_u32(x, f(x, in, 0)));
+        return true;
+    case OP_V_CVT_I32_F32:
+        vwrite(x, in, f32_to_i32(x, f(x, in, 0)));
+        return true;
+    case OP_V_CVT_RPI_I32_F32:
+        vwrite(x, in, f32_to_i32(x, x.funary(DXOP_Round_ni, x.fadd(f(x, in, 0), x.kf(0.5f)))));
+        return true;
+    case OP_V_CVT_FLR_I32_F32:
+        vwrite(x, in, f32_to_i32(x, x.funary(DXOP_Round_ni, f(x, in, 0))));
+        return true;
+    case OP_V_CVT_F16_F32:
+        vhalf(x, in, f(x, in, 0));
+        return true;
+    case OP_V_CVT_F32_F16:
+        vfloat(x, in, h(x, in, 0));
+        return true;
+    case OP_V_CVT_PKRTZ_F16_F32:
+        vwrite(x, in, x.bor(x.f32tof16(f(x, in, 0)), x.shli(x.f32tof16(f(x, in, 1)), 16u)));
+        return true;
+    case OP_V_CVT_F32_UBYTE0:
+    case OP_V_CVT_F32_UBYTE1:
+    case OP_V_CVT_F32_UBYTE2:
+    case OP_V_CVT_F32_UBYTE3:
+        vfloat(x, in,
+               uitofp(x, x.band(x.lshri(u(x, in, 0), 8 * (u32)(in.op - OP_V_CVT_F32_UBYTE0)), x.k(0xFFu))));
+        return true;
+    case OP_V_CVT_PKNORM_I16_F32: {
+        IrVal lo =
+            ir_cast(x.m, IR_FPTOSI, IR_I32,
+                    x.funary(DXOP_Round_ne, x.fmul(fclamp(x, f(x, in, 0), -1.0f, 1.0f), x.kf(32767.0f))));
+        IrVal hi =
+            ir_cast(x.m, IR_FPTOSI, IR_I32,
+                    x.funary(DXOP_Round_ne, x.fmul(fclamp(x, f(x, in, 1), -1.0f, 1.0f), x.kf(32767.0f))));
+        vwrite(x, in, x.bor(x.band(lo, x.k(0xFFFFu)), x.shli(hi, 16u)));
+        return true;
+    }
+    case OP_V_CVT_PKNORM_U16_F32: {
+        IrVal lo = ir_cast(x.m, IR_FPTOUI, IR_I32,
+                           x.funary(DXOP_Round_ne, x.fmul(x.saturate(f(x, in, 0)), x.kf(65535.0f))));
+        IrVal hi = ir_cast(x.m, IR_FPTOUI, IR_I32,
+                           x.funary(DXOP_Round_ne, x.fmul(x.saturate(f(x, in, 1)), x.kf(65535.0f))));
+        vwrite(x, in, x.bor(lo, x.shli(hi, 16u)));
+        return true;
+    }
+    case OP_V_CVT_PK_U16_U32:
+        vwrite(x, in,
+               x.bor(x.umin(u(x, in, 0), x.k(0xFFFFu)), x.shli(x.umin(u(x, in, 1), x.k(0xFFFFu)), 16u)));
+        return true;
+    case OP_V_CVT_PK_I16_I32: {
+        IrVal lo = iclamp(x, u(x, in, 0), x.k((u32)-32768), x.k(32767));
+        IrVal hi = iclamp(x, u(x, in, 1), x.k((u32)-32768), x.k(32767));
+        vwrite(x, in, x.bor(x.band(lo, x.k(0xFFFFu)), x.shli(hi, 16u)));
+        return true;
+    }
+    case OP_V_CVT_PK_U8_F32: {
+        IrVal byte = x.mul(x.band(u(x, in, 1), x.k(3)), x.k(8));
+        IrVal v = x.band(f32_to_u32(x, x.funary(DXOP_Round_ne, f(x, in, 0))), x.k(0xFFu));
+        vwrite(x, in, x.bor(x.band(u(x, in, 2), x.bnot(x.shl(x.k(0xFFu), byte))), x.shl(v, byte)));
+        return true;
+    }
+    // Integer arithmetic.
+    case OP_V_ADD_NC_U32:
+    case OP_V_ADD_NC_I32:
+        vwrite(x, in, x.add(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_SUB_NC_U32:
+    case OP_V_SUB_NC_I32:
+        vwrite(x, in, x.sub(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_SUBREV_NC_U32:
+        vwrite(x, in, x.sub(u(x, in, 1), u(x, in, 0)));
+        return true;
+    case OP_V_ADD3_U32:
+        vwrite(x, in, x.add(x.add(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_XAD_U32:
+        vwrite(x, in, x.add(x.bxor(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_LSHL_ADD_U32:
+        vwrite(x, in, x.add(x.shl(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_ADD_LSHL_U32:
+        vwrite(x, in, x.shl(x.add(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_LSHL_OR_B32:
+        vwrite(x, in, x.bor(x.shl(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_AND_OR_B32:
+        vwrite(x, in, x.bor(x.band(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_OR3_B32:
+        vwrite(x, in, x.bor(x.bor(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_XOR3_B32:
+        vwrite(x, in, x.bxor(x.bxor(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_MUL_U32_U24:
+        vwrite(x, in, x.mul(x.band(u(x, in, 0), x.k(0xFFFFFFu)), x.band(u(x, in, 1), x.k(0xFFFFFFu))));
+        return true;
+    case OP_V_MUL_I32_I24:
+        vwrite(x, in, x.mul(x.ashri(x.shli(u(x, in, 0), 8u), 8u), x.ashri(x.shli(u(x, in, 1), 8u), 8u)));
+        return true;
+    case OP_V_MUL_HI_U32_U24:
+        vwrite(x, in,
+               x.hi32(x.mul(x.zext(x.band(u(x, in, 0), x.k(0xFFFFFFu)), IR_I64),
+                            x.zext(x.band(u(x, in, 1), x.k(0xFFFFFFu)), IR_I64))));
+        return true;
+    case OP_V_MAD_U32_U24:
+        vwrite(x, in,
+               x.add(x.mul(x.band(u(x, in, 0), x.k(0xFFFFFFu)), x.band(u(x, in, 1), x.k(0xFFFFFFu))),
+                     u(x, in, 2)));
+        return true;
+    case OP_V_MAD_I32_I24:
+        vwrite(x, in,
+               x.add(x.mul(x.ashri(x.shli(u(x, in, 0), 8u), 8u), x.ashri(x.shli(u(x, in, 1), 8u), 8u)),
+                     u(x, in, 2)));
+        return true;
+    case OP_V_MAD_U32_U16: {
+        IrVal a = u16_src(x, in, 0, false), b = u16_src(x, in, 1, false), c = u(x, in, 2);
+        if (in.clamp) {
+            IrVal w = x.add(x.mul(x.zext(a, IR_I64), x.zext(b, IR_I64)), x.zext(c, IR_I64));
+            vwrite(x, in, x.trunc(x.umin(w, x.k64(0xFFFFFFFFull))));
+        } else {
+            vwrite(x, in, x.add(x.mul(a, b), c));
+        }
+        return true;
+    }
+    case OP_V_MAD_I32_I16: {
+        IrVal a = u16_src(x, in, 0, true), b = u16_src(x, in, 1, true), c = u(x, in, 2);
+        if (in.clamp) {
+            IrVal w = x.add(x.mul(x.sext(a, IR_I64), x.sext(b, IR_I64)), x.sext(c, IR_I64));
+            vwrite(x, in, x.trunc(iclamp(x, w, x.k64(0xFFFFFFFF80000000ull), x.k64(0x7FFFFFFFull))));
+        } else {
+            vwrite(x, in, x.add(x.mul(a, b), c));
+        }
+        return true;
+    }
+    case OP_V_MAD_U16: {
+        IrVal r = x.add(x.mul(u16_src(x, in, 0, false), u16_src(x, in, 1, false)), u16_src(x, in, 2, false));
+        vhalf_u16(x, in, in.clamp ? x.umin(r, x.k(0xFFFFu)) : r);
+        return true;
+    }
+    case OP_V_MAD_I16: {
+        IrVal r = x.add(x.mul(u16_src(x, in, 0, true), u16_src(x, in, 1, true)), u16_src(x, in, 2, true));
+        vhalf_u16(x, in, in.clamp ? iclamp(x, r, x.k((u32)-32768), x.k(32767)) : r);
+        return true;
+    }
+    case OP_V_MUL_LO_U32:
+        vwrite(x, in, x.mul(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_MUL_HI_U32:
+        vwrite(x, in, x.hi32(x.mul(x.zext(u(x, in, 0), IR_I64), x.zext(u(x, in, 1), IR_I64))));
+        return true;
+    case OP_V_MUL_HI_I32:
+        vwrite(x, in, x.hi32(x.mul(x.sext(u(x, in, 0), IR_I64), x.sext(u(x, in, 1), IR_I64))));
+        return true;
+    case OP_V_MIN_I32:
+        vwrite(x, in, x.imin(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_MAX_I32:
+        vwrite(x, in, x.imax(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_MIN_U32:
+        vwrite(x, in, x.umin(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_MAX_U32:
+        vwrite(x, in, x.umax(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_MIN3_I32:
+        vwrite(x, in, x.imin(x.imin(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_MAX3_I32:
+        vwrite(x, in, x.imax(x.imax(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_MIN3_U32:
+        vwrite(x, in, x.umin(x.umin(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_MAX3_U32:
+        vwrite(x, in, x.umax(x.umax(u(x, in, 0), u(x, in, 1)), u(x, in, 2)));
+        return true;
+    case OP_V_MED3_I32:
+        vwrite(x, in, med3_i32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
+        return true;
+    case OP_V_MED3_U32:
+        vwrite(x, in, med3_u32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
+        return true;
+    // Bits.
+    case OP_V_AND_B32:
+        vwrite(x, in, x.band(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_OR_B32:
+        vwrite(x, in, x.bor(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_XOR_B32:
+        vwrite(x, in, x.bxor(u(x, in, 0), u(x, in, 1)));
+        return true;
+    case OP_V_XNOR_B32:
+        vwrite(x, in, x.bnot(x.bxor(u(x, in, 0), u(x, in, 1))));
+        return true;
+    case OP_V_NOT_B32:
+        vwrite(x, in, x.bnot(u(x, in, 0)));
+        return true;
+    case OP_V_BFREV_B32:
+        vwrite(x, in, x.dx(DXOP_Bfrev, IR_I32, u(x, in, 0)));
+        return true;
+    case OP_V_FFBH_U32:
+        vwrite(x, in, ffbh_u32(x, u(x, in, 0)));
+        return true;
+    case OP_V_FFBL_B32:
+        vwrite(x, in, firstbitlow(x, u(x, in, 0)));
+        return true;
+    case OP_V_FFBH_I32:
+        vwrite(x, in, ffbh_i32(x, u(x, in, 0)));
+        return true;
+    case OP_V_BCNT_U32_B32:
+        vwrite(x, in, x.add(countbits(x, u(x, in, 0)), u(x, in, 1)));
+        return true;
+    case OP_V_LSHRREV_B32:
+        vwrite(x, in, x.lshr(u(x, in, 1), u(x, in, 0)));
+        return true;
+    case OP_V_ASHRREV_I32:
+        vwrite(x, in, x.ashr(u(x, in, 1), u(x, in, 0)));
+        return true;
+    case OP_V_LSHLREV_B32:
+        vwrite(x, in, x.shl(u(x, in, 1), u(x, in, 0)));
+        return true;
+    case OP_V_BFE_U32:
+        vwrite(x, in, bfe_u32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
+        return true;
+    case OP_V_BFE_I32:
+        vwrite(x, in, bfe_i32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
+        return true;
+    case OP_V_BFI_B32: {
+        IrVal a = u(x, in, 0);
+        vwrite(x, in, x.bor(x.band(a, u(x, in, 1)), x.band(x.bnot(a), u(x, in, 2))));
+        return true;
+    }
+    case OP_V_BFM_B32:
+        vwrite(x, in, x.shl(x.sub(x.shl(x.k(1), u(x, in, 0)), x.k(1)), u(x, in, 1)));
+        return true;
+    case OP_V_ALIGNBIT_B32:
+        vwrite(x, in, x.trunc(x.lshr(x.wide(u(x, in, 1), u(x, in, 0)), x.band(u(x, in, 2), x.k(31)))));
+        return true;
+    case OP_V_ALIGNBYTE_B32:
+        vwrite(x, in,
+               x.trunc(x.lshr(x.wide(u(x, in, 1), u(x, in, 0)), x.mul(x.band(u(x, in, 2), x.k(3)), x.k(8)))));
+        return true;
+    case OP_V_PERM_B32:
+        vwrite(x, in, perm_b32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
+        return true;
+    case OP_V_LSHLREV_B64:
+    case OP_V_LSHRREV_B64:
+    case OP_V_ASHRREV_I64: {
+        IrVal v = x.wide(ti_src_u32(x, in, 1, TYPE_64, 0), ti_src_u32(x, in, 1, TYPE_64, 1));
+        IrVal s = u(x, in, 0);
+        IrVal r = in.op == OP_V_LSHLREV_B64   ? x.shl(v, s)
+                  : in.op == OP_V_LSHRREV_B64 ? x.lshr(v, s)
+                                              : x.ashr(v, s);
+        ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(r));
+        ti_write_vgpr(x, in, in.dst[0].reg + 1, x.hi32(r));
+        return true;
+    }
+    // Carries: VOP2 forms use VCC, VOP3 forms name the masks.
+    case OP_V_ADD_CO_U32:
+    case OP_V_SUB_CO_U32:
+    case OP_V_SUBREV_CO_U32:
+    case OP_V_ADD_CO_CI_U32:
+    case OP_V_SUB_CO_CI_U32:
+    case OP_V_SUBREV_CO_CI_U32: {
+        bool carry_in =
+            in.op == OP_V_ADD_CO_CI_U32 || in.op == OP_V_SUB_CO_CI_U32 || in.op == OP_V_SUBREV_CO_CI_U32;
+        bool sub = in.op == OP_V_SUB_CO_U32 || in.op == OP_V_SUB_CO_CI_U32;
+        bool rev = in.op == OP_V_SUBREV_CO_U32 || in.op == OP_V_SUBREV_CO_CI_U32;
+        IrVal a = x.zext(u(x, in, rev ? 1 : 0), IR_I64);
+        IrVal b = x.zext(u(x, in, rev ? 0 : 1), IR_I64);
+        IrVal c = carry_in ? x.zext(lane_bit(x, in, 2), IR_I64) : x.k64(0);
+        IrVal w = sub || rev ? x.sub(x.sub(a, b), c) : x.add(x.add(a, b), c);
+        // Lanes DPP leaves unwritten produce no carry either.
+        IrVal carry = x.mask_of(x.land(lanes_enabled(x), x.nonzero(ir_binop(x.m, IR_LSHR, w, x.k64(32)))));
+        ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(w));
+        RdnaOperand carry_dst = in.dst[1];
+        if (carry_dst.kind == OPND_NONE)
+            carry_dst = in.dst[0], carry_dst.kind = OPND_SPECIAL, carry_dst.reg = SRC_VCC_LO;
+        write_lane_mask(x, carry_dst, carry);
+        return true;
+    }
+    case OP_V_MAD_U64_U32: {
+        IrVal w = x.add(x.mul(x.zext(u(x, in, 0), IR_I64), x.zext(u(x, in, 1), IR_I64)),
+                        x.wide(ti_src_u32(x, in, 2, TYPE_64, 0), ti_src_u32(x, in, 2, TYPE_64, 1)));
+        ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(w));
+        ti_write_vgpr(x, in, in.dst[0].reg + 1, x.hi32(w));
+        write_lane_mask(x, in.dst[1], x.k(0));
+        return true;
+    }
+    // 16-bit floats.
+    case OP_V_ADD_F16:
+        vhalf(x, in, x.fadd(h(x, in, 0), h(x, in, 1)));
+        return true;
+    case OP_V_SUB_F16:
+        vhalf(x, in, x.fsub(h(x, in, 0), h(x, in, 1)));
+        return true;
+    case OP_V_SUBREV_F16:
+        vhalf(x, in, x.fsub(h(x, in, 1), h(x, in, 0)));
+        return true;
+    case OP_V_MUL_F16:
+        vhalf(x, in, x.fmul(h(x, in, 0), h(x, in, 1)));
+        return true;
+    case OP_V_MAX_F16:
+        vhalf(x, in, x.fmax(h(x, in, 0), h(x, in, 1)));
+        return true;
+    case OP_V_MIN_F16:
+        vhalf(x, in, x.fmin(h(x, in, 0), h(x, in, 1)));
+        return true;
+    case OP_V_FMA_F16:
+        vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), h(x, in, 2)));
+        return true;
+    case OP_V_FMAC_F16: {
+        IrVal acc = x.f16tof32(dst_value(x, in));
+        vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), acc));
+        return true;
+    }
+    case OP_V_CVT_F16_U16:
+        vhalf(x, in, uitofp(x, x.band(u(x, in, 0), x.k(0xFFFFu))));
+        return true;
+    case OP_V_CVT_F16_I16:
+        vhalf(x, in, sitofp(x, x.ashri(x.shli(u(x, in, 0), 16u), 16u)));
+        return true;
+    case OP_V_CVT_U16_F16:
+        vwrite(x, in, x.band(f32_to_u32(x, h(x, in, 0)), x.k(0xFFFFu)));
+        return true;
+    case OP_V_CVT_I16_F16:
+        vhalf_u16(x, in, iclamp(x, f32_to_i32(x, h(x, in, 0)), x.k((u32)-32768), x.k(32767)));
+        return true;
+    case OP_V_RCP_F16:
+        vhalf(x, in, x.fdiv(x.kf(1.0f), h(x, in, 0)));
+        return true;
+    case OP_V_SQRT_F16:
+        vhalf(x, in, x.funary(DXOP_Sqrt, h(x, in, 0)));
+        return true;
+    case OP_V_RSQ_F16:
+        vhalf(x, in, x.funary(DXOP_Rsqrt, h(x, in, 0)));
+        return true;
+    case OP_V_EXP_F16:
+        vhalf(x, in, x.funary(DXOP_Exp, h(x, in, 0)));
+        return true;
+    case OP_V_LOG_F16:
+        vhalf(x, in, x.funary(DXOP_Log, h(x, in, 0)));
+        return true;
+    case OP_V_FRACT_F16:
+        vhalf(x, in, x.funary(DXOP_Frc, h(x, in, 0)));
+        return true;
+    case OP_V_FLOOR_F16:
+        vhalf(x, in, x.funary(DXOP_Round_ni, h(x, in, 0)));
+        return true;
+    case OP_V_CEIL_F16:
+        vhalf(x, in, x.funary(DXOP_Round_pi, h(x, in, 0)));
+        return true;
+    case OP_V_TRUNC_F16:
+        vhalf(x, in, x.funary(DXOP_Round_z, h(x, in, 0)));
+        return true;
+    case OP_V_RNDNE_F16:
+        vhalf(x, in, x.funary(DXOP_Round_ne, h(x, in, 0)));
+        return true;
+    case OP_V_SIN_F16:
+        vhalf(x, in, sin_rev(x, DXOP_Sin, h(x, in, 0)));
+        return true;
+    case OP_V_COS_F16:
+        vhalf(x, in, sin_rev(x, DXOP_Cos, h(x, in, 0)));
+        return true;
+    case OP_V_MIN3_F16:
+        vhalf(x, in, x.fmin(x.fmin(h(x, in, 0), h(x, in, 1)), h(x, in, 2)));
+        return true;
+    case OP_V_MAX3_F16:
+        vhalf(x, in, x.fmax(x.fmax(h(x, in, 0), h(x, in, 1)), h(x, in, 2)));
+        return true;
+    case OP_V_MED3_F16:
+        vhalf(x, in, med3_f32(x, h(x, in, 0), h(x, in, 1), h(x, in, 2)));
+        return true;
+    case OP_V_MIN3_I16:
+    case OP_V_MAX3_I16:
+    case OP_V_MED3_I16:
+    case OP_V_MIN3_U16:
+    case OP_V_MAX3_U16:
+    case OP_V_MED3_U16: {
+        // Sign or zero extended to 32 bits, where the order is the same.
+        bool is_signed = in.op == OP_V_MIN3_I16 || in.op == OP_V_MAX3_I16 || in.op == OP_V_MED3_I16;
+        IrVal a = u16_src(x, in, 0, is_signed), b = u16_src(x, in, 1, is_signed),
+              c = u16_src(x, in, 2, is_signed);
+        IrVal r;
+        if (in.op == OP_V_MIN3_I16 || in.op == OP_V_MIN3_U16)
+            r = is_signed ? x.imin(x.imin(a, b), c) : x.umin(x.umin(a, b), c);
+        else if (in.op == OP_V_MAX3_I16 || in.op == OP_V_MAX3_U16)
+            r = is_signed ? x.imax(x.imax(a, b), c) : x.umax(x.umax(a, b), c);
+        else
+            r = is_signed ? med3_i32(x, a, b, c) : med3_u32(x, a, b, c);
+        vhalf_u16(x, in, r);
+        return true;
+    }
+    case OP_V_ADD_NC_U16:
+    case OP_V_SUB_NC_U16:
+    case OP_V_MUL_LO_U16:
+    case OP_V_MAX_U16:
+    case OP_V_MIN_U16:
+    case OP_V_LSHLREV_B16:
+    case OP_V_LSHRREV_B16:
+    case OP_V_ADD_NC_I16:
+    case OP_V_SUB_NC_I16:
+    case OP_V_MAX_I16:
+    case OP_V_MIN_I16:
+    case OP_V_ASHRREV_I16: {
+        bool is_signed = in.op == OP_V_ADD_NC_I16 || in.op == OP_V_SUB_NC_I16 || in.op == OP_V_MAX_I16 ||
+                         in.op == OP_V_MIN_I16 || in.op == OP_V_ASHRREV_I16;
+        IrVal a = u16_src(x, in, 0, is_signed && in.op != OP_V_ASHRREV_I16);
+        IrVal b = u16_src(x, in, 1, is_signed);
+        IrVal r;
+        switch (in.op) {
+        case OP_V_ADD_NC_U16:
+        case OP_V_ADD_NC_I16:
+            r = x.add(a, b);
+            break;
+        case OP_V_SUB_NC_U16:
+        case OP_V_SUB_NC_I16:
+            r = x.sub(a, b);
+            break;
+        case OP_V_MUL_LO_U16:
+            r = x.mul(a, b);
+            break;
+        case OP_V_MAX_U16:
+        case OP_V_MAX_I16:
+            r = is_signed ? x.imax(a, b) : x.umax(a, b);
+            break;
+        case OP_V_MIN_U16:
+        case OP_V_MIN_I16:
+            r = is_signed ? x.imin(a, b) : x.umin(a, b);
+            break;
+        case OP_V_LSHLREV_B16:
+            r = x.shl(b, x.band(a, x.k(15)));
+            break;
+        case OP_V_LSHRREV_B16:
+            r = x.lshr(b, x.band(a, x.k(15)));
+            break;
+        default:
+            r = x.ashr(b, x.band(a, x.k(15)));
+            break;
+        }
+        if (in.clamp) {
+            // Saturate to the result type's range (min, max and shifts cannot leave it).
+            if (in.op == OP_V_ADD_NC_I16 || in.op == OP_V_SUB_NC_I16)
+                r = iclamp(x, r, x.k((u32)-32768), x.k(32767));
+            else if (in.op == OP_V_ADD_NC_U16 || in.op == OP_V_MUL_LO_U16)
+                r = x.umin(r, x.k(0xFFFFu));
+            else if (in.op == OP_V_SUB_NC_U16)
+                r = x.imax(x.sub(a, b), x.k(0));
+        }
+        vhalf_u16(x, in, r);
+        return true;
+    }
+    case OP_V_PERMLANE16_B32:
+    case OP_V_PERMLANEX16_B32: {
+        bool x16 = in.op == OP_V_PERMLANEX16_B32;
+        bool fi = (in.op_sel & 1) != 0;
+        bool bc = (in.op_sel & 2) != 0;
+        // The lane select is {S2, S1}: S1 holds the nibbles of lanes 0-7 of each row, S2 those of 8-15.
+        IrVal l = x.lane;
+        IrVal idx = x.band(l, x.k(15));
+        IrVal m = x.sel(x.icmp(IR_ICMP_ULT, idx, x.k(8)), u(x, in, 1), u(x, in, 2));
+        IrVal row = x.band(l, x.k(~15u));
+        IrVal sl = x.bor(x16 ? x.bxor(row, x.k(16)) : row,
+                         x.band(x.lshr(m, x.mul(x.band(idx, x.k(7)), x.k(4))), x.k(15)));
+        IrVal r;
+        if (fi) {
+            r = read_lane(x, u(x, in, 0), sl);
+        } else {
+            // Both reads run in every lane: a lane may only be read while it takes part in the read.
+            IrVal v = read_lane(x, u(x, in, 0), sl);
+            IrVal active = x.nonzero(read_lane(x, x.bool32(ti_exec_cond(x)), sl));
+            r = x.sel(active, v, bc ? x.k(0) : ti_vgpr(x, in.dst[0].reg));
+        }
+        vwrite(x, in, r);
+        return true;
+    }
+    case OP_V_PACK_B32_F16:
+        vwrite(x, in, x.bor(x.f32tof16(h(x, in, 0)), x.shli(x.f32tof16(h(x, in, 1)), 16u)));
+        return true;
+    case OP_V_PK_FMAC_F16: {
+        IrVal a = pk_f16_pair(x, in, 0), b = pk_f16_pair(x, in, 1), d = dst_value(x, in);
+        IrVal lo = x.f32tof16(x.fmad(x.f16tof32(a), x.f16tof32(b), x.f16tof32(d)));
+        IrVal hi = x.f32tof16(
+            x.fmad(x.f16tof32(x.lshri(a, 16u)), x.f16tof32(x.lshri(b, 16u)), x.f16tof32(x.lshri(d, 16u))));
+        vwrite(x, in, x.bor(lo, x.shli(hi, 16u)));
+        return true;
+    }
+    case OP_V_SWAP_B32: {
+        // `if (EXEC) swap`, the registers as they are (both written directly, as the HLSL does).
+        IrVar va = x.vgpr_var[in.dst[0].reg & 255][t.lanes == 2 ? t.half : 0];
+        IrVar vb = x.vgpr_var[in.src[0].reg & 255][t.lanes == 2 ? t.half : 0];
+        IrVal a = ir_var_read(x.m, va), b = ir_var_read(x.m, vb);
+        IrVal exec = ti_exec_cond(x);
+        ir_var_write(x.m, va, x.sel(exec, b, a));
+        ir_var_write(x.m, vb, x.sel(exec, a, b));
+        return true;
+    }
+    default:
+        break;
+    }
+    translator_fail(t, "unsupported %s", rdna_op_name(in.op));
+    return false;
+}
+
+// --- VOP3P: packed 16-bit math and mixed precision FMA -----------------------------------------------
+
+static IrVal mix_source(IrTranslator& x, const RdnaInst& in, u32 i) {
+    // op_sel_hi set: a half from the op_sel-selected half; clear: a full float.
+    bool half = (in.op_sel_hi >> i) & 1;
+    IrVal bits = ti_src_u32(x, in, i, half ? TYPE_16 : TYPE_32);
+    IrVal v = !half ? x.as_f(bits) : x.f16tof32((in.op_sel >> i) & 1 ? x.lshri(bits, 16u) : bits);
+    if ((in.neg_hi >> i) & 1)
+        v = x.fabs(v); // for mix instructions, neg_hi is abs
+    if (in.src[i].neg)
+        v = x.fneg(v);
+    return v;
+}
+
+static IrVal packed_half(IrTranslator& x, const RdnaInst& in, u32 i, bool high) {
+    IrVal bits = ti_src_u32(x, in, i, TYPE_16);
+    bool sel = high ? (in.op_sel_hi >> i) & 1 : (in.op_sel >> i) & 1;
+    IrVal v = x.f16tof32(sel ? x.lshri(bits, 16u) : bits);
+    bool neg = high ? (in.neg_hi >> i) & 1 : in.src[i].neg;
+    return neg ? x.fneg(v) : v;
+}
+
+static IrVal packed_u16(IrTranslator& x, const RdnaInst& in, u32 i, bool high, bool is_signed) {
+    IrVal bits = ti_src_u32(x, in, i, TYPE_16);
+    bool sel = high ? (in.op_sel_hi >> i) & 1 : (in.op_sel >> i) & 1;
+    IrVal lo = sel ? x.lshri(bits, 16u) : x.band(bits, x.k(0xFFFFu));
+    return is_signed ? x.ashri(x.shli(lo, 16u), 16u) : lo;
+}
+
+static bool emit_vop3p(IrTranslator& x, const RdnaInst& in) {
+    switch (in.op) {
+    case OP_V_FMA_MIX_F32:
+        vfloat(x, in, x.fmad(mix_source(x, in, 0), mix_source(x, in, 1), mix_source(x, in, 2)));
+        return true;
+    case OP_V_FMA_MIXLO_F16:
+    case OP_V_FMA_MIXHI_F16: {
+        IrVal v = x.fmad(mix_source(x, in, 0), mix_source(x, in, 1), mix_source(x, in, 2));
+        if (in.clamp)
+            v = x.saturate(v);
+        IrVal dst = dst_value(x, in);
+        if (in.op == OP_V_FMA_MIXLO_F16)
+            vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), x.f32tof16(v)));
+        else
+            vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(x.f32tof16(v), 16u)));
+        return true;
+    }
+    case OP_V_PK_ADD_F16:
+    case OP_V_PK_MUL_F16:
+    case OP_V_PK_MAX_F16:
+    case OP_V_PK_MIN_F16:
+    case OP_V_PK_FMA_F16: {
+        IrVal r[2];
+        for (u32 hi = 0; hi < 2; hi++) {
+            IrVal a = packed_half(x, in, 0, hi), b = packed_half(x, in, 1, hi);
+            switch (in.op) {
+            case OP_V_PK_ADD_F16:
+                r[hi] = x.fadd(a, b);
+                break;
+            case OP_V_PK_MUL_F16:
+                r[hi] = x.fmul(a, b);
+                break;
+            case OP_V_PK_MAX_F16:
+                r[hi] = x.fmax(a, b);
+                break;
+            case OP_V_PK_MIN_F16:
+                r[hi] = x.fmin(a, b);
+                break;
+            default:
+                r[hi] = x.fmad(a, b, packed_half(x, in, 2, hi));
+                break;
+            }
+            if (in.clamp)
+                r[hi] = x.saturate(r[hi]);
+        }
+        vwrite(x, in, x.bor(x.f32tof16(r[0]), x.shli(x.f32tof16(r[1]), 16u)));
+        return true;
+    }
+    case OP_V_PK_LSHLREV_B16:
+    case OP_V_PK_LSHRREV_B16:
+    case OP_V_PK_ASHRREV_I16:
+    case OP_V_PK_ADD_I16:
+    case OP_V_PK_SUB_I16:
+    case OP_V_PK_MAX_I16:
+    case OP_V_PK_MIN_I16:
+    case OP_V_PK_ADD_U16:
+    case OP_V_PK_SUB_U16:
+    case OP_V_PK_MAX_U16:
+    case OP_V_PK_MIN_U16:
+    case OP_V_PK_MUL_LO_U16:
+    case OP_V_PK_MAD_I16:
+    case OP_V_PK_MAD_U16: {
+        bool is_signed = in.op == OP_V_PK_ASHRREV_I16 || in.op == OP_V_PK_ADD_I16 ||
+                         in.op == OP_V_PK_SUB_I16 || in.op == OP_V_PK_MAX_I16 || in.op == OP_V_PK_MIN_I16 ||
+                         in.op == OP_V_PK_MAD_I16;
+        IrVal r[2];
+        for (u32 hi = 0; hi < 2; hi++) {
+            IrVal a = packed_u16(x, in, 0, hi, is_signed && in.op != OP_V_PK_ASHRREV_I16);
+            IrVal b = packed_u16(x, in, 1, hi, is_signed);
+            switch (in.op) {
+            case OP_V_PK_LSHLREV_B16:
+                r[hi] = x.band(x.shl(b, x.band(a, x.k(15))), x.k(0xFFFFu));
+                break;
+            case OP_V_PK_LSHRREV_B16:
+                r[hi] = x.lshr(b, x.band(a, x.k(15)));
+                break;
+            case OP_V_PK_ASHRREV_I16:
+                r[hi] = x.band(x.ashr(b, x.band(a, x.k(15))), x.k(0xFFFFu));
+                break;
+            case OP_V_PK_ADD_I16:
+            case OP_V_PK_ADD_U16:
+                r[hi] = x.add(a, b);
+                break;
+            case OP_V_PK_SUB_I16:
+            case OP_V_PK_SUB_U16:
+                r[hi] = x.sub(a, b);
+                break;
+            case OP_V_PK_MUL_LO_U16:
+                r[hi] = x.mul(a, b);
+                break;
+            case OP_V_PK_MAX_I16:
+            case OP_V_PK_MAX_U16:
+                r[hi] = is_signed ? x.imax(a, b) : x.umax(a, b);
+                break;
+            case OP_V_PK_MIN_I16:
+            case OP_V_PK_MIN_U16:
+                r[hi] = is_signed ? x.imin(a, b) : x.umin(a, b);
+                break;
+            default:
+                r[hi] = x.add(x.mul(a, b), packed_u16(x, in, 2, hi, is_signed));
+                break;
+            }
+            if (in.clamp && in.op == OP_V_PK_SUB_U16)
+                r[hi] = x.imax(x.sub(a, b), x.k(0)); // the uint difference wraps
+            else if (in.clamp && is_signed)
+                r[hi] = iclamp(x, r[hi], x.k((u32)-32768), x.k(32767));
+            else if (in.clamp)
+                r[hi] = x.umin(r[hi], x.k(0xFFFFu));
+        }
+        vwrite(x, in, x.bor(x.band(r[0], x.k(0xFFFFu)), x.shli(x.band(r[1], x.k(0xFFFFu)), 16u)));
+        return true;
+    }
+    case OP_V_DOT2_F32_F16: {
+        IrVal a0 = packed_half(x, in, 0, false), a1 = packed_half(x, in, 0, true);
+        IrVal b0 = packed_half(x, in, 1, false), b1 = packed_half(x, in, 1, true);
+        vfloat(x, in, x.fadd(x.fadd(x.fmul(a0, b0), x.fmul(a1, b1)), x.as_f(ti_src_u32(x, in, 2))));
+        return true;
+    }
+    default:
+        translator_fail(x.t, "unsupported %s", rdna_op_name(in.op));
+        return false;
+    }
+}
+
+// --- DPP ---------------------------------------------------------------------------------------------
+
+// Source operand 0 read across lanes (begin_dpp): the lane each one reads, and which lanes write.
+static bool begin_dpp(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    IrVal v = ti_vgpr_data(x, in.src[0].reg);
+    u32 c = in.dpp.ctrl;
+    IrVal l = x.lane;
+    IrVal sl = IR_NONE, in_bounds = IR_NONE;
+    if (in.dpp.dpp8) {
+        u32 packed = 0;
+        for (u32 i = 0; i < 8; i++)
+            packed |= (u32)(in.dpp.sel8[i] & 7u) << (3 * i);
+        sl =
+            x.bor(x.band(l, x.k(~7u)), x.band(x.lshr(x.k(packed), x.mul(x.band(l, x.k(7)), x.k(3))), x.k(7)));
+    } else if (c <= 0xFF) {
+        sl = x.bor(x.band(l, x.k(~3u)), x.band(x.lshr(x.k(c), x.mul(x.band(l, x.k(3)), x.k(2))), x.k(3)));
+    } else if (c >= 0x101 && c <= 0x10F) {
+        u32 k = c - 0x100;
+        in_bounds = x.icmp(IR_ICMP_ULT, x.band(l, x.k(15)), x.k(16u - k));
+        sl = x.add(l, x.k(k));
+    } else if (c >= 0x111 && c <= 0x11F) {
+        u32 k = c - 0x110;
+        in_bounds = x.icmp(IR_ICMP_UGE, x.band(l, x.k(15)), x.k(k));
+        sl = x.sub(l, x.k(k));
+    } else if (c >= 0x121 && c <= 0x12F) {
+        u32 k = c - 0x120;
+        sl = x.bor(x.band(l, x.k(~15u)), x.band(x.add(l, x.k(16u - k)), x.k(15)));
+    } else if (c == 0x140 || c == 0x141) {
+        // Mirrors within the row or half-row: lane i reads lane 15 - i (7 - i).
+        sl = x.bxor(l, x.k(c == 0x140 ? 15u : 7u));
+    } else if (c >= 0x150 && c <= 0x15F) {
+        sl = x.bor(x.band(l, x.k(~15u)), x.k(c - 0x150));
+    } else if (c >= 0x160 && c <= 0x16F) {
+        sl = x.bxor(l, x.k(c - 0x160));
+    } else {
+        // Includes the wave shifts, rotates and row broadcasts of older generations (not in RDNA 2).
+        translator_fail(t, "unsupported DPP ctrl 0x%x on %s", c, rdna_op_name(in.op));
+        return false;
+    }
+    bool always_in_bounds = in_bounds == IR_NONE;
+    // Without FI, inactive source lanes are invalid sources: they read 0 with BOUND_CTRL (and in DPP8) and
+    // leave the destination unwritten otherwise, like source lanes out of the row.
+    bool check_source = !in.dpp.dpp8 && !in.dpp.fetch_inactive && !in.dpp.bound_ctrl;
+    IrVal exec = ti_exec_cond(x);
+    IrVal source = in.dpp.fetch_inactive ? v : x.sel(exec, v, x.k(0));
+    // The reads run in every lane (a lane may only be read while it takes part); bounds apply after. Rows
+    // never cross a 32-lane half, so the source is in the desktop wave.
+    IrVal lane = x.band(sl, x.k(31));
+    IrVal value = read_lane(x, source, lane);
+    IrVal source_active = check_source ? x.nonzero(read_lane(x, x.bool32(exec), lane)) : IR_NONE;
+    if (!always_in_bounds)
+        value = x.sel(in_bounds, value, x.k(0));
+    bool bounds_disable = !always_in_bounds && !in.dpp.bound_ctrl;
+    x.dpp_value = value;
+    x.dpp_enable = IR_NONE;
+    if (!in.dpp.dpp8 &&
+        (in.dpp.row_mask != 0xF || in.dpp.bank_mask != 0xF || bounds_disable || check_source)) {
+        IrVal row = t.half ? x.add(x.lshri(l, 4u), x.k(2)) : x.band(x.lshri(l, 4u), x.k(3));
+        IrVal en =
+            x.land(x.nonzero(x.band(x.lshr(x.k(in.dpp.row_mask), row), x.k(1))),
+                   x.nonzero(x.band(x.lshr(x.k(in.dpp.bank_mask), x.band(x.lshri(l, 2u), x.k(3))), x.k(1))));
+        if (bounds_disable)
+            en = x.land(en, in_bounds);
+        if (check_source)
+            en = x.land(en, source_active);
+        x.dpp_enable = en;
+        t.dpp_has_mask = true;
+    }
+    t.dpp_active = true;
+    return true;
+}
+
+bool ti_emit_alu(IrTranslator& x, const RdnaInst& in) {
+    switch (in.enc) {
+    case ENC_SOP1:
+    case ENC_SOP2:
+    case ENC_SOPC:
+    case ENC_SOPK:
+        return emit_scalar(x, in);
+    case ENC_VOP3P:
+        return emit_vop3p(x, in);
+    default:
+        break;
+    }
+    bool dpp = in.has_dpp;
+    if (dpp && !begin_dpp(x, in))
+        return false;
+    bool ok = rdna_op_encoding(in.op) == ENC_VOPC ? emit_compare(x, in) : emit_vector(x, in);
+    if (dpp) {
+        x.t.dpp_active = false;
+        x.t.dpp_has_mask = false;
+        x.dpp_value = x.dpp_enable = IR_NONE;
+    }
+    return ok;
+}

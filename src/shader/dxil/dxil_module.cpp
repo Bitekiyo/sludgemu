@@ -214,7 +214,7 @@ struct DxilModule {
     DxilArray<u32> const_table; // open-addressing hash of constant value handles (0 = empty)
     DxilArray<GlobalEntry> globals;
     DxilArray<FunctionEntry> functions;
-    DxilArray<u32> attr_sets; // DxilAttr masks
+    DxilArray<u32> attr_sets; // DxilFnAttr masks
     DxilArray<InstEntry> insts;
     DxilArray<u32> ops;
     DxilArray<BlockEntry> blocks;
@@ -1549,10 +1549,10 @@ static void write_attributes(Writer& wr) {
         u32 flag, kind;
     } k_attrs[] = {
         // in LLVM's kind order, as attribute sets are sorted
-        {DXIL_ATTR_NODUPLICATE, ATTR_NO_DUPLICATE},
-        {DXIL_ATTR_NOUNWIND, ATTR_NO_UNWIND},
-        {DXIL_ATTR_READNONE, ATTR_READ_NONE},
-        {DXIL_ATTR_READONLY, ATTR_READ_ONLY},
+        {DXIL_FN_NODUPLICATE, ATTR_NO_DUPLICATE},
+        {DXIL_FN_NOUNWIND, ATTR_NO_UNWIND},
+        {DXIL_FN_READNONE, ATTR_READ_NONE},
+        {DXIL_FN_READONLY, ATTR_READ_ONLY},
     };
     for (u32 i = 0; i < m->attr_sets.count; i++) {
         rec_begin(wr);

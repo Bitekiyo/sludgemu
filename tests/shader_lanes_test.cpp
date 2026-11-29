@@ -20,6 +20,7 @@
 
 #include "shader/rdna.h"
 #include "shader/translate.h"
+#include "shader/translate_ir.h"
 #include "test.h"
 
 // Program A: one console wave of 64 lanes. Stores 16 regions of 64 dwords (one per lane, at lane * 4
@@ -865,6 +866,32 @@ static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RE
     list->ResourceBarrier(1, &rb);
 }
 
+// The IR front end on the same program: it must translate to a module ir_verify accepts, except programs
+// whose graphs the HLSL dispatches because they can't be kept (irreducible, a loop with no way out), which
+// it refuses. Until the IR runs on the GPU this checks structure only. False if it failed (reported).
+static IrModule* g_ir;
+static u32 g_ir_programs;
+
+static bool check_ir_front_end(const u32* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
+                               const char* hlsl) {
+    if (!g_ir)
+        g_ir = ir_create();
+    TranslatedShader t = {};
+    IrShaderDesc desc;
+    IrTranslateOptions options = {};
+    bool dispatched = strstr(hlsl, "blocks dispatched: a loop with several entries") != nullptr ||
+                      strstr(hlsl, "blocks dispatched: a loop with no way out") != nullptr;
+    bool ok = shader_translate_ir(code, size, info, target, g_ir, &desc, &t, &options);
+    char error[256] = {};
+    bool good = ok ? !dispatched && ir_verify(g_ir, error, sizeof(error))
+                   : dispatched && strstr(t.error, "IR: control flow") != nullptr;
+    if (!good)
+        printf("FAIL shader lanes: IR front end: %s\n",
+               ok ? (dispatched ? "took a dispatched graph" : error) : t.error);
+    g_ir_programs += good;
+    return good;
+}
+
 // Translates `code` with `info` and runs one group of it; `out` gets the output buffer. With `expect`
 // (a list ending in nullptr), the HLSL must hold each text (with a leading '!': must not). False if any
 // step failed (reported).
@@ -873,6 +900,10 @@ static bool run_program(GpuBench& b, const u32* code, u32 size, const ShaderInfo
     TranslatedShader t = {};
     if (!shader_translate(code, size, info, b.target, &t)) {
         printf("FAIL shader lanes: translation failed: %s\n", t.error);
+        t.hlsl.release();
+        return false;
+    }
+    if (!check_ir_front_end(code, size, info, b.target, t.hlsl.data)) {
         t.hlsl.release();
         return false;
     }
@@ -1679,7 +1710,10 @@ void test_shader_lanes() {
             break;
         }
     }
-    printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes)\n", 9 + graphs + maskings,
-           b.target.wave_min, b.target.wave_max);
+    printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes), %u through the IR front end\n",
+           9 + graphs + maskings, b.target.wave_min, b.target.wave_max, g_ir_programs);
+    if (g_ir)
+        ir_destroy(g_ir);
+    g_ir = nullptr;
     bench_release(b);
 }

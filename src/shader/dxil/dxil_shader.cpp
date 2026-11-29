@@ -75,7 +75,7 @@ DxilValue dxil_resource_bind(DxilModule* m, const DxilResource& r) {
     return dxil_const_aggregate(m, dxil_type_named(m, DXIL_TYPE_RESBIND), fields, 4);
 }
 
-DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
+void dxil_resource_property_words(const DxilResource& r, u32 words[2]) {
     // Dword 0: kind (byte 0), then BaseAlignLog2:4 (0 = unknown), IsUAV, IsROV, IsGloballyCoherent,
     // SamplerCmpOrHasCounter. Dword 1: typed {comp type, comp count, samples}, stride or cbuffer size.
     u32 d0 = r.kind;
@@ -103,7 +103,14 @@ DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
         d1 = r.component_type | (u32)r.component_count << 8 | (u32)r.sample_count << 16;
         break;
     }
-    DxilValue fields[2] = {dxil_const_i32(m, d0), dxil_const_i32(m, d1)};
+    words[0] = d0;
+    words[1] = d1;
+}
+
+DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
+    u32 words[2];
+    dxil_resource_property_words(r, words);
+    DxilValue fields[2] = {dxil_const_i32(m, words[0]), dxil_const_i32(m, words[1])};
     return dxil_const_aggregate(m, dxil_type_named(m, DXIL_TYPE_RESPROPS), fields, 2);
 }
 

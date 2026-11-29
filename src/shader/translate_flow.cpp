@@ -954,6 +954,30 @@ static bool structure_pass(Structurer& s, bool emitting) {
 
 // --- the program's control flow ----------------------------------------------------------------------
 
+const char* flow_block_order(const Translator& t, u32* rpo, u32* count) {
+    const Program& p = t.program;
+    Flow f;
+    const char* why = nullptr;
+    if (!flow_alloc(f, p.block_count) || !flow_order(f, p)) {
+        why = "out of memory";
+    } else {
+        flow_predecessors(f, p);
+        flow_dominators(f);
+        if (!flow_reducible(f))
+            why = "a loop with several entries";
+        else if (!flow_loops(f))
+            why = "out of memory";
+        else if (!flow_loops_leave(f, p))
+            why = "a loop with no way out";
+    }
+    if (!why) {
+        memcpy(rpo, f.rpo, sizeof(u32) * f.reached);
+        *count = f.reached;
+    }
+    flow_release(f);
+    return why;
+}
+
 void emit_control_flow(Translator& t) {
     const Program& p = t.program;
     if (p.block_count == 1) {

@@ -109,7 +109,7 @@ const char* lane_mask_of(Translator& t, const char* bits) {
     return fmt(t, "lane_mask(%s)", bits);
 }
 
-static bool is_scalar_register(const RdnaOperand& o) {
+bool is_scalar_register(const RdnaOperand& o) {
     return o.kind == OPND_SGPR || (o.kind == OPND_SPECIAL && o.reg < 128 && o.reg != SRC_NULL);
 }
 
@@ -827,9 +827,7 @@ static bool emit_instruction(Translator& t, const RdnaInst& in) {
     }
 }
 
-// Exact lanes: instructions emitted once for the console wave. Scalar ones, and vector ones reaching
-// across lanes in ways one half at a time can't (they name both halves themselves).
-static bool whole_wave(const Translator& t, const RdnaInst& in) {
+bool whole_wave(const Translator& t, const RdnaInst& in) {
     switch (in.enc) {
     case ENC_SOP1:
     case ENC_SOP2:
@@ -855,18 +853,17 @@ static bool whole_wave(const Translator& t, const RdnaInst& in) {
     }
 }
 
-static bool is_valu(const RdnaInst& in) {
+bool is_valu(const RdnaInst& in) {
     RdnaEncoding base = rdna_op_encoding(in.op);
     return base == ENC_VOP1 || base == ENC_VOP2 || base == ENC_VOPC || base == ENC_VOP3 || base == ENC_VOP3P;
 }
 
-// Operands vector instructions read as lane masks (the lane's bit): selects and carries in.
-static bool mask_position(const RdnaInst& in, u32 i) {
+bool mask_position(const RdnaInst& in, u32 i) {
     return i == 2 && (in.op == OP_V_CNDMASK_B32 || in.op == OP_V_ADD_CO_CI_U32 ||
                       in.op == OP_V_SUB_CO_CI_U32 || in.op == OP_V_SUBREV_CO_CI_U32);
 }
 
-static bool writes_sgpr(const RdnaInst& in, u32 reg) {
+bool writes_sgpr(const RdnaInst& in, u32 reg) {
     for (u32 d = 0; d < 2; d++) {
         const RdnaOperand& o = in.dst[d];
         if (is_scalar_register(o) && ((reg - o.reg) & 127) < (o.count ? o.count : 1u))
@@ -1225,12 +1222,7 @@ static const char* thread_id(Translator& t, u32 axis, u32 half) {
     return tz == 1 ? "0u" : fmt(t, "(%s / %uu)", c, tx * ty);
 }
 
-// Desktop groups get 32 KiB of LDS, console ones up to 64 KiB.
-#define DESKTOP_MAX_LDS_BYTES 32768
-
-// The LDS the program's group allocates (all of it where the pipeline doesn't say), or 0 without LDS
-// accesses.
-static u32 program_lds_bytes(const Translator& t) {
+u32 program_lds_bytes(const Translator& t) {
     if (!t.uses_lds)
         return 0;
     return t.info->lds_bytes ? t.info->lds_bytes : 65536;

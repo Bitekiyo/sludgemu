@@ -839,6 +839,7 @@ void test_command_args();
 void test_shared_tiles();
 void test_dxil_writer();
 void test_shader_ir();
+void test_shader_translate_ir();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -869,6 +870,7 @@ int main() {
     test_layout_addressing();
     test_bcpack();
     test_shader_ir();
+    test_shader_translate_ir();
     test_shader_translate();
     test_console_pipeline();
     test_shader_lanes();
