@@ -561,13 +561,72 @@ static f64 seconds_now() {
     return (f64)now.QuadPart / (f64)frequency.QuadPart;
 }
 
-// The IR front end over the compute programs of a runtime dump: coverage (and why the others fail),
-// against the HLSL front end; then again with memory instructions stubbed out (IrTranslateOptions), which
-// shows what everything but memory covers, whether ir_verify accepts the modules, how long translation
-// takes and how many instructions ir_optimize leaves. A row per program goes to `csv_path` if given.
+// What one way of running the IR front end over a dump came to (ir_all).
+struct IrRunStats {
+    FailureCount failures[512], verify_failures[512];
+    u32 kinds, verify_kinds;
+    u32 ok, verified;
+    f64 time, max_time;
+    char slowest[32];
+    u64 built, final_insts;
+};
+
+// One program through the IR front end with `options`: counts, timing, ir_verify. False if translation
+// failed; `error` gets the failure or the ir_verify complaint.
+static bool ir_run(IrRunStats& s, const u8* code, u32 size, const ShaderInfo& info, IrModule* ir,
+                   TranslatedShader* out, const IrTranslateOptions* options, const char* key,
+                   IrShaderDesc* desc, f64* elapsed, bool* verified, char* error, u32 error_size) {
+    f64 t0 = seconds_now();
+    bool ok = shader_translate_ir(code, size, info, g_target, ir, desc, out, options);
+    *elapsed = seconds_now() - t0;
+    s.time += *elapsed;
+    *verified = false;
+    error[0] = 0;
+    if (!ok) {
+        snprintf(error, error_size, "%s", out->error);
+        count_failure(s.failures, &s.kinds, out->error, key);
+        return false;
+    }
+    s.ok++;
+    s.built += desc->insts_built;
+    s.final_insts += desc->insts_final;
+    if (*elapsed > s.max_time) {
+        s.max_time = *elapsed;
+        snprintf(s.slowest, sizeof(s.slowest), "%s", key);
+    }
+    *verified = ir_verify(ir, error, error_size);
+    if (*verified)
+        s.verified++;
+    else
+        count_failure(s.verify_failures, &s.verify_kinds, error, key);
+    return true;
+}
+
+static void print_ir_run(IrRunStats& s, u32 programs) {
+    printf("  %u translate, %u pass ir_verify\n", s.ok, s.verified);
+    if (s.ok)
+        printf("  translation %.2f ms per program on average, %.2f ms at most (%s)\n"
+               "  instructions %llu built, %llu after ir_optimize (%.1f%%)\n",
+               s.time * 1e3 / programs, s.max_time * 1e3, s.slowest, (unsigned long long)s.built,
+               (unsigned long long)s.final_insts, s.built ? 100.0 * (f64)s.final_insts / (f64)s.built : 0.0);
+    if (s.kinds) {
+        printf("  failures by reason:\n");
+        print_failures(s.failures, s.kinds, 40);
+    }
+    if (s.verify_kinds) {
+        printf("  ir_verify failures:\n");
+        print_failures(s.verify_failures, s.verify_kinds, 20);
+    }
+}
+
+// The IR front end over the compute programs of a runtime dump: coverage (and why the others fail) against
+// the HLSL front end, whether ir_verify accepts the modules, how long translation takes and how many
+// instructions ir_optimize leaves; then again with memory instructions stubbed out (IrTranslateOptions),
+// which shows what everything but memory covers. A row per program goes to `csv_path` if given.
 static int ir_all(const char* dir, const char* csv_path, bool verbose) {
-    static FailureCount real_failures[512], stub_failures[512], verify_failures[512];
-    u32 real_kinds = 0, stub_kinds = 0, verify_kinds = 0;
+    static IrRunStats real, stubbed;
+    memset(&real, 0, sizeof(real));
+    memset(&stubbed, 0, sizeof(stubbed));
     char pattern[MAX_PATH];
     snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
     WIN32_FIND_DATAA fd;
@@ -576,18 +635,15 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         return 1;
     FILE* csv = csv_path ? fopen(csv_path, "w") : nullptr;
     if (csv)
-        fprintf(
-            csv,
-            "key,code_bytes,hlsl_ok,hlsl_us,ir_ok,stub_ok,stub_us,insts_built,insts_final,verified,error\n");
+        fprintf(csv, "key,code_bytes,hlsl_ok,hlsl_us,ir_ok,ir_us,insts_built,insts_final,verified,stub_ok,"
+                     "stub_insts_final,error\n");
     IrModule* ir = ir_create();
     TranslatedShader out = {};
     IrShaderDesc desc;
     IrTranslateOptions stub = {};
     stub.stub_memory = true;
-    u32 programs = 0, hlsl_ok = 0, real_ok = 0, stub_ok = 0, verified = 0;
-    f64 hlsl_time = 0, real_time = 0, stub_time = 0, stub_max = 0;
-    u64 built = 0, final_insts = 0;
-    char slowest[32] = {};
+    u32 programs = 0, hlsl_ok = 0;
+    f64 hlsl_time = 0;
     do {
         char key[32] = {};
         snprintf(key, sizeof(key), "%.16s", fd.cFileName);
@@ -603,46 +659,25 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         programs++;
         f64 t0 = seconds_now();
         bool h = shader_translate(code, size, info, g_target, &out);
-        f64 t1 = seconds_now();
-        bool r = shader_translate_ir(code, size, info, g_target, ir, &desc, &out);
-        f64 t2 = seconds_now();
-        hlsl_time += t1 - t0;
-        real_time += t2 - t1;
+        f64 hlsl_elapsed = seconds_now() - t0;
+        hlsl_time += hlsl_elapsed;
         hlsl_ok += h;
-        real_ok += r;
-        if (!r)
-            count_failure(real_failures, &real_kinds, out.error, key);
-        f64 t3 = seconds_now();
-        bool s = shader_translate_ir(code, size, info, g_target, ir, &desc, &out, &stub);
-        f64 elapsed = seconds_now() - t3;
-        stub_time += elapsed;
-        bool v = false;
-        char error[256] = {};
-        if (s) {
-            stub_ok++;
-            built += desc.insts_built;
-            final_insts += desc.insts_final;
-            if (elapsed > stub_max) {
-                stub_max = elapsed;
-                snprintf(slowest, sizeof(slowest), "%s", key);
-            }
-            v = ir_verify(ir, error, sizeof(error));
-            if (v)
-                verified++;
-            else
-                count_failure(verify_failures, &verify_kinds, error, key);
-        } else {
-            snprintf(error, sizeof(error), "%s", out.error);
-            count_failure(stub_failures, &stub_kinds, out.error, key);
-        }
-        if (verbose && (!s || !v))
+        f64 elapsed = 0, stub_elapsed = 0;
+        bool verified = false, stub_verified = false;
+        char error[256] = {}, stub_error[256] = {};
+        bool r = ir_run(real, code, size, info, ir, &out, nullptr, key, &desc, &elapsed, &verified, error,
+                        sizeof(error));
+        u32 built = r ? desc.insts_built : 0, final_insts = r ? desc.insts_final : 0;
+        bool s = ir_run(stubbed, code, size, info, ir, &out, &stub, key, &desc, &stub_elapsed, &stub_verified,
+                        stub_error, sizeof(stub_error));
+        if (verbose && (!r || !verified))
             printf("%s: %s\n", key, error);
         if (csv) {
             for (char* p = error; *p; p++)
                 if (*p == ',' || *p == '\n')
                     *p = ';';
-            fprintf(csv, "%s,%u,%d,%.0f,%d,%d,%.0f,%u,%u,%d,%s\n", key, size, h, (t1 - t0) * 1e6, r, s,
-                    elapsed * 1e6, s ? desc.insts_built : 0, s ? desc.insts_final : 0, v, error);
+            fprintf(csv, "%s,%u,%d,%.0f,%d,%.0f,%u,%u,%d,%d,%u,%s\n", key, size, h, hlsl_elapsed * 1e6, r,
+                    elapsed * 1e6, built, final_insts, verified, s, s ? desc.insts_final : 0, error);
         }
         free(code);
     } while (FindNextFileA(find, &fd));
@@ -651,22 +686,12 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         fclose(csv);
     out.hlsl.release();
     ir_destroy(ir);
-    printf("%u compute programs: HLSL front end translates %u (%.1f s), IR front end %u (%.1f s)\n", programs,
-           hlsl_ok, hlsl_time, real_ok, real_time);
-    printf("IR failures:\n");
-    print_failures(real_failures, real_kinds, 20);
-    printf("\nWith memory instructions stubbed: %u translate, %u pass ir_verify\n", stub_ok, verified);
-    if (stub_ok)
-        printf("  translation %.2f ms per program on average, %.2f ms at most (%s)\n"
-               "  instructions %llu built, %llu after ir_optimize (%.1f%%)\n",
-               stub_time * 1e3 / programs, stub_max * 1e3, slowest, (unsigned long long)built,
-               (unsigned long long)final_insts, built ? 100.0 * (f64)final_insts / (f64)built : 0.0);
-    printf("Failures:\n");
-    print_failures(stub_failures, stub_kinds, 40);
-    if (verify_kinds) {
-        printf("ir_verify failures:\n");
-        print_failures(verify_failures, verify_kinds, 20);
-    }
+    printf("%u compute programs: HLSL front end translates %u (%.2f ms per program)\n", programs, hlsl_ok,
+           programs ? hlsl_time * 1e3 / programs : 0.0);
+    printf("IR front end:\n");
+    print_ir_run(real, programs);
+    printf("\nIR front end with memory instructions stubbed:\n");
+    print_ir_run(stubbed, programs);
     return 0;
 }
 
