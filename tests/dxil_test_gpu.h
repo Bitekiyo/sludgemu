@@ -1,0 +1,68 @@
+// Shared by the DXIL tests (writer, lowering): dxil.dll validation and a small D3D12 harness that runs
+// compute shaders over one output buffer and creates graphics and mesh pipelines.
+
+#pragma once
+
+#include <windows.h>
+
+#include <d3d12.h>
+#include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
+#include <dxcapi.h>
+
+#include "common/types.h"
+#include "shader/dxil/dxil_buffer.h"
+
+// Threads per compute group and dwords in the output buffer.
+#define THREADS 64
+// What the root SRV buffer (t0 space101 in BIND_SAMPLE) holds per dword.
+#define INFO_VALUE(i) (1000 + (i) * 7)
+
+// The DxcCreateInstance of a DXC DLL (dxil.dll, dxcompiler.dll), or null if it is missing.
+DxcCreateInstanceProc dxc_entry(const wchar_t* dll);
+// Validates a container with dxil.dll; with `sign`, in place (dxil.dll then writes its digest). True
+// if valid; prints the validator's messages otherwise.
+bool dxil_validate(IDxcValidator* validator, const char* what, DxilBytes& container, bool sign = false);
+// SLUDGE_DXIL_TEST_DUMP=<dir> writes the container there as <name>.dxil (for dxc -dumpbin / dxv).
+void dxil_dump(const char* name, const DxilBytes& code);
+
+struct Gpu {
+    ID3D12Device* device;
+    ID3D12CommandQueue* queue;
+    ID3D12CommandAllocator* allocator;
+    ID3D12GraphicsCommandList* list;
+    ID3D12Fence* fence;
+    u64 fence_value;
+    ID3D12Resource* output; // UAV, THREADS dwords
+    ID3D12Resource* readback;
+    ID3D12Resource* info;       // upload buffer read through a root SRV: INFO_VALUE(i)
+    ID3D12DescriptorHeap* heap; // slot 0: raw UAV of `output`, slot 1: null Texture2D
+    bool bypass;                // the runtime accepts the BYPASS digest
+    bool wave32;                // compute can run waves of 32 lanes ([WaveSize(32)])
+    bool mesh;                  // mesh shaders are supported
+    bool native16;              // native 16-bit shader operations are supported
+    bool doubles;               // double precision shader operations are supported
+};
+
+// False with a reason for machines without a shader model 6.6 device.
+bool gpu_init(Gpu& g, const char** why);
+void gpu_release(Gpu& g);
+
+// How a compute test binds its resources.
+enum Binding {
+    BIND_ROOT_UAV,               // u0: root UAV of the output
+    BIND_HEAP,                   // directly indexed heap (slot 0 = output)
+    BIND_ROOT_UAV_AND_CONSTANTS, // u0 + 8 root constants at b0 space100
+    BIND_SAMPLE,                 // heap + u0 + root SRV t0 space101 + static point sampler s0 space102
+};
+
+// Creates the pipeline (false if the runtime refuses it), runs one group and reads the output back.
+bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding binding, const u32* constants,
+                 u32* out);
+// With `depth`, the pipeline has a D32 depth target (for pixel shaders that write SV_Depth).
+bool make_graphics_pipeline(Gpu& g, const DxilBytes& vs, const DxilBytes& ps, bool depth = false);
+// A mesh + pixel pipeline through a pipeline state stream (R8G8B8A8 target).
+bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps);
+// Draws one mesh group into a MESH_TARGET_SIZE square R32G32B32A32_FLOAT target cleared to zero and
+// reads it back (MESH_TARGET_SIZE^2 * 4 floats, row-major).
+#define MESH_TARGET_SIZE 8
+bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps, f32* pixels);

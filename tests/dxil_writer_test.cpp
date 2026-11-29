@@ -10,19 +10,13 @@
 // ours). GPU parts are skipped without a shader model 6.6 device; validation without dxil.dll.
 
 #include <string.h>
-#include <windows.h>
 
-#include <d3d12.h>
-#include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
-#include <dxcapi.h>
-
+#include "dxil_test_gpu.h"
 #include "shader/dxil/dxil_bitstream.h"
 #include "shader/dxil/dxil_container.h"
 #include "shader/dxil/dxil_module.h"
 #include "shader/dxil/dxil_shader.h"
 #include "test.h"
-
-#define THREADS 64
 
 // dx.op opcodes used here (DXIL.rst).
 enum : u32 {
@@ -462,8 +456,6 @@ enum : u32 {
     OP_SAMPLE_LEVEL = 62,
     OP_RAW_BUFFER_LOAD = 139,
 };
-
-#define INFO_VALUE(i) (1000 + (i) * 7)
 
 static bool build_sample_cs(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
@@ -1098,55 +1090,6 @@ static void test_bit_fields() {
 // --- dxil.dll
 // ------------------------------------------------------------------------------------------------
 
-// A blob over memory we own, for the validator.
-struct MemoryBlob : IDxcBlob {
-    void* data;
-    SIZE_T size;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
-        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDxcBlob)) {
-            *out = this;
-            return S_OK;
-        }
-        *out = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
-    ULONG STDMETHODCALLTYPE Release() override { return 1; }
-    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return data; }
-    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return size; }
-};
-
-static DxcCreateInstanceProc dxc_entry(const wchar_t* dll) {
-    HMODULE module = LoadLibraryW(dll);
-    return module ? (DxcCreateInstanceProc)GetProcAddress(module, "DxcCreateInstance") : nullptr;
-}
-
-// Validates a container with dxil.dll; with `sign`, in place (dxil.dll then writes its digest). True
-// if valid; prints the validator's messages otherwise.
-static bool validate(IDxcValidator* validator, const char* what, DxilBytes& container, bool sign = false) {
-    MemoryBlob blob;
-    blob.data = container.data;
-    blob.size = container.size;
-    IDxcOperationResult* result = nullptr;
-    HRESULT status = E_FAIL;
-    UINT32 flags = sign ? DxcValidatorFlags_InPlaceEdit : DxcValidatorFlags_Default;
-    if (SUCCEEDED(validator->Validate(&blob, flags, &result)) && result)
-        result->GetStatus(&status);
-    if (FAILED(status)) {
-        IDxcBlobEncoding* errors = nullptr;
-        if (result)
-            result->GetErrorBuffer(&errors);
-        printf("FAIL dxil writer: %s does not validate:\n%.*s\n", what,
-               errors ? (int)errors->GetBufferSize() : 0,
-               errors ? (const char*)errors->GetBufferPointer() : "");
-        if (errors)
-            errors->Release();
-    }
-    if (result)
-        result->Release();
-    return SUCCEEDED(status);
-}
-
 // The retail hash against dxil.dll: DXC output (signed by dxil.dll) must carry our digest.
 static void check_retail_hash_on_dxc_output() {
     DxcCreateInstanceProc create = dxc_entry(L"dxcompiler.dll");
@@ -1185,363 +1128,7 @@ static void check_retail_hash_on_dxc_output() {
 // --- GPU
 // ------------------------------------------------------------------------------------------------------
 
-struct Gpu {
-    ID3D12Device* device;
-    ID3D12CommandQueue* queue;
-    ID3D12CommandAllocator* allocator;
-    ID3D12GraphicsCommandList* list;
-    ID3D12Fence* fence;
-    u64 fence_value;
-    ID3D12Resource* output; // UAV, THREADS dwords
-    ID3D12Resource* readback;
-    ID3D12Resource* info;       // upload buffer read through a root SRV: INFO_VALUE(i)
-    ID3D12DescriptorHeap* heap; // slot 0: raw UAV of `output`, slot 1: null Texture2D
-    bool bypass;                // the runtime accepts the BYPASS digest
-    bool wave32;                // compute can run waves of 32 lanes ([WaveSize(32)])
-    bool mesh;                  // mesh shaders are supported
-    bool native16;              // native 16-bit shader operations are supported
-};
-
-static void release(IUnknown* object) {
-    if (object)
-        object->Release();
-}
-
-static ID3D12Resource* make_buffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
-                                   D3D12_RESOURCE_STATES state, u32 bytes) {
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = heap;
-    D3D12_RESOURCE_DESC desc = {};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = bytes;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = flags;
-    ID3D12Resource* r = nullptr;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-                                               IID_PPV_ARGS(&r))))
-        return nullptr;
-    return r;
-}
-
-static bool gpu_init(Gpu& g, const char** why) {
-    memset(&g, 0, sizeof(g));
-    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g.device)))) {
-        *why = "no D3D12 device";
-        return false;
-    }
-    D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_6};
-    if (FAILED(g.device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
-        sm.HighestShaderModel < D3D_SHADER_MODEL_6_6) {
-        *why = "no shader model 6.6";
-        return false;
-    }
-    D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED bypass = {};
-    g.bypass = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED, &bypass,
-                                                       sizeof(bypass))) &&
-               bypass.Supported;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
-    g.wave32 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
-               o1.WaveOps && o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
-    g.native16 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
-                 o4.Native16BitShaderOpsSupported;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
-    g.mesh = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))) &&
-             o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
-    D3D12_COMMAND_QUEUE_DESC qd = {};
-    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    g.output = make_buffer(g.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_COMMON, THREADS * 4);
-    g.readback = make_buffer(g.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
-                             D3D12_RESOURCE_STATE_COPY_DEST, THREADS * 4);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 2;
-    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    g.info = make_buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
-                         D3D12_RESOURCE_STATE_GENERIC_READ, THREADS * 4);
-    if (!g.output || !g.readback || !g.info ||
-        FAILED(g.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.queue))) ||
-        FAILED(
-            g.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.allocator))) ||
-        FAILED(g.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.allocator, nullptr,
-                                           IID_PPV_ARGS(&g.list))) ||
-        FAILED(g.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence))) ||
-        FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap)))) {
-        *why = "cannot create D3D12 objects";
-        return false;
-    }
-    g.list->Close();
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
-    uav.Format = DXGI_FORMAT_R32_TYPELESS;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uav.Buffer.NumElements = THREADS;
-    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    D3D12_CPU_DESCRIPTOR_HANDLE slot = g.heap->GetCPUDescriptorHandleForHeapStart();
-    g.device->CreateUnorderedAccessView(g.output, nullptr, &uav, slot);
-    D3D12_SHADER_RESOURCE_VIEW_DESC null_texture = {};
-    null_texture.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    null_texture.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    null_texture.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    null_texture.Texture2D.MipLevels = 1;
-    slot.ptr += g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    g.device->CreateShaderResourceView(nullptr, &null_texture, slot);
-    u32* p = nullptr;
-    if (FAILED(g.info->Map(0, nullptr, (void**)&p))) {
-        *why = "cannot map the upload buffer";
-        return false;
-    }
-    for (u32 i = 0; i < THREADS; i++)
-        p[i] = INFO_VALUE(i);
-    g.info->Unmap(0, nullptr);
-    return true;
-}
-
-static void gpu_release(Gpu& g) {
-    release(g.heap);
-    release(g.info);
-    release(g.readback);
-    release(g.output);
-    release(g.fence);
-    release(g.list);
-    release(g.allocator);
-    release(g.queue);
-    release(g.device);
-}
-
-static ID3D12RootSignature* make_root(Gpu& g, const D3D12_ROOT_PARAMETER1* params, u32 count,
-                                      D3D12_ROOT_SIGNATURE_FLAGS flags,
-                                      const D3D12_STATIC_SAMPLER_DESC* sampler = nullptr) {
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs = {};
-    rs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rs.Desc_1_1.NumParameters = count;
-    rs.Desc_1_1.pParameters = params;
-    rs.Desc_1_1.Flags = flags;
-    rs.Desc_1_1.NumStaticSamplers = sampler ? 1 : 0;
-    rs.Desc_1_1.pStaticSamplers = sampler;
-    ID3DBlob* blob = nullptr;
-    ID3D12RootSignature* root = nullptr;
-    if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&rs, &blob, nullptr)))
-        g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-                                      IID_PPV_ARGS(&root));
-    release(blob);
-    return root;
-}
-
-static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES before,
-                    D3D12_RESOURCE_STATES after) {
-    D3D12_RESOURCE_BARRIER rb = {};
-    rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    rb.Transition.pResource = r;
-    rb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    rb.Transition.StateBefore = before;
-    rb.Transition.StateAfter = after;
-    list->ResourceBarrier(1, &rb);
-}
-
-// How a compute test binds its resources.
-enum Binding { BIND_ROOT_UAV, BIND_HEAP, BIND_ROOT_UAV_AND_CONSTANTS, BIND_SAMPLE };
-
-// Creates the pipeline (false if the runtime refuses it), runs one group and reads the output back.
-static bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding binding,
-                        const u32* constants, u32* out) {
-    D3D12_ROOT_PARAMETER1 params[2] = {};
-    u32 count = 0;
-    D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-    D3D12_STATIC_SAMPLER_DESC sampler = {};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    sampler.RegisterSpace = 102;
-    if (binding == BIND_HEAP) {
-        flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
-    } else if (binding == BIND_SAMPLE) {
-        flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        params[1].Descriptor.RegisterSpace = 101;
-        count = 2;
-    } else {
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        count = 1;
-        if (binding == BIND_ROOT_UAV_AND_CONSTANTS) {
-            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[1].Constants.RegisterSpace = 100;
-            params[1].Constants.Num32BitValues = 8;
-            count = 2;
-        }
-    }
-    ID3D12RootSignature* root =
-        make_root(g, params, count, flags, binding == BIND_SAMPLE ? &sampler : nullptr);
-    if (!root) {
-        printf("FAIL dxil writer: %s: cannot create the root signature\n", what);
-        return false;
-    }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
-    pd.pRootSignature = root;
-    pd.CS.pShaderBytecode = code.data;
-    pd.CS.BytecodeLength = code.size;
-    ID3D12PipelineState* pso = nullptr;
-    HRESULT hr = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
-    if (FAILED(hr)) {
-        printf("FAIL dxil writer: %s: pipeline creation failed (0x%08lx)\n", what, (unsigned long)hr);
-        release(root);
-        return false;
-    }
-    g.allocator->Reset();
-    g.list->Reset(g.allocator, pso);
-    barrier(g.list, g.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    g.list->SetComputeRootSignature(root);
-    if (binding == BIND_HEAP) {
-        g.list->SetDescriptorHeaps(1, &g.heap);
-    } else if (binding == BIND_SAMPLE) {
-        g.list->SetDescriptorHeaps(1, &g.heap);
-        g.list->SetComputeRootUnorderedAccessView(0, g.output->GetGPUVirtualAddress());
-        g.list->SetComputeRootShaderResourceView(1, g.info->GetGPUVirtualAddress());
-    } else {
-        g.list->SetComputeRootUnorderedAccessView(0, g.output->GetGPUVirtualAddress());
-        if (binding == BIND_ROOT_UAV_AND_CONSTANTS)
-            g.list->SetComputeRoot32BitConstants(1, 8, constants, 0);
-    }
-    g.list->Dispatch(1, 1, 1);
-    barrier(g.list, g.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    g.list->CopyResource(g.readback, g.output);
-    barrier(g.list, g.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-    g.list->Close();
-    ID3D12CommandList* lists[] = {g.list};
-    g.queue->ExecuteCommandLists(1, lists);
-    g.queue->Signal(g.fence, ++g.fence_value);
-    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    g.fence->SetEventOnCompletion(g.fence_value, done);
-    WaitForSingleObject(done, 10000);
-    CloseHandle(done);
-    release(pso);
-    release(root);
-    if (g.fence->GetCompletedValue() < g.fence_value) {
-        printf("FAIL dxil writer: %s: the GPU did not finish\n", what);
-        return false;
-    }
-    u32* p = nullptr;
-    D3D12_RANGE range = {0, THREADS * 4};
-    if (FAILED(g.readback->Map(0, &range, (void**)&p)))
-        return false;
-    memcpy(out, p, THREADS * 4);
-    D3D12_RANGE none = {0, 0};
-    g.readback->Unmap(0, &none);
-    return true;
-}
-
-// With `depth`, the pipeline has a D32 depth target (for pixel shaders that write SV_Depth).
-static bool make_graphics_pipeline(Gpu& g, const DxilBytes& vs, const DxilBytes& ps, bool depth = false) {
-    ID3D12RootSignature* root =
-        make_root(g, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
-    if (!root)
-        return false;
-    D3D12_INPUT_ELEMENT_DESC input = {
-        "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-    pd.pRootSignature = root;
-    pd.VS = {vs.data, vs.size};
-    pd.PS = {ps.data, ps.size};
-    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    pd.SampleMask = 0xFFFFFFFFu;
-    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    pd.RasterizerState.DepthClipEnable = TRUE;
-    pd.InputLayout = {&input, 1};
-    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pd.NumRenderTargets = 1;
-    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    pd.SampleDesc.Count = 1;
-    if (depth) {
-        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-        pd.DepthStencilState.DepthEnable = TRUE;
-        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-    }
-    ID3D12PipelineState* pso = nullptr;
-    HRESULT hr = g.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
-    if (FAILED(hr))
-        printf("FAIL dxil writer: graphics pipeline creation failed (0x%08lx)\n", (unsigned long)hr);
-    release(pso);
-    release(root);
-    return SUCCEEDED(hr);
-}
-
 static u32 g_validated, g_pipelines, g_runs;
-
-// SLUDGE_DXIL_TEST_DUMP=<dir> writes every container there (for dxc -dumpbin / dxv).
-static void dump(const char* name, const DxilBytes& code) {
-    char dir[MAX_PATH];
-    DWORD n = GetEnvironmentVariableA("SLUDGE_DXIL_TEST_DUMP", dir, sizeof(dir));
-    if (n == 0 || n >= sizeof(dir))
-        return;
-    char path[MAX_PATH + 64];
-    snprintf(path, sizeof(path), "%s\\%s.dxil", dir, name);
-    FILE* f = fopen(path, "wb");
-    if (f) {
-        fwrite(code.data, 1, code.size, f);
-        fclose(f);
-    }
-}
-
-// A mesh + pixel pipeline through a pipeline state stream.
-static bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps) {
-    ID3D12Device2* device2 = nullptr;
-    if (FAILED(g.device->QueryInterface(IID_PPV_ARGS(&device2))))
-        return false;
-    ID3D12RootSignature* root = make_root(g, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_NONE);
-    // Subobjects are pointer-aligned: the type, then the payload.
-    struct alignas(void*) RootSub {
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
-        ID3D12RootSignature* root;
-    };
-    struct alignas(void*) ShaderSub {
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
-        D3D12_SHADER_BYTECODE code;
-    };
-    struct alignas(void*) TargetsSub {
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
-        D3D12_RT_FORMAT_ARRAY formats;
-    };
-    struct alignas(void*) RasterSub {
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
-        D3D12_RASTERIZER_DESC desc;
-    };
-    struct Stream {
-        RootSub root;
-        ShaderSub ms;
-        ShaderSub ps;
-        TargetsSub targets;
-        RasterSub raster;
-    } stream = {};
-    stream.root.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
-    stream.root.root = root;
-    stream.ms.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
-    stream.ms.code = {ms.data, ms.size};
-    stream.ps.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
-    stream.ps.code = {ps.data, ps.size};
-    stream.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
-    stream.targets.formats.NumRenderTargets = 1;
-    stream.targets.formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    stream.raster.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
-    stream.raster.desc.FillMode = D3D12_FILL_MODE_SOLID;
-    stream.raster.desc.CullMode = D3D12_CULL_MODE_NONE;
-    stream.raster.desc.DepthClipEnable = TRUE;
-    D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(stream), &stream};
-    ID3D12PipelineState* pso = nullptr;
-    HRESULT hr = root ? device2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso)) : E_FAIL;
-    if (FAILED(hr))
-        printf("FAIL dxil writer: mesh pipeline creation failed (0x%08lx)\n", (unsigned long)hr);
-    release(pso);
-    release(root);
-    release(device2);
-    return SUCCEEDED(hr);
-}
 
 static void check_store_output(const char* what, const u32* out) {
     u32 wrong = 0;
@@ -1571,7 +1158,7 @@ static void test_large(Gpu* g) {
         char what[64];
         snprintf(what, sizeof(what), "program of %u steps", k_steps[i]);
         if (validator) {
-            bool valid = validate(validator, what, code);
+            bool valid = dxil_validate(validator, what, code);
             CHECK(valid);
             g_validated += valid;
         }
@@ -1659,13 +1246,13 @@ void test_dxil_writer() {
     if (built && create_validator &&
         SUCCEEDED(create_validator(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
         for (u32 s = 0; s < S_COUNT; s++) {
-            dump(k_names[s], code[s][0]);
-            bool valid = validate(validator, k_names[s], code[s][0]);
+            dxil_dump(k_names[s], code[s][0]);
+            bool valid = dxil_validate(validator, k_names[s], code[s][0]);
             CHECK(valid);
             g_validated += valid;
             DxilBytes signed_copy;
             signed_copy.append(code[s][1].data, code[s][1].size);
-            if (validate(validator, k_names[s], signed_copy, true))
+            if (dxil_validate(validator, k_names[s], signed_copy, true))
                 CHECK(memcmp(signed_copy.data + 4, code[s][1].data + 4, 16) == 0);
             signed_copy.release();
         }
