@@ -114,6 +114,11 @@ static void test_job_heap_order() {
     CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 3);
     CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 1);
     CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 2);
+    // Compute programs before graphics ones, however large.
+    CHECK(shader_job_heap_push(&heap, job_with(1), 300 + SHADER_GRAPHICS_COST_CLASS));
+    CHECK(shader_job_heap_push(&heap, job_with(2), 600000));
+    CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 2);
+    CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 1);
     shader_job_heap_free(&heap);
 
     // Against a sort, with jobs going in and out in between.
@@ -206,9 +211,8 @@ static void test_pick() {
     CHECK(shader_pick(s) == PICK_COMPILE);
 }
 
-#define BURST   SHADER_WAIT_BURST_US
-#define RESERVE SHADER_WAIT_RESERVE_US
-#define SHARE   SHADER_WAIT_REFILL_SHARE
+#define BURST SHADER_WAIT_BURST_US
+#define SHARE SHADER_WAIT_REFILL_SHARE
 
 // How long waits starting with `balance` left may run back to back until it reaches `floor`.
 static u64 drain_time(s64 balance, s64 floor) {
@@ -231,15 +235,14 @@ static void test_wait_budget() {
     shader_wait_budget_end(&b, deadline);
     CHECK(b.waiters == 0);
     CHECK(b.balance_us >= -1 && b.balance_us <= 1);
-    // Spent: draws don't wait; dispatches still may, from the reserve.
+    // Spent: draws don't wait; dispatches wait without a deadline, drawing the balance below zero.
     t = deadline;
     CHECK(shader_wait_budget_begin(&b, t, false) == 0);
     CHECK(b.waiters == 0);
-    deadline = shader_wait_budget_begin(&b, t, true);
-    CHECK(deadline + 2 >= t + drain_time(0, -RESERVE) && deadline <= t + drain_time(0, -RESERVE) + 2);
-    // A draw starting while the dispatch overdraws doesn't wait (it would wait past zero).
+    CHECK(shader_wait_budget_begin(&b, t, true) == SHADER_WAIT_NO_DEADLINE);
+    CHECK(b.waiters == 1);
+    // A draw starting while the dispatch waits doesn't wait (it would wait past zero).
     CHECK(shader_wait_budget_begin(&b, t + 100000, false) == 0);
-    // The dispatch ends early: what it didn't use stays.
     shader_wait_budget_end(&b, t + 750000);
     s64 expected = 0 - 750000 + 750000 / SHARE;
     CHECK(b.balance_us >= expected - 1 && b.balance_us <= expected + 1);
@@ -257,6 +260,11 @@ static void test_wait_budget() {
     CHECK(shader_wait_budget_begin(&b, deadline + 20000, false) == 0);
     CHECK(shader_wait_budget_begin(&b, deadline + 20000 + 20000 * SHARE, false) != 0);
     shader_wait_budget_end(&b, deadline + 20000 + 20000 * SHARE);
+    // A long dispatch wait takes the balance down to minus the burst only: draws wait again soon after.
+    t = deadline + 20000 + 20000 * SHARE + 1000;
+    CHECK(shader_wait_budget_begin(&b, t, true) == SHADER_WAIT_NO_DEADLINE);
+    shader_wait_budget_end(&b, t + 30000000);
+    CHECK(b.balance_us == -(s64)BURST);
     // The refill stops at the burst, however long nothing waits.
     t = deadline + 3600000000ull;
     deadline = shader_wait_budget_begin(&b, t, false);
@@ -268,10 +276,10 @@ static void test_wait_budget() {
     CHECK(b.balance_us == balance && b.waiters == 0);
 }
 
-// Threads waiting for builds of random lengths, draws and dispatches, against the bounds the budget
-// promises: no stall longer than draining the burst and the reserve, and no more waiting over any 30 s
-// than the burst, the reserve and the refill. Simulated in steps of a millisecond (a wait ends at the
-// first step past its deadline: an overrun of up to a step, paid back).
+// Threads waiting for builds of random lengths for draws, against the bounds the budget promises: no
+// stall longer than draining the burst, and no more waiting over any 30 s than the burst and the refill.
+// (Dispatches wait for their builds whatever the budget.) Simulated in steps of a millisecond (a wait ends at
+// the first step past its deadline: an overrun of up to a step, paid back).
 #define SIM_STEP_US  1000
 #define SIM_STEPS    600000 // ten minutes
 #define SIM_THREADS  5
@@ -306,8 +314,7 @@ static void test_wait_budget_bounds() {
                 u64 build = r < 70   ? (u64)(r + 1) * 2000
                             : r < 95 ? (u64)(r - 69) * 100000
                                      : (u64)(r - 94) * 4000000;
-                bool dispatch = (seed >> 8) & 1;
-                u64 deadline = shader_wait_budget_begin(&b, now, dispatch);
+                u64 deadline = shader_wait_budget_begin(&b, now, false);
                 if (deadline) {
                     th.waiting = true;
                     th.until = now + build < deadline ? now + build : deadline;
@@ -325,7 +332,7 @@ static void test_wait_budget_bounds() {
             longest_run = run;
     }
     CHECK(waits > 1000 && skipped > 1000); // the budget was spent often, and refilled often
-    CHECK(longest_run * SIM_STEP_US <= drain_time(BURST, -RESERVE) + SIM_SLACK_US);
+    CHECK(longest_run * SIM_STEP_US <= drain_time(BURST, 0) + SIM_SLACK_US);
     u64 in_window = 0, most = 0;
     for (u32 step = 0; step < SIM_STEPS; step++) {
         in_window += blocked[step];
@@ -334,7 +341,7 @@ static void test_wait_budget_bounds() {
         if (in_window > most)
             most = in_window;
     }
-    CHECK(most * SIM_STEP_US <= BURST + RESERVE + (u64)SIM_WINDOW * SIM_STEP_US / SHARE + SIM_SLACK_US);
+    CHECK(most * SIM_STEP_US <= BURST + (u64)SIM_WINDOW * SIM_STEP_US / SHARE + SIM_SLACK_US);
 }
 
 void test_shader_schedule() {

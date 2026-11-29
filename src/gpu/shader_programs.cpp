@@ -317,10 +317,13 @@ void shader_wait_end(ShaderWait* wait) {
 }
 
 u32 shader_wait_ms_left(u64 deadline_us) {
+    if (deadline_us == SHADER_WAIT_NO_DEADLINE)
+        return INFINITE - 1;
     u64 now = shader_wait_now_us();
     if (!deadline_us || now >= deadline_us)
         return 0;
-    return (u32)((deadline_us - now + 999) / 1000);
+    u64 ms = (deadline_us - now + 999) / 1000;
+    return ms < INFINITE - 1 ? (u32)ms : INFINITE - 1;
 }
 
 void shader_program_hurry(ShaderProgram* p) {
@@ -1024,8 +1027,10 @@ ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderI
     }
     ReleaseSRWLockExclusive(&g_program_lock);
     // A program no queue holds would never be built, and a draw waiting for it would wait forever.
-    // Ordered by code size: the HLSL, and with it the compile, grows with it.
-    if (p && !queue({p, nullptr, nullptr}, false, code_size)) {
+    // Ordered by code size: the HLSL, and with it the compile, grows with it. Compute programs first:
+    // dispatches wait until theirs are built (see shader_schedule.h), draws skip what isn't.
+    u64 cost = (u64)code_size + (info.stage == SHADER_COMPUTE ? 0 : SHADER_GRAPHICS_COST_CLASS);
+    if (p && !queue({p, nullptr, nullptr}, false, cost)) {
         InterlockedExchange((volatile LONG*)&p->state, PROGRAM_FAILED);
         WakeByAddressAll((void*)&p->state);
     }

@@ -5,9 +5,11 @@
 // pipelines also depend on the formats drawn to, which console pipelines leave to the bound
 // targets: they are made on a worker thread when a draw first uses a set of formats, and the draw
 // waits for them (and for the programs). A console never skips a draw, and one pass of a multi-pass
-// effect left out looks broken where a late frame only looks late. Waits are bounded, though (by the
-// budget in gpu/shader_schedule.h: titles take a long stall for a hang); a draw whose pipeline isn't
-// made by the end of its wait is skipped, and the pipeline made urgently, for the next frames.
+// effect left out looks broken where a late frame only looks late. Waits for draws are bounded, though
+// (by the budget in gpu/shader_schedule.h: titles take a long stall for a hang); a draw whose pipeline
+// isn't made by the end of its wait is skipped, and the pipeline made urgently, for the next frames.
+// Dispatches wait until their pipeline is made: GPU work reading what a skipped one didn't write hangs
+// or faults the GPU.
 //
 // So that draws seldom wait, the formats each pipeline was drawn with are remembered, in memory and in
 // the shader cache's record log, by the pipeline's identity (its programs and fixed-function state).
@@ -53,9 +55,9 @@ static const ConsoleClass k_pipeline_state_class = {
 
 static void* const* g_pipeline_state_table = nullptr;
 static ID3D12Device* g_device = nullptr;
+static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
 
 static void unlist_pipeline(ConsolePipelineState* pso);
-static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
 
 static void pipeline_state_destroy(void* object) {
     ConsolePipelineState* pso = (ConsolePipelineState*)object;
@@ -128,10 +130,10 @@ void console_pipeline_state_init() {
                                                  ARRAY_COUNT(k_pipeline_state_entries), k_pipeline_state_impl,
                                                  ARRAY_COUNT(k_pipeline_state_impl));
     g_device = gpu_device(); // opens the shader cache, which holds the variants drawn before
-    load_known_variants();
-}
     if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&g_device2))))
         g_device2 = nullptr;
+    load_known_variants();
+}
 
 static ConsolePipelineState* new_pipeline_state(bool compute, void* root_signature, const void* packet,
                                                 usize packet_size) {
@@ -935,8 +937,6 @@ static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, con
     return desktop;
 }
 
-static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature) {
-    const ShaderBinary& cs = pso->programs[0]->binary;
 // A pipeline state stream subobject: its type, then its description, the next one pointer aligned.
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void*) StreamPart {
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
@@ -991,6 +991,8 @@ static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const P
     return desktop;
 }
 
+static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature) {
+    const ShaderBinary& cs = pso->programs[0]->binary;
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
@@ -1010,10 +1012,10 @@ static PipelineOutputs variant_key(const ConsolePipelineState* pso, const Pipeli
     memset(&key, 0, sizeof(key));
     if (!pso->compute && outputs)
         key = *outputs;
-    const ShaderProgram* ps = pso->programs[1];
-    if (!pso->fixed.depth_stencil.DepthEnable && !pso->fixed.depth_stencil.StencilEnable &&
     if (pso->mesh)
         key.rect_list = 0; // the mesh shader decides what it draws
+    const ShaderProgram* ps = pso->programs[1];
+    if (!pso->fixed.depth_stencil.DepthEnable && !pso->fixed.depth_stencil.StencilEnable &&
         !(ps && ps->binary.ps_writes_depth))
         key.depth_format = DXGI_FORMAT_UNKNOWN;
     return key;
@@ -1184,7 +1186,7 @@ static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wai
             continue;
         if (p->state == PROGRAM_FAILED)
             return SHADER_WAIT_FAILED;
-        if (p->wait_ran_out)
+        if (p->wait_ran_out && !pso->compute) // dispatches wait for good (see shader_schedule.h)
             return SHADER_WAIT_LATE;
         begin_wait(wait, begun, pso->compute);
         ShaderWaitResult r = shader_program_wait(p, wait->deadline_us);
@@ -1213,7 +1215,7 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             // One built ahead is made at background speed (urgent jobs run at full speed already).
             if (v->builder)
                 gpu_job_hurry(v->builder);
-            if (v->wait_ran_out) {
+            if (v->wait_ran_out && !pso->compute) {
                 r = SHADER_WAIT_LATE;
             } else {
                 begin_wait(&wait, &begun, pso->compute);
