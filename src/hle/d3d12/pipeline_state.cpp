@@ -14,8 +14,9 @@
 // So that draws seldom wait, the formats each pipeline was drawn with are remembered, in memory and in
 // the shader cache's record log, by the pipeline's identity (its programs and fixed-function state).
 // A pipeline created with an identity drawn with before, in this run or an earlier one, gets those
-// desktop pipelines made in the background once its programs are built. A pipeline equal to one
-// still alive (created again, or derived without changes) uses that one's desktop pipelines.
+// desktop pipelines made in the background once its programs are built; compute pipelines, which have
+// one desktop pipeline, always get it made then. A pipeline equal to one still alive (created again, or
+// derived without changes) uses that one's desktop pipelines.
 //
 // (The formats aren't predicted from the console pipeline itself: its packet holds them only in
 // hardware encodings, which don't tell the desktop format of the view bound (sRGB or not, the stand-in
@@ -1494,6 +1495,12 @@ static void pipeline_created(ConsolePipelineState* pso) {
         return;
     PrepareJob found;
     found.count = known_find(pso->identity, found.outputs);
+    // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
+    // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile.
+    if (!found.count && pso->compute) {
+        found.outputs[0] = variant_key(pso, nullptr);
+        found.count = 1;
+    }
     if (!found.count)
         return;
     PrepareJob* job = (PrepareJob*)malloc(sizeof(PrepareJob));
