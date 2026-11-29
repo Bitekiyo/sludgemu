@@ -17,6 +17,11 @@
 //                                                    timing, instruction and wave operation counts
 //                                                    (-o: a CSV row per program)
 //   shader_tool ir-dump <dir> <key> [--stub-memory]  one program's IR as text
+//   shader_tool dxil-all <dir> [--pso] [--dxc] [-v]  the DXIL backend (IR front end + lowering) over a
+//                                                    runtime dump's compute programs: coverage, timing,
+//                                                    dxil.dll validation; --pso creates each pipeline
+//                                                    with the emulator's root signature, --dxc times
+//                                                    the HLSL path on the same programs
 //
 // Translations are for a desktop device running compute waves of 32 lanes; --wave <min> <max> (before
 // the command) names another range of wave sizes.
@@ -33,7 +38,12 @@
 #include <string.h>
 #include <windows.h>
 
+#include <d3d12.h>
+#include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
+#include <dxcapi.h>
+
 #include "shader/console_pipeline.h"
+#include "shader/dxil/dxil_from_ir.h"
 #include "shader/dxil_ops.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
@@ -604,7 +614,8 @@ struct IrRunStats {
 // end translates the program (a failure then counts as a gap).
 static bool ir_run(IrRunStats& s, const u8* code, u32 size, const ShaderInfo& info, IrModule* ir,
                    TranslatedShader* out, const IrTranslateOptions* options, const char* key, bool hlsl_ok,
-                   IrShaderDesc* desc, f64* elapsed, bool* verified, u32* waves, char* error, u32 error_size) {
+                   IrShaderDesc* desc, f64* elapsed, bool* verified, u32* waves, char* error,
+                   u32 error_size) {
     f64 t0 = seconds_now();
     bool ok = shader_translate_ir(code, size, info, g_target, ir, desc, out, options);
     *elapsed = seconds_now() - t0;
@@ -731,8 +742,8 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         if (csv) {
             csv_field(error);
             csv_field(hlsl_error);
-            fprintf(csv, "%s,%u,%d,%.0f,%d,%.0f,%u,%u,%u,%d,%d,%u,%s,%s\n", key, size, h, hlsl_elapsed * 1e6, r,
-                    elapsed * 1e6, built, final_insts, waves, verified, s, s ? desc.insts_final : 0, error,
+            fprintf(csv, "%s,%u,%d,%.0f,%d,%.0f,%u,%u,%u,%d,%d,%u,%s,%s\n", key, size, h, hlsl_elapsed * 1e6,
+                    r, elapsed * 1e6, built, final_insts, waves, verified, s, s ? desc.insts_final : 0, error,
                     hlsl_error);
         }
         free(code);
@@ -789,6 +800,338 @@ static int ir_dump_one(const char* dir, const char* key, bool stub_memory) {
     ir_destroy(ir);
     free(code);
     return ok ? 0 : 1;
+}
+
+// --- the DXIL backend --------------------------------------------------------------------------------
+
+// A blob over a container we own, for the validator.
+struct ContainerBlob : IDxcBlob {
+    const DxilBytes* bytes;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDxcBlob)) {
+            *out = this;
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return bytes->data; }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return bytes->size; }
+};
+
+static DxcCreateInstanceProc dxc_entry(const wchar_t* dll) {
+    HMODULE module = LoadLibraryW(dll);
+    return module ? (DxcCreateInstanceProc)GetProcAddress(module, "DxcCreateInstance") : nullptr;
+}
+
+// dxil.dll's verdict on a container; false with its first complaint in `error`.
+static bool validate_container(IDxcValidator* validator, const DxilBytes& code, char* error, u32 error_size) {
+    ContainerBlob blob;
+    blob.bytes = &code;
+    IDxcOperationResult* result = nullptr;
+    HRESULT status = E_FAIL;
+    if (SUCCEEDED(validator->Validate(&blob, DxcValidatorFlags_Default, &result)) && result)
+        result->GetStatus(&status);
+    if (FAILED(status)) {
+        IDxcBlobEncoding* errors = nullptr;
+        if (result)
+            result->GetErrorBuffer(&errors);
+        const char* text = errors ? (const char*)errors->GetBufferPointer() : "";
+        u32 length = errors ? (u32)errors->GetBufferSize() : 0;
+        u32 n = 0;
+        while (n < length && text[n] && text[n] != '\n' && n + 1 < error_size)
+            n++;
+        snprintf(error, error_size, "validation: %.*s", (int)n, text);
+        if (errors)
+            errors->Release();
+    }
+    if (result)
+        result->Release();
+    return SUCCEEDED(status);
+}
+
+// The desktop root signature the emulator gives a compute program (hle/d3d12/root_signature.cpp,
+// create_desktop_signature), rebuilt from what the dump keeps: the user data as root constants (b0
+// space100, covering the graphics layout, which starts higher), a root SRV/UAV per root descriptor
+// (register = parameter index, space100), the descriptor shadow (t0 space101), the program's inline
+// samplers as static samplers (s<i> space103) and directly indexed heaps.
+static ID3D12RootSignature* emulator_root_signature(ID3D12Device* device, const ShaderInfo& info,
+                                                    const TranslatedShader& t, char* error, u32 error_size) {
+    u32 end = CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
+    for (u32 i = 0; i < info.parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++)
+        end = info.parameters[i].sgpr + info.parameters[i].dwords;
+    end += (info.resource_heap_sgpr != NO_HEAP_SGPR) + (info.sampler_heap_sgpr != NO_HEAP_SGPR);
+    u32 graphics_end = end + CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
+    D3D12_ROOT_PARAMETER1 params[2 + SHADER_MAX_ROOT_PARAMETERS] = {};
+    u32 count = 0;
+    D3D12_ROOT_PARAMETER1& user = params[count++];
+    user.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    user.Constants.Num32BitValues = (graphics_end + 3) & ~3u;
+    user.Constants.RegisterSpace = 100;
+    u32 dwords = user.Constants.Num32BitValues;
+    for (u32 i = 0; i < info.parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++) {
+        UserDataKind kind = info.parameters[i].kind;
+        if (kind != USER_DATA_ROOT_CBV && kind != USER_DATA_ROOT_SRV && kind != USER_DATA_ROOT_UAV)
+            continue;
+        D3D12_ROOT_PARAMETER1& p = params[count++];
+        p.ParameterType =
+            kind == USER_DATA_ROOT_UAV ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p.Descriptor.ShaderRegister = i;
+        p.Descriptor.RegisterSpace = 100;
+        p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        dwords += 2;
+    }
+    if (dwords + 2 <= 64) {
+        D3D12_ROOT_PARAMETER1& p = params[count++];
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p.Descriptor.RegisterSpace = SHADER_DESCRIPTOR_SHADOW_SPACE;
+        p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        dwords += 2;
+    }
+    D3D12_STATIC_SAMPLER_DESC1 samplers[SHADER_MAX_INLINE_SAMPLERS] = {};
+    for (u32 k = 0; k < t.sampler_count; k++) {
+        const InlineSampler& in = t.samplers[k];
+        D3D12_STATIC_SAMPLER_DESC1& d = samplers[k];
+        d.Filter = (D3D12_FILTER)in.filter;
+        d.AddressU = (D3D12_TEXTURE_ADDRESS_MODE)in.address[0];
+        d.AddressV = (D3D12_TEXTURE_ADDRESS_MODE)in.address[1];
+        d.AddressW = (D3D12_TEXTURE_ADDRESS_MODE)in.address[2];
+        d.MipLODBias = in.mip_bias;
+        d.MaxAnisotropy = in.max_anisotropy;
+        d.ComparisonFunc = (D3D12_COMPARISON_FUNC)in.comparison;
+        d.BorderColor = (D3D12_STATIC_BORDER_COLOR)in.border_color;
+        d.MinLOD = in.min_lod;
+        d.MaxLOD = in.max_lod;
+        d.ShaderRegister = k;
+        d.RegisterSpace = SHADER_INLINE_SAMPLER_SPACE;
+        d.Flags = in.unnormalized ? D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES : D3D12_SAMPLER_FLAG_NONE;
+    }
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
+    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
+    versioned.Desc_1_2.NumParameters = count;
+    versioned.Desc_1_2.pParameters = params;
+    versioned.Desc_1_2.NumStaticSamplers = t.sampler_count;
+    versioned.Desc_1_2.pStaticSamplers = samplers;
+    versioned.Desc_1_2.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                               D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* message = nullptr;
+    ID3D12RootSignature* root = nullptr;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&versioned, &blob, &message)))
+        snprintf(error, error_size, "root signature: %s",
+                 message ? (const char*)message->GetBufferPointer() : "cannot serialize");
+    else if (FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                IID_PPV_ARGS(&root))))
+        snprintf(error, error_size, "root signature: CreateRootSignature failed");
+    if (blob)
+        blob->Release();
+    if (message)
+        message->Release();
+    return root;
+}
+
+// A step of the DXIL backend, timed, with its failures by reason.
+struct DxilStep {
+    const char* name;
+    u32 ok;
+    f64 time;
+    FailureCount failures[512];
+    u32 kinds;
+};
+
+static void step_failed(DxilStep& s, const char* error, const char* key, bool verbose) {
+    count_failure(s.failures, &s.kinds, error, key);
+    if (verbose)
+        printf("%s: %s: %s\n", key, s.name, error);
+}
+
+// The DXIL backend as the emulator runs it (shader_translate_ir -> dxil_from_ir, the container hash the
+// runtime takes) over a runtime dump's compute programs, then what the emulator never does per program:
+// dxil.dll validation, and with --pso a compute pipeline on the device with the root signature the
+// emulator would give it (the runtime checks the container's flags and bind list against it). With
+// --dxc, the programs the IR front end translates are also translated to HLSL and compiled by DXC, for
+// the time the backend saves.
+static int dxil_all(const char* dir, bool pso, bool dxc, bool verbose) {
+    static DxilStep translate = {"IR front end"}, lower = {"DXIL lowering"}, validate = {"validation"},
+                    pipeline = {"pipeline"}, compile = {"DXC"};
+    DxcCreateInstanceProc dxil_create = dxc_entry(L"dxil.dll");
+    DxcCreateInstanceProc dxc_create = dxc ? dxc_entry(L"dxcompiler.dll") : nullptr;
+    IDxcValidator* validator = nullptr;
+    IDxcCompiler3* compiler = nullptr;
+    if (!dxil_create || FAILED(dxil_create(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
+        fprintf(stderr, "dxil.dll is missing: cannot validate\n");
+        return 1;
+    }
+    if (dxc && (!dxc_create || FAILED(dxc_create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))) {
+        fprintf(stderr, "dxcompiler.dll is missing\n");
+        return 1;
+    }
+    ID3D12Device* device = nullptr;
+    DxilHashMode hash = DXIL_HASH_RETAIL;
+    if (pso) {
+        if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+            fprintf(stderr, "no D3D12 device\n");
+            return 1;
+        }
+        D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED bypass = {};
+        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED, &bypass,
+                                                  sizeof(bypass))) &&
+            bypass.Supported)
+            hash = DXIL_HASH_BYPASS;
+    }
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return 1;
+    IrModule* ir = ir_create();
+    DxilLowering* lowering = dxil_lowering_create();
+    IrShaderDesc* desc = (IrShaderDesc*)calloc(1, sizeof(IrShaderDesc));
+    TranslatedShader out = {}, hlsl = {};
+    DxilBytes code;
+    u32 programs = 0;
+    u64 dxil_bytes = 0, dxc_bytes = 0;
+    f64 max_build = 0;
+    char slowest[32] = {};
+    do {
+        char key[32] = {};
+        snprintf(key, sizeof(key), "%.16s", fd.cFileName);
+        ShaderInfo info;
+        u8* bytes = nullptr;
+        u32 size = 0;
+        if (!load_dump(dir, key, &info, &bytes, &size))
+            continue;
+        if (info.stage != SHADER_COMPUTE) {
+            free(bytes);
+            continue;
+        }
+        programs++;
+        char error[256] = {};
+        f64 t0 = seconds_now();
+        bool ok = shader_translate_ir(bytes, size, info, g_target, ir, desc, &out);
+        f64 t1 = seconds_now();
+        translate.time += t1 - t0;
+        if (!ok)
+            step_failed(translate, out.error, key, verbose);
+        if (ok) {
+            translate.ok++;
+            code.clear();
+            ok = dxil_from_ir(lowering, ir, desc->desc, hash, &code, error, sizeof(error));
+            f64 t2 = seconds_now();
+            lower.time += t2 - t1;
+            if (t2 - t0 > max_build) {
+                max_build = t2 - t0;
+                snprintf(slowest, sizeof(slowest), "%s", key);
+            }
+            if (!ok)
+                step_failed(lower, error, key, verbose);
+        }
+        if (ok) {
+            lower.ok++;
+            dxil_bytes += code.size;
+            f64 t2 = seconds_now();
+            ok = validate_container(validator, code, error, sizeof(error));
+            validate.time += seconds_now() - t2;
+            if (!ok)
+                step_failed(validate, error, key, verbose);
+        }
+        if (ok) {
+            validate.ok++;
+            if (device) {
+                f64 t3 = seconds_now();
+                ID3D12RootSignature* root = emulator_root_signature(device, info, out, error, sizeof(error));
+                ID3D12PipelineState* state = nullptr;
+                if (root) {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+                    pd.pRootSignature = root;
+                    pd.CS = {code.data, code.size};
+                    HRESULT hr = device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&state));
+                    if (FAILED(hr))
+                        snprintf(error, sizeof(error), "CreateComputePipelineState failed (0x%08lx)",
+                                 (unsigned long)hr);
+                }
+                pipeline.time += seconds_now() - t3;
+                if (state) {
+                    pipeline.ok++;
+                    state->Release();
+                } else {
+                    step_failed(pipeline, error, key, verbose);
+                }
+                if (root)
+                    root->Release();
+            }
+            if (compiler) {
+                f64 t4 = seconds_now();
+                bool translated = shader_translate(bytes, size, info, g_target, &hlsl);
+                IDxcResult* result = nullptr;
+                IDxcBlob* object = nullptr;
+                HRESULT status = E_FAIL;
+                if (translated) {
+                    DxcBuffer source = {hlsl.hlsl.data, hlsl.hlsl.length, DXC_CP_UTF8};
+                    const wchar_t* args[] = {L"-E",     L"main",          L"-T",
+                                             L"cs_6_6", L"-O3",           L"-HV",
+                                             L"2021",   L"-Qstrip_debug", L"-Qstrip_reflect"};
+                    if (SUCCEEDED(compiler->Compile(&source, args, ARRAY_COUNT(args), nullptr,
+                                                    IID_PPV_ARGS(&result))))
+                        result->GetStatus(&status);
+                    if (SUCCEEDED(status))
+                        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
+                }
+                compile.time += seconds_now() - t4;
+                if (object) {
+                    compile.ok++;
+                    dxc_bytes += object->GetBufferSize();
+                    object->Release();
+                } else {
+                    step_failed(compile, translated ? "the HLSL does not compile" : hlsl.error, key, verbose);
+                }
+                if (result)
+                    result->Release();
+            }
+        }
+        free(bytes);
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+    printf("%u compute programs (container hash: %s)\n", programs,
+           hash == DXIL_HASH_BYPASS ? "bypass" : "retail");
+    printf("  IR front end translates %u (%.2f ms per program)\n", translate.ok,
+           programs ? translate.time * 1e3 / programs : 0.0);
+    printf("  DXIL lowering writes %u (%.3f ms per program, %.1f KiB on average); the slowest build %.2f ms "
+           "(%s)\n",
+           lower.ok, translate.ok ? lower.time * 1e3 / translate.ok : 0.0,
+           lower.ok ? (f64)dxil_bytes / lower.ok / 1024.0 : 0.0, max_build * 1e3, slowest);
+    printf("  dxil.dll validates %u (%.2f ms per program)\n", validate.ok,
+           lower.ok ? validate.time * 1e3 / lower.ok : 0.0);
+    if (device)
+        printf("  compute pipelines created with the emulator's root signature: %u (%.2f ms per program)\n",
+               pipeline.ok, validate.ok ? pipeline.time * 1e3 / validate.ok : 0.0);
+    if (compiler)
+        printf(
+            "  for comparison, HLSL + DXC: %u of them compile (%.2f ms per program, %.1f KiB on average)\n",
+            compile.ok, validate.ok ? compile.time * 1e3 / validate.ok : 0.0,
+            compile.ok ? (f64)dxc_bytes / compile.ok / 1024.0 : 0.0);
+    DxilStep* steps[] = {&translate, &lower, &validate, &pipeline, &compile};
+    for (u32 i = 0; i < ARRAY_COUNT(steps); i++) {
+        if (!steps[i]->kinds)
+            continue;
+        printf("%s failures:\n", steps[i]->name);
+        print_failures(steps[i]->failures, steps[i]->kinds, 30);
+    }
+    out.hlsl.release();
+    hlsl.hlsl.release();
+    code.release();
+    free(desc);
+    dxil_lowering_destroy(lowering);
+    ir_destroy(ir);
+    if (compiler)
+        compiler->Release();
+    validator->Release();
+    if (device)
+        device->Release();
+    return 0;
 }
 
 // --- pipelines ---------------------------------------------------------------------------------------
@@ -1013,9 +1356,19 @@ int main(int argc, char** argv) {
     }
     if (argc >= 4 && strcmp(argv[1], "ir-dump") == 0)
         return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
+    if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0) {
+        bool pso = false, dxc = false, verbose = false;
+        for (int i = 3; i < argc; i++) {
+            pso |= strcmp(argv[i], "--pso") == 0;
+            dxc |= strcmp(argv[i], "--dxc") == 0;
+            verbose |= strcmp(argv[i], "-v") == 0;
+        }
+        return dxil_all(argv[2], pso, dxc, verbose);
+    }
     fprintf(stderr,
             "usage: shader_tool [--wave <min> <max>] disasm <code.bin> | stats <dir> [filter] | "
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
-            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory]\n");
+            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory] | "
+            "dxil-all <dir> [--pso] [--dxc] [-v]\n");
     return 1;
 }
