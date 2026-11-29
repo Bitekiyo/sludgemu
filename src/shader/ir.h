@@ -1,0 +1,217 @@
+// The shader IR: what the translator builds from console programs and the DXIL backend writes out.
+//
+// A thin SSA layer over DXIL's own semantics (LLVM 3.7 instructions and dx.op intrinsics), so lowering
+// to DXIL is one to one. The translator writes registers as variables (ir_var_read/ir_var_write) and the
+// builder turns them into SSA values as it goes (Braun et al., "Simple and Efficient Construction of SSA
+// Form", CC 2013): blocks are created up front from the console block graph, filled in order, and
+// sealed once all their predecessors are known. Building folds what it can (constants, identities,
+// bitcast pairs, selects on known conditions, compares of broadcast masks) and numbers pure values
+// within a block; ir_optimize then removes dead code and numbers pure values along the dominator tree.
+//
+// Values are typed scalars (DXIL is scalar): i1 conditions, i32 register bits, i64, f32 and f64 for
+// arithmetic (registers stay i32 and float math goes through bitcasts, which folding cancels), and the
+// DXIL aggregate types that some dx.op calls return, read with ir_extract. Resources are handles made by
+// dx.op calls (createHandleFromHeap/annotateHandle, createHandleFromBinding); groupshared memory and
+// local arrays are i32 arrays addressed by element.
+//
+// Plain data, no device, no allocation per instruction: everything lives in a few growable pools owned
+// by the IrModule. One module per program; not thread safe (one per worker).
+
+#pragma once
+
+#include "common/types.h"
+
+struct Text;
+
+typedef u32 IrVal;   // a value; IR_NONE is no value
+typedef u32 IrBlock; // a basic block; IR_NO_BLOCK is none
+typedef u32 IrVar;   // a variable (a console register, spill slot, ...) the builder turns into SSA
+typedef u32 IrArray; // an i32 array: groupshared memory or a function-local array
+
+#define IR_NONE     0u
+#define IR_NO_BLOCK 0xFFFFFFFFu
+
+enum IrType : u8 {
+    IR_VOID,
+    IR_I1,
+    IR_I16,
+    IR_I32,
+    IR_I64,
+    IR_F16,
+    IR_F32,
+    IR_F64,
+    // DXIL's named types, which dx.op calls take and return.
+    IR_HANDLE,      // %dx.types.Handle
+    IR_RESBIND,     // %dx.types.ResBind {i32 lower, i32 upper, i32 space, i8 class}
+    IR_RESPROPS,    // %dx.types.ResourceProperties {i32, i32}
+    IR_RESRET_I32,  // %dx.types.ResRet.i32 {i32 x4, i32 status}
+    IR_RESRET_F32,  // %dx.types.ResRet.f32 {f32 x4, i32 status}
+    IR_RESRET_F16,  // %dx.types.ResRet.f16
+    IR_RESRET_I16,  // %dx.types.ResRet.i16
+    IR_CBUFRET_I32, // %dx.types.CBufRet.i32 {i32 x4}
+    IR_CBUFRET_F32, // %dx.types.CBufRet.f32 {f32 x4}
+    IR_DIMENSIONS,  // %dx.types.Dimensions {i32 x4}
+    IR_FOURI32,     // %dx.types.fouri32 {i32 x4} (ballots)
+    IR_SPLITDOUBLE, // %dx.types.splitdouble {i32, i32}
+    IR_SAMPLEPOS,   // %dx.types.SamplePos {f32, f32}
+    IR_TYPE_COUNT,
+};
+
+enum IrBinOp : u8 {
+    IR_ADD, IR_SUB, IR_MUL, IR_UDIV, IR_SDIV, IR_UREM, IR_SREM,
+    IR_SHL, IR_LSHR, IR_ASHR, IR_AND, IR_OR, IR_XOR,
+    IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV, IR_FREM,
+};
+
+enum IrCastOp : u8 {
+    IR_TRUNC, IR_ZEXT, IR_SEXT, IR_FPTOUI, IR_FPTOSI, IR_UITOFP, IR_SITOFP, IR_FPTRUNC, IR_FPEXT, IR_BITCAST,
+};
+
+// LLVM's predicate numbering (FCMP 0-15, ICMP 32-41), as bitcode records take them.
+enum IrPred : u8 {
+    IR_FCMP_FALSE = 0, IR_FCMP_OEQ, IR_FCMP_OGT, IR_FCMP_OGE, IR_FCMP_OLT, IR_FCMP_OLE, IR_FCMP_ONE,
+    IR_FCMP_ORD, IR_FCMP_UNO, IR_FCMP_UEQ, IR_FCMP_UGT, IR_FCMP_UGE, IR_FCMP_ULT, IR_FCMP_ULE,
+    IR_FCMP_UNE, IR_FCMP_TRUE,
+    IR_ICMP_EQ = 32, IR_ICMP_NE, IR_ICMP_UGT, IR_ICMP_UGE, IR_ICMP_ULT, IR_ICMP_ULE, IR_ICMP_SGT,
+    IR_ICMP_SGE, IR_ICMP_SLT, IR_ICMP_SLE,
+};
+
+enum IrAtomicOp : u8 {
+    IR_ATOMIC_XCHG, IR_ATOMIC_ADD, IR_ATOMIC_SUB, IR_ATOMIC_AND, IR_ATOMIC_OR, IR_ATOMIC_XOR,
+    IR_ATOMIC_SMAX, IR_ATOMIC_SMIN, IR_ATOMIC_UMAX, IR_ATOMIC_UMIN,
+};
+
+enum IrArrayKind : u8 {
+    IR_ARRAY_GROUPSHARED, // addrspace(3) global
+    IR_ARRAY_LOCAL,       // a function-local alloca (indexed registers)
+};
+
+// What a dx.op call does, from the op table (shader/dxil_ops.inc), which drives folding, value numbering
+// and dead code removal: readnone calls are pure, readonly ones read memory (numbered only between
+// writes), others have side effects and are never removed.
+enum IrOpAttr : u8 {
+    IR_OP_READNONE,
+    IR_OP_READONLY,
+    IR_OP_SIDE_EFFECTS,
+};
+
+struct IrModule;
+
+// --- module ---------------------------------------------------------------------------------------------
+
+IrModule* ir_create();
+void ir_destroy(IrModule* m);
+// Empties the module for the next program, keeping its pools' memory.
+void ir_reset(IrModule* m);
+
+// --- constants and types ----------------------------------------------------------------------------------
+
+IrVal ir_const_bool(IrModule* m, bool v);
+IrVal ir_const_i16(IrModule* m, u16 v);
+IrVal ir_const_i32(IrModule* m, u32 v);
+IrVal ir_const_i64(IrModule* m, u64 v);
+IrVal ir_const_f16(IrModule* m, u16 bits);
+IrVal ir_const_f32(IrModule* m, u32 bits);
+IrVal ir_const_f64(IrModule* m, u64 bits);
+IrVal ir_undef(IrModule* m, IrType type);
+// A constant of a DXIL aggregate (IR_RESBIND, IR_RESPROPS), from its fields' values.
+IrVal ir_const_struct(IrModule* m, IrType type, const u32* fields, u32 count);
+
+IrType ir_type(const IrModule* m, IrVal v);
+// The constant's bits (zero extended) if `v` is an integer, float or bool constant.
+bool ir_const_value(const IrModule* m, IrVal v, u64* bits);
+
+// --- blocks and control flow ----------------------------------------------------------------------------
+//
+// The entry block is the first one created. Every block ends with exactly one terminator.
+
+IrBlock ir_block(IrModule* m);
+void ir_set_block(IrModule* m, IrBlock b); // where instructions go from now on
+IrBlock ir_current_block(const IrModule* m);
+// All predecessors of `b` are known (their terminators are emitted): its incomplete phis get operands.
+void ir_seal(IrModule* m, IrBlock b);
+
+void ir_br(IrModule* m, IrBlock target);
+void ir_cbr(IrModule* m, IrVal cond, IrBlock if_true, IrBlock if_false);
+void ir_switch(IrModule* m, IrVal value, IrBlock fallback, const u32* cases, const IrBlock* targets, u32 count);
+void ir_ret(IrModule* m);
+
+// --- variables (SSA construction) ------------------------------------------------------------------------
+
+IrVar ir_var(IrModule* m, IrType type);
+void ir_var_write(IrModule* m, IrVar var, IrVal value);
+// The variable's value at the current position; undef if it was never written on some path.
+IrVal ir_var_read(IrModule* m, IrVar var);
+
+// --- instructions ----------------------------------------------------------------------------------------
+//
+// Builders fold and number values: the result may be an existing value or a constant.
+
+IrVal ir_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b);
+IrVal ir_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b);
+IrVal ir_fcmp(IrModule* m, IrPred pred, IrVal a, IrVal b);
+IrVal ir_select(IrModule* m, IrVal cond, IrVal if_true, IrVal if_false);
+IrVal ir_cast(IrModule* m, IrCastOp op, IrType to, IrVal v);
+IrVal ir_extract(IrModule* m, IrVal aggregate, u32 index);
+
+// A call of dx.op `opcode` (DXIL's numbering) with `overload` (the type the op is overloaded on, IR_VOID
+// for ops without one). The opcode constant is added as the first argument by the builder; `args` are
+// the rest. The result type comes from the op table.
+IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count);
+
+// Arrays of i32, addressed by element index (an i32 value).
+IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements);
+IrVal ir_load(IrModule* m, IrArray array, IrVal index);
+void ir_store(IrModule* m, IrArray array, IrVal index, IrVal value);
+IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal value); // the old value
+IrVal ir_cmpxchg(IrModule* m, IrArray array, IrVal index, IrVal compare, IrVal value); // the old value
+
+// --- passes ---------------------------------------------------------------------------------------------
+
+// Dead code removal and dominator-scoped value numbering of pure values; folds selects of selects on the
+// same condition. Call once the program is built (every block sealed and terminated).
+void ir_optimize(IrModule* m);
+// Checks structure and types (every block terminated, operands defined before use on all paths,
+// types match); false with a reason.
+bool ir_verify(const IrModule* m, char* error, u32 error_size);
+// Readable listing, LLVM-like, for debugging and tests.
+void ir_dump(const IrModule* m, Text* out);
+
+// --- reading the module (for the DXIL backend) ------------------------------------------------------------
+//
+// After ir_optimize, blocks and instructions are read in order; values are numbered densely so the
+// writer can map them to bitcode value ids.
+
+enum IrOpcode : u8 {
+    IR_OP_BINOP, IR_OP_ICMP, IR_OP_FCMP, IR_OP_SELECT, IR_OP_CAST, IR_OP_EXTRACT, IR_OP_PHI, IR_OP_DXOP,
+    IR_OP_LOAD, IR_OP_STORE, IR_OP_ATOMIC, IR_OP_CMPXCHG,
+    IR_OP_BR, IR_OP_CBR, IR_OP_SWITCH, IR_OP_RET,
+};
+
+enum IrValueKind : u8 {
+    IR_VALUE_CONST,
+    IR_VALUE_UNDEF,
+    IR_VALUE_INST,
+};
+
+struct IrInstView {
+    IrVal value;     // the instruction's own value (IR_NONE for void instructions)
+    IrOpcode opcode;
+    IrType type;     // result type
+    u8 sub;          // IrBinOp / IrPred / IrCastOp / IrAtomicOp
+    u32 aux;         // dx opcode (IR_OP_DXOP; its overload is in `overload`), extract index, array id
+    IrType overload; // IR_OP_DXOP
+    const IrVal* args;
+    u32 arg_count;
+    const IrBlock* blocks; // successors (BR/CBR/SWITCH; SWITCH: fallback first) or phi incoming blocks
+    u32 block_count;
+    const u32* cases; // IR_OP_SWITCH: case values, one per target after the fallback
+};
+
+u32 ir_block_count(const IrModule* m);
+u32 ir_inst_count(const IrModule* m, IrBlock b);
+IrInstView ir_inst(const IrModule* m, IrBlock b, u32 index);
+u32 ir_value_count(const IrModule* m); // values are 1..count-1
+IrValueKind ir_value_kind(const IrModule* m, IrVal v);
+u32 ir_array_count(const IrModule* m);
+void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* elements);
