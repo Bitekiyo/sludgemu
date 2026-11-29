@@ -149,6 +149,18 @@ static void test_folding() {
     CHECK(ir_binop(m, IR_SHL, x, i32c(0)) == x);
     CHECK(ir_binop(m, IR_LSHR, x, i32c(0)) == x);
     CHECK(ir_binop(m, IR_UDIV, x, i32c(1)) == x);
+    CHECK(ir_binop(m, IR_SHL, i32c(0), x) == i32c(0));
+    CHECK(ir_binop(m, IR_LSHR, i32c(0), x) == i32c(0));
+    CHECK(ir_binop(m, IR_ASHR, i32c(0), x) == i32c(0));
+    // Bit counts of constants.
+    CHECK(ir_dxop(m, DXOP_Countbits, IR_I32, &x, 1) != i32c(0));
+    IrVal k0 = i32c(0), k6 = i32c(0x60), kall = i32c(0xFFFFFFFF);
+    CHECK(ir_dxop(m, DXOP_Countbits, IR_I32, &k6, 1) == i32c(2));
+    CHECK(ir_dxop(m, DXOP_Countbits, IR_I32, &kall, 1) == i32c(32));
+    CHECK(ir_dxop(m, DXOP_FirstbitLo, IR_I32, &k6, 1) == i32c(5));
+    CHECK(ir_dxop(m, DXOP_FirstbitLo, IR_I32, &k0, 1) == i32c(0xFFFFFFFF));
+    CHECK(ir_dxop(m, DXOP_FirstbitHi, IR_I32, &k6, 1) == i32c(25)); // counted from the top
+    CHECK(ir_dxop(m, DXOP_FirstbitHi, IR_I32, &k0, 1) == i32c(0xFFFFFFFF));
     IrVal xf = ir_cast(m, IR_BITCAST, IR_F32, x);
     CHECK(ir_binop(m, IR_FMUL, xf, one) == xf);
     CHECK(ir_binop(m, IR_FADD, xf, ir_const_f32(m, 0x80000000)) == xf);

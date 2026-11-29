@@ -85,14 +85,6 @@ static void write_loaded(IrTranslator& x, const RdnaInst& in, u32 first, IrVal r
         ti_write_vgpr(x, in, first + i, ir_extract(x.m, ret, i));
 }
 
-// A whole-wave instruction with two lanes per thread writes each half's register itself where that half's
-// EXEC is set (as the HLSL does).
-static void write_half(IrTranslator& x, u32 reg, u32 half, IrVal value) {
-    IrVar var = x.vgpr_var[reg & 255][half & 1];
-    IrVal exec = x.ne(ti_sgpr(x, SRC_EXEC_LO + (half & 1)), x.k(0));
-    ir_var_write(x.m, var, x.sel(exec, value, ir_var_read(x.m, var)));
-}
-
 // The guard on EXEC around side effects and reads that may fault: none where every lane is known to run
 // (EXEC as at the start), whose writes fold to plain ones anyway. Returns whether one was opened.
 static bool begin_exec_guard(IrTranslator& x) {
@@ -1690,67 +1682,6 @@ static IrVal lds_index(IrTranslator& x, IrVal address, u32 offset) {
     return x.lshri(x.add(address, x.k(offset)), 2);
 }
 
-// ds_bpermute_b32 with exact lanes (emit_bpermute): each lane reads data0 of the lane its address names
-// (in bytes); lanes outside EXEC read as zero. The reads run in every lane, before any lane writes.
-static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
-    Translator& t = x.t;
-    u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
-    if (t.lanes == 1) {
-        IrVal lane = x.band(lds_index(x, ti_vgpr(x, addr), offset), x.k(31));
-        IrVal value = x.dx(DXOP_WaveReadLaneAt, IR_I32, ti_vgpr(x, data), lane);
-        IrVal active = x.nonzero(x.dx(DXOP_WaveReadLaneAt, IR_I32, x.bool32(ti_exec_cond(x)), lane));
-        ti_write_vgpr(x, in, dst, x.sel(active, value, x.k(0)));
-        return true;
-    }
-    // Both halves (a whole-wave instruction): a lane may name either half, so each reads both halves'
-    // value of the named desktop lane.
-    IrVal results[2];
-    for (u32 h = 0; h < 2; h++) {
-        IrVal i = x.band(lds_index(x, ti_vgpr_half(x, addr, h), offset), x.k(63));
-        IrVal upper = x.nonzero(x.band(i, x.k(32)));
-        IrVal lane = x.band(i, x.k(31));
-        IrVal value = x.dx(DXOP_WaveReadLaneAt, IR_I32,
-                           x.sel(upper, ti_vgpr_half(x, data, 1), ti_vgpr_half(x, data, 0)), lane);
-        IrVal exec = x.sel(upper, ti_sgpr(x, SRC_EXEC_HI), ti_sgpr(x, SRC_EXEC_LO));
-        IrVal active = x.nonzero(x.dx(DXOP_WaveReadLaneAt, IR_I32, exec, lane));
-        results[h] = x.sel(active, value, x.k(0));
-    }
-    write_half(x, dst, 0, results[0]);
-    write_half(x, dst, 1, results[1]);
-    return true;
-}
-
-// ds_append / ds_consume (the wave counter in LDS at M0's low half plus the offset): one add for the
-// console wave's active lanes, by its first one; every lane gets the counter's old value (programs add
-// their own position, with v_mbcnt). The lanes are counted from EXEC's bits, outside any guard.
-static bool emit_append(IrTranslator& x, const RdnaInst& in, u32 offset) {
-    Translator& t = x.t;
-    IrVal b0 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO));
-    IrVal b1 = t.lanes == 2 ? ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_HI)) : x.k(0);
-    IrVal n = x.dx(DXOP_Countbits, IR_I32, b0);
-    IrVal first = x.dx(DXOP_FirstbitLo, IR_I32, b0);
-    if (t.lanes == 2) {
-        n = x.add(n, x.dx(DXOP_Countbits, IR_I32, b1));
-        first = x.sel(x.nonzero(b0), first, x.dx(DXOP_FirstbitLo, IR_I32, b1));
-    }
-    IrVal lane = x.band(first, x.k(31));
-    IrVal delta = in.op == OP_DS_APPEND ? n : x.sub(x.k(0), n);
-    IrVal index = lds_index(x, x.band(ti_sgpr(x, SRC_M0), x.k(0xFFFFu)), offset);
-    IrVar old = ir_var(x.m, IR_I32);
-    ir_var_write(x.m, old, x.k(0));
-    ti_begin_guard(x, x.land(x.nonzero(n), x.eq(x.lane, lane)));
-    ir_var_write(x.m, old, ir_atomic(x.m, IR_ATOMIC_ADD, x.lds, index, delta));
-    ti_end_guard(x);
-    IrVal value = x.dx(DXOP_WaveReadLaneAt, IR_I32, ir_var_read(x.m, old), lane);
-    if (t.lanes == 2) {
-        write_half(x, in.dst[0].reg, 0, value);
-        write_half(x, in.dst[0].reg, 1, value);
-    } else {
-        ti_write_vgpr(x, in, in.dst[0].reg, value);
-    }
-    return true;
-}
-
 static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     if (in.mem.gds) {
@@ -1759,14 +1690,10 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     }
     u32 off0 = (u32)in.mem.offset, off1 = in.mem.offset1;
     u32 offset = off0 | (off1 << 8);
-    if (in.op == OP_DS_BPERMUTE_B32)
-        return emit_bpermute(x, in, offset);
     if (x.lds == ~0u) {
         translator_fail(t, "IR: %s at 0x%x without LDS", rdna_op_name(in.op), in.offset);
         return false;
     }
-    if (in.op == OP_DS_APPEND || in.op == OP_DS_CONSUME)
-        return emit_append(x, in, offset);
     IrModule* m = x.m;
     IrVal addr = ti_vgpr(x, in.src[0].reg);
     u32 d0r = in.src[1].reg, d1r = in.src[2].reg;

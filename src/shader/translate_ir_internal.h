@@ -54,11 +54,12 @@
 enum TiWaveOp : u8 {
     TI_WAVE_BALLOT, // the first dword of WaveActiveBallot(key != 0)
     TI_WAVE_ANY,    // WaveAnyTrue(key), key an i1
+    TI_WAVE_LANE,   // WaveReadLaneAt(key, key2)
 };
 
 struct TiWaveEntry {
     TiWaveOp op;
-    IrVal key;
+    IrVal key, key2;
     IrVal value;
 };
 
@@ -259,6 +260,10 @@ IrVal ti_exec_cond(IrTranslator& x);
 
 IrVal ti_mask_bits(IrTranslator& x, IrVal mask); // a broadcast mask as its 32 bits (a ballot)
 IrVal ti_wave_any(IrTranslator& x, IrVal cond);  // WaveAnyTrue of an i1
+// WaveReadLaneAt(value, lane) (i32): reused for the same value and lane in a block, and a constant read
+// from any lane is itself. Lane reads run in every lane of the desktop wave: a lane may only be read while
+// it takes part (keep them out of guards).
+IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane);
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits); // bits as a broadcast mask (this lane's bit); folds
 IrVal ti_mask_nonzero(IrTranslator& x, u32 reg); // i1: any lane of the mask (pair) set, in scalar code
 bool ti_sgpr_is_mask(IrTranslator& x, u32 reg);  // sgpr_is_mask
@@ -330,3 +335,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code
 // that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
 void ti_memory_prologue(IrTranslator& x);
+// DS instructions that work across lanes, not on the group's memory (ds_bpermute_b32, ds_append,
+// ds_consume; ds_permute_b32 and ds_swizzle_b32 fail as in the HLSL): translate_ir_wave.cpp. The driver
+// sends them there before ti_emit_memory, which never sees them.
+bool ti_is_wave_ds(RdnaOp op);
+bool ti_emit_wave_ds(IrTranslator& x, const RdnaInst& in);
