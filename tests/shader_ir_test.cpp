@@ -1,0 +1,1480 @@
+// Shader IR: folding, SSA construction, value numbering, dead code removal, the verifier, dumps, a
+// randomized check that optimized programs compute what their source does, and build/optimize speed.
+
+#include <math.h>
+#include <string.h>
+#include <windows.h>
+
+#include "common/log.h"
+#include "shader/dxil_ops.h"
+#include "shader/ir.h"
+#include "shader/text.h"
+#include "test.h"
+
+// --- helpers --------------------------------------------------------------------------------------------
+
+static IrModule* g_m;
+
+static void begin(IrModule* m) {
+    ir_reset(m);
+    IrBlock entry = ir_block(m);
+    ir_set_block(m, entry);
+    ir_seal(m, entry);
+}
+
+static IrVal thread_id(IrModule* m, u32 component) {
+    IrVal arg = ir_const_i32(m, component);
+    return ir_dxop(m, DXOP_ThreadId, IR_VOID, &arg, 1);
+}
+
+static IrVal i32c(u32 v) {
+    return ir_const_i32(g_m, v);
+}
+
+static bool dump_equals(IrModule* m, const char* expected, const char* what) {
+    Text t;
+    ir_dump(m, &t);
+    bool same = t.data && !strcmp(t.data, expected);
+    if (!same) {
+        printf("FAIL %s: dump differs.\n--- expected\n%s--- actual\n%s---\n", what, expected,
+               t.data ? t.data : "");
+        g_failures++;
+    }
+    t.release();
+    return same;
+}
+
+static bool verifies(IrModule* m) {
+    char error[256];
+    bool ok = ir_verify(m, error, sizeof error);
+    if (!ok)
+        printf("  verify: %s\n", error);
+    return ok;
+}
+
+static u32 count_insts(IrModule* m) {
+    u32 n = 0;
+    for (u32 b = 0; b < ir_block_count(m); b++)
+        n += ir_inst_count(m, b);
+    return n;
+}
+
+static u32 count_opcode(IrModule* m, IrOpcode op) {
+    u32 n = 0;
+    for (u32 b = 0; b < ir_block_count(m); b++) {
+        for (u32 i = 0; i < ir_inst_count(m, b); i++)
+            n += ir_inst(m, b, i).opcode == op;
+    }
+    return n;
+}
+
+// --- op table --------------------------------------------------------------------------------------------
+
+static void test_op_table() {
+    const DxilOpInfo* op = dxil_op_info(DXOP_ThreadId);
+    CHECK(op && !strcmp(op->op_class, "threadId") && op->opcode == 93);
+    CHECK(op && dxil_op_default_overload(op) == IR_I32 && dxil_op_ir_attr(op) == IR_OP_READNONE);
+    op = dxil_op_info(DXOP_BufferLoad);
+    CHECK(op && dxil_op_result_type(op, IR_F32) == IR_RESRET_F32 && dxil_op_param_count(op) == 3);
+    CHECK(op && dxil_op_ir_attr(op) == IR_OP_READONLY);
+    op = dxil_op_info(DXOP_RawBufferStore);
+    CHECK(op && dxil_op_param_type(op, 7, IR_I32) == IR_I8 && dxil_op_param_type(op, 3, IR_I32) == IR_I32);
+    op = dxil_op_info(DXOP_CreateHandleFromHeap);
+    CHECK(op && op->opcode == 218 && dxil_op_result_type(op, IR_VOID) == IR_HANDLE);
+    op = dxil_op_info(DXOP_WaveActiveBallot);
+    CHECK(op && dxil_op_ir_attr(op) == IR_OP_SIDE_EFFECTS && dxil_op_result_type(op, IR_VOID) == IR_FOURI32);
+    op = dxil_op_info(DXOP_Barrier);
+    CHECK(op && op->attr == DXIL_ATTR_NODUPLICATE);
+    op = dxil_op_info(DXOP_UMul);
+    CHECK(op && dxil_op_result_type(op, IR_I32) == IR_TWOI32);
+    CHECK(dxil_op_info(DXOP_SetMeshOutputCounts) && dxil_op_info(DXOP_EmitIndices) &&
+          dxil_op_info(DXOP_StoreVertexOutput) && dxil_op_info(DXOP_StorePrimitiveOutput) &&
+          dxil_op_info(DXOP_CBufferLoadLegacy) && dxil_op_info(DXOP_IsHelperLane) &&
+          dxil_op_info(DXOP_AnnotateHandle) && dxil_op_info(DXOP_QuadOp) && dxil_op_info(DXOP_Ubfe));
+    CHECK(!dxil_op_info(226)); // reserved
+    CHECK(!dxil_op_info(DXIL_OPCODE_LIMIT + 5));
+    CHECK(!strcmp(dxil_overload_suffix(IR_F32), "f32") && !dxil_overload_suffix(IR_VOID)[0]);
+}
+
+// --- folding --------------------------------------------------------------------------------------------
+
+static void test_folding() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVal x = thread_id(m, 0), y = thread_id(m, 1);
+    u64 bits = 0;
+
+    // Constants.
+    CHECK(ir_binop(m, IR_ADD, i32c(5), i32c(7)) == i32c(12));
+    CHECK(ir_binop(m, IR_SUB, i32c(5), i32c(7)) == i32c(0xFFFFFFFE));
+    CHECK(ir_binop(m, IR_ASHR, i32c(0x80000000), i32c(4)) == i32c(0xF8000000));
+    CHECK(ir_binop(m, IR_SDIV, i32c((u32)-9), i32c(2)) == i32c((u32)-4));
+    CHECK(ir_binop(m, IR_UDIV, i32c(9), i32c(0)) != i32c(0)); // undefined: not folded
+    CHECK(ir_binop(m, IR_SHL, i32c(1), i32c(32)) != i32c(0)); // poison: not folded
+    CHECK(ir_icmp(m, IR_ICMP_SLT, i32c(0xFFFFFFFF), i32c(0)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, i32c(0xFFFFFFFF), i32c(0)) == ir_const_bool(m, false));
+    IrVal one = ir_const_f32(m, 0x3F800000), two = ir_const_f32(m, 0x40000000);
+    CHECK(ir_binop(m, IR_FADD, one, two) == ir_const_f32(m, 0x40400000));
+    CHECK(ir_fcmp(m, IR_FCMP_OLT, one, two) == ir_const_bool(m, true));
+    IrVal nan = ir_const_f32(m, 0x7FC00000);
+    CHECK(ir_fcmp(m, IR_FCMP_OEQ, nan, nan) == ir_const_bool(m, false));
+    CHECK(ir_fcmp(m, IR_FCMP_UNO, nan, one) == ir_const_bool(m, true));
+    CHECK(ir_cast(m, IR_FPTOSI, IR_I32, ir_const_f32(m, 0xC0200000)) == i32c((u32)-2)); // -2.5
+    CHECK(ir_cast(m, IR_SITOFP, IR_F32, i32c((u32)-3)) == ir_const_f32(m, 0xC0400000));
+    CHECK(ir_cast(m, IR_SEXT, IR_I32, ir_const_i16(m, 0x8000)) == i32c(0xFFFF8000));
+    CHECK(ir_cast(m, IR_TRUNC, IR_I16, i32c(0x12345678)) == ir_const_i16(m, 0x5678));
+    CHECK(ir_cast(m, IR_BITCAST, IR_F32, i32c(0x3F800000)) == one);
+    CHECK(ir_cast(m, IR_FPTOUI, IR_I32, ir_const_f32(m, 0xBF800000)) != i32c(0)); // -1.0: poison
+    u32 fields[2] = {0x1234, 7};
+    IrVal props = ir_const_struct(m, IR_RESPROPS, fields, 2);
+    CHECK(ir_const_struct(m, IR_RESPROPS, fields, 2) == props);
+    CHECK(ir_extract(m, props, 1) == i32c(7));
+    CHECK(ir_extract(m, ir_undef(m, IR_RESRET_F32), 4) == ir_undef(m, IR_I32));
+    CHECK(ir_const_value(m, i32c(0xABCD), &bits) && bits == 0xABCD);
+    CHECK(!ir_const_value(m, x, &bits));
+
+    // Identities.
+    CHECK(ir_binop(m, IR_ADD, x, i32c(0)) == x);
+    CHECK(ir_binop(m, IR_ADD, i32c(0), x) == x);
+    CHECK(ir_binop(m, IR_MUL, x, i32c(1)) == x);
+    CHECK(ir_binop(m, IR_MUL, x, i32c(0)) == i32c(0));
+    CHECK(ir_binop(m, IR_AND, x, i32c(0xFFFFFFFF)) == x);
+    CHECK(ir_binop(m, IR_AND, x, i32c(0)) == i32c(0));
+    CHECK(ir_binop(m, IR_OR, x, i32c(0)) == x);
+    CHECK(ir_binop(m, IR_OR, x, i32c(0xFFFFFFFF)) == i32c(0xFFFFFFFF));
+    CHECK(ir_binop(m, IR_XOR, x, i32c(0)) == x);
+    CHECK(ir_binop(m, IR_XOR, x, x) == i32c(0));
+    CHECK(ir_binop(m, IR_SUB, x, x) == i32c(0));
+    CHECK(ir_binop(m, IR_AND, x, x) == x);
+    CHECK(ir_binop(m, IR_SHL, x, i32c(0)) == x);
+    CHECK(ir_binop(m, IR_LSHR, x, i32c(0)) == x);
+    CHECK(ir_binop(m, IR_UDIV, x, i32c(1)) == x);
+    IrVal xf = ir_cast(m, IR_BITCAST, IR_F32, x);
+    CHECK(ir_binop(m, IR_FMUL, xf, one) == xf);
+    CHECK(ir_binop(m, IR_FADD, xf, ir_const_f32(m, 0x80000000)) == xf);
+    CHECK(ir_binop(m, IR_FADD, xf, ir_const_f32(m, 0)) != xf); // -0 + 0 is +0
+    CHECK(ir_cast(m, IR_BITCAST, IR_I32, xf) == x);
+
+    // Shift amount masks merge, constants reassociate.
+    IrVal amount = ir_binop(m, IR_AND, y, i32c(31));
+    CHECK(ir_binop(m, IR_AND, amount, i32c(31)) == amount);
+    CHECK(ir_binop(m, IR_AND, ir_binop(m, IR_AND, y, i32c(15)), i32c(31)) ==
+          ir_binop(m, IR_AND, y, i32c(15)));
+    CHECK(ir_binop(m, IR_AND, ir_binop(m, IR_AND, y, i32c(0xFF)), i32c(0x0F)) ==
+          ir_binop(m, IR_AND, y, i32c(0x0F)));
+    CHECK(ir_binop(m, IR_ADD, ir_binop(m, IR_ADD, x, i32c(3)), i32c(4)) == ir_binop(m, IR_ADD, x, i32c(7)));
+    CHECK(ir_binop(m, IR_SUB, x, i32c(1)) == ir_binop(m, IR_ADD, x, i32c(0xFFFFFFFF)));
+    CHECK(ir_binop(m, IR_ADD, ir_binop(m, IR_SUB, x, i32c(4)), i32c(4)) == x);
+
+    // Casts in pairs.
+    IrVal wide = ir_cast(m, IR_ZEXT, IR_I64, x);
+    CHECK(ir_cast(m, IR_TRUNC, IR_I32, wide) == x);
+    IrVal narrow = ir_cast(m, IR_TRUNC, IR_I16, x);
+    CHECK(ir_cast(m, IR_TRUNC, IR_I16, wide) == narrow);
+    CHECK(ir_cast(m, IR_TRUNC, IR_I8, ir_cast(m, IR_TRUNC, IR_I16, x)) == ir_cast(m, IR_TRUNC, IR_I8, x));
+    CHECK(ir_cast(m, IR_ZEXT, IR_I64, ir_cast(m, IR_ZEXT, IR_I32, narrow)) ==
+          ir_cast(m, IR_ZEXT, IR_I64, narrow));
+    CHECK(ir_cast(m, IR_BITCAST, IR_I32, ir_undef(m, IR_F32)) == ir_undef(m, IR_I32));
+
+    // Selects and broadcast masks.
+    IrVal c = ir_icmp(m, IR_ICMP_ULT, x, y), d = ir_icmp(m, IR_ICMP_EQ, x, i32c(3));
+    CHECK(ir_select(m, c, x, x) == x);
+    CHECK(ir_select(m, ir_const_bool(m, true), x, y) == x);
+    CHECK(ir_select(m, ir_const_bool(m, false), x, y) == y);
+    CHECK(ir_select(m, c, x, ir_undef(m, IR_I32)) == x);
+    CHECK(ir_select(m, c, ir_const_bool(m, true), ir_const_bool(m, false)) == c);
+    IrVal mask_c = ir_select(m, c, i32c(0xFFFFFFFF), i32c(0));
+    IrVal mask_d = ir_select(m, d, i32c(0xFFFFFFFF), i32c(0));
+    CHECK(ir_icmp(m, IR_ICMP_NE, mask_c, i32c(0)) == c);
+    CHECK(ir_icmp(m, IR_ICMP_EQ, mask_c, i32c(0xFFFFFFFF)) == c);
+    CHECK(ir_icmp(m, IR_ICMP_EQ, mask_c, i32c(0)) == ir_icmp(m, IR_ICMP_UGE, x, y)); // the inverted compare
+    CHECK(ir_icmp(m, IR_ICMP_UGT, mask_c, i32c(0xFFFFFFFF)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_NE, ir_cast(m, IR_ZEXT, IR_I32, d), i32c(0)) == d);
+    CHECK(ir_icmp(m, IR_ICMP_NE, ir_cast(m, IR_SEXT, IR_I32, d), i32c(0)) == d);
+    IrVal both = ir_binop(m, IR_AND, mask_c, mask_d);
+    CHECK(ir_icmp(m, IR_ICMP_NE, both, i32c(0)) == ir_binop(m, IR_AND, c, d));
+    CHECK(ir_binop(m, IR_AND, mask_c, y) == ir_select(m, c, y, i32c(0)));
+    CHECK(ir_binop(m, IR_XOR, mask_c, i32c(0xFFFFFFFF)) == ir_select(m, c, i32c(0), i32c(0xFFFFFFFF)));
+    CHECK(ir_icmp(m, IR_ICMP_NE, ir_binop(m, IR_XOR, mask_c, i32c(0xFFFFFFFF)), i32c(0)) ==
+          ir_icmp(m, IR_ICMP_UGE, x, y));
+    IrVal inner = ir_select(m, c, y, i32c(9));
+    CHECK(ir_select(m, c, x, inner) == ir_select(m, c, x, i32c(9)));
+    CHECK(ir_select(m, c, inner, x) == ir_select(m, c, y, x));
+    IrVal not_c = ir_binop(m, IR_XOR, c, ir_const_bool(m, true));
+    CHECK(ir_select(m, not_c, x, y) == ir_select(m, c, y, x));
+    CHECK(ir_icmp(m, IR_ICMP_EQ, c, ir_const_bool(m, true)) == c);
+
+    // Numbering within the block: equal pure values, commuted operands, readonly ops between side effects.
+    CHECK(ir_binop(m, IR_ADD, x, y) == ir_binop(m, IR_ADD, y, x));
+    CHECK(thread_id(m, 0) == x);
+    IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 64);
+    IrVal l1 = ir_load(m, lds, x);
+    CHECK(ir_load(m, lds, x) == l1);
+    ir_store(m, lds, y, x);
+    IrVal l2 = ir_load(m, lds, x);
+    CHECK(l2 != l1);
+    CHECK(ir_load(m, lds, x) == l2);
+    IrVal lane1 = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    CHECK(ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0) == lane1);
+    IrVal ballot_arg = c;
+    CHECK(ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &ballot_arg, 1) !=
+          ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &ballot_arg, 1)); // convergent: never merged
+
+    // dx.op argument conversion: i32 constants for i8 parameters.
+    IrVal heap_args[3] = {x, ir_const_bool(m, false), ir_const_bool(m, false)};
+    IrVal handle = ir_dxop(m, DXOP_CreateHandleFromHeap, IR_VOID, heap_args, 3);
+    IrVal annotate_args[2] = {handle, props};
+    handle = ir_dxop(m, DXOP_AnnotateHandle, IR_VOID, annotate_args, 2);
+    IrVal undef = ir_undef(m, IR_I32);
+    IrVal store[9] = {handle, y, undef, x, x, x, x, i32c(15), i32c(4)}; // mask 15 is an i8 parameter
+    ir_dxop(m, DXOP_RawBufferStore, IR_I32, store, 9);
+    ir_ret(m);
+    IrBlock b = ir_current_block(m);
+    IrInstView last = ir_inst(m, b, ir_inst_count(m, b) - 2);
+    CHECK(last.opcode == IR_OP_DXOP && last.aux == DXOP_RawBufferStore && last.arg_count == 10);
+    CHECK(last.arg_count == 10 && ir_type(m, last.args[8]) == IR_I8 && ir_type(m, last.args[9]) == IR_I32);
+    CHECK(verifies(m));
+}
+
+// --- SSA construction
+// ---------------------------------------------------------------------------------------
+
+static void test_ssa_diamond() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVar v = ir_var(m, IR_I32), w = ir_var(m, IR_I32);
+    IrVal x = thread_id(m, 0);
+    ir_var_write(m, v, i32c(1));
+    ir_var_write(m, w, x);
+    IrBlock then_b = ir_block(m), else_b = ir_block(m), join = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, x, i32c(0)), then_b, else_b);
+    ir_seal(m, then_b);
+    ir_seal(m, else_b);
+    ir_set_block(m, then_b);
+    ir_var_write(m, v, i32c(2));
+    ir_br(m, join);
+    ir_set_block(m, else_b);
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    IrVal r = ir_var_read(m, v);
+    CHECK(ir_var_read(m, w) == x); // same on both paths: no phi
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 4);
+    ir_store(m, out, i32c(0), r);
+    ir_ret(m);
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m));
+    dump_equals(m,
+                "@local0 = local [4 x i32]\n"
+                "block0:\n"
+                "  %5 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
+                "  %6 = icmp eq i32 %5, 0\n"
+                "  br i1 %6, block1, block2\n"
+                "block1:  ; preds = block0\n"
+                "  br block3\n"
+                "block2:  ; preds = block0\n"
+                "  br block3\n"
+                "block3:  ; preds = block1, block2\n"
+                "  %7 = phi i32 [ 2, block1 ], [ 1, block2 ]\n"
+                "  store i32 %7, @local0[0]\n"
+                "  ret void\n",
+                "diamond");
+}
+
+static void test_ssa_loop() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVar i = ir_var(m, IR_I32), sum = ir_var(m, IR_I32), k = ir_var(m, IR_I32), dead = ir_var(m, IR_I32);
+    IrVal x = thread_id(m, 0);
+    ir_var_write(m, i, i32c(0));
+    ir_var_write(m, sum, i32c(0));
+    ir_var_write(m, k, x);
+    ir_var_write(m, dead, i32c(5));
+    IrBlock header = ir_block(m), body = ir_block(m), exit = ir_block(m);
+    ir_br(m, header);
+    ir_set_block(m, header); // not sealed: the back edge comes later
+    IrVal iv = ir_var_read(m, i);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_ULT, iv, i32c(10)), body, exit);
+    ir_seal(m, body);
+    ir_set_block(m, body);
+    // k is read in the loop but never written there: its incomplete phi becomes trivial. (Temporaries keep
+    // the creation order, and so the value ids, independent of argument evaluation order.)
+    IrVal old_sum = ir_var_read(m, sum);
+    IrVal iv2 = ir_var_read(m, i);
+    IrVal kv = ir_var_read(m, k);
+    IrVal prod = ir_binop(m, IR_MUL, iv2, kv);
+    ir_var_write(m, sum, ir_binop(m, IR_ADD, old_sum, prod));
+    ir_var_write(m, i, ir_binop(m, IR_ADD, ir_var_read(m, i), i32c(1)));
+    ir_var_write(m, dead, ir_binop(m, IR_ADD, ir_var_read(m, dead), i32c(1))); // a dead loop-carried value
+    ir_br(m, header);
+    ir_seal(m, header);
+    ir_seal(m, exit);
+    ir_set_block(m, exit);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 4);
+    ir_store(m, out, i32c(0), ir_var_read(m, sum));
+    ir_store(m, out, i32c(1), ir_var_read(m, k));
+    ir_ret(m);
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m));
+    CHECK(count_opcode(m, IR_OP_PHI) == 2);
+    dump_equals(m,
+                "@local0 = local [4 x i32]\n"
+                "block0:\n"
+                "  %5 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
+                "  br block1\n"
+                "block1:  ; preds = block0, block2\n"
+                "  %6 = phi i32 [ 0, block0 ], [ %11, block2 ]\n"
+                "  %7 = phi i32 [ 0, block0 ], [ %10, block2 ]\n"
+                "  %8 = icmp ult i32 %6, 10\n"
+                "  br i1 %8, block2, block3\n"
+                "block2:  ; preds = block1\n"
+                "  %9 = mul i32 %5, %6\n"
+                "  %10 = add i32 %7, %9\n"
+                "  %11 = add i32 %6, 1\n"
+                "  br block1\n"
+                "block3:  ; preds = block1\n"
+                "  store i32 %7, @local0[0]\n"
+                "  store i32 %5, @local0[1]\n"
+                "  ret void\n",
+                "loop");
+}
+
+// A variable only passed around a loop nest (no writes inside) needs no phi at all, even when the
+// trivial phis are only found after the inner ones are removed.
+static void test_trivial_phi_chain() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVar v = ir_var(m, IR_I32), n = ir_var(m, IR_I32);
+    ir_var_write(m, v, thread_id(m, 1));
+    ir_var_write(m, n, i32c(0));
+    IrBlock outer = ir_block(m), inner = ir_block(m), inner_body = ir_block(m), outer_latch = ir_block(m),
+            exit = ir_block(m);
+    ir_br(m, outer);
+    ir_set_block(m, outer);
+    IrVal c1 = ir_icmp(m, IR_ICMP_ULT, ir_var_read(m, n), i32c(4));
+    ir_br(m, inner);
+    ir_set_block(m, inner);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_ULT, ir_var_read(m, v), i32c(100)), inner_body, outer_latch);
+    ir_seal(m, inner_body);
+    ir_set_block(m, inner_body);
+    ir_var_write(m, v, ir_var_read(m, v)); // a copy: no new value
+    ir_br(m, inner);
+    ir_seal(m, inner);
+    ir_seal(m, outer_latch);
+    ir_set_block(m, outer_latch);
+    ir_var_write(m, n, ir_binop(m, IR_ADD, ir_var_read(m, n), i32c(1)));
+    ir_cbr(m, c1, outer, exit);
+    ir_seal(m, outer);
+    ir_seal(m, exit);
+    ir_set_block(m, exit);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 1);
+    ir_store(m, out, i32c(0), ir_var_read(m, v));
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    CHECK(count_opcode(m, IR_OP_PHI) == 1); // only n's
+}
+
+// --- value numbering and dead code ------------------------------------------------------------------------
+
+static void test_numbering_and_dce() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVal x = thread_id(m, 0);
+    IrVal a = ir_binop(m, IR_MUL, x, i32c(5));
+    IrArray out = ir_array(m, IR_ARRAY_GROUPSHARED, 8);
+    IrBlock then_b = ir_block(m), else_b = ir_block(m), join = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_UGT, x, i32c(3)), then_b, else_b);
+    ir_seal(m, then_b);
+    ir_seal(m, else_b);
+    ir_set_block(m, then_b);
+    IrVal b = ir_binop(m, IR_MUL, x, i32c(5));  // dominated by a: merged by ir_optimize
+    IrVal s1 = ir_binop(m, IR_ADD, x, i32c(9)); // computed on both sides: neither dominates
+    ir_store(m, out, i32c(1), ir_binop(m, IR_XOR, b, s1));
+    ir_binop(m, IR_SHL, x, i32c(3)); // unused: removed
+    ir_load(m, out, i32c(2));        // unused readonly: removed
+    IrVal ballot_arg = ir_icmp(m, IR_ICMP_EQ, x, i32c(1));
+    ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &ballot_arg, 1); // unused, but wave ops stay
+    ir_br(m, join);
+    ir_set_block(m, else_b);
+    IrVal s2 = ir_binop(m, IR_ADD, x, i32c(9));
+    ir_store(m, out, i32c(2), s2);
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    IrVal j = ir_binop(m, IR_MUL, x, i32c(5)); // merged with a
+    ir_store(m, out, i32c(3), j);
+    IrVal barrier_arg = i32c(9);
+    ir_dxop(m, DXOP_Barrier, IR_VOID, &barrier_arg, 1);
+    ir_ret(m);
+    CHECK(a != b && a != j); // the builder numbers per block only
+    ir_optimize(m);
+    CHECK(verifies(m));
+    dump_equals(m,
+                "@lds0 = groupshared [8 x i32]\n"
+                "block0:\n"
+                "  %10 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
+                "  %11 = mul i32 %10, 5\n"
+                "  %12 = icmp ugt i32 %10, 3\n"
+                "  br i1 %12, block1, block2\n"
+                "block1:  ; preds = block0\n"
+                "  %13 = add i32 %10, 9\n"
+                "  %14 = xor i32 %11, %13\n"
+                "  store i32 %14, @lds0[1]\n"
+                "  %15 = icmp eq i32 %10, 1\n"
+                "  %16 = call %dx.types.fouri32 @dx.op.waveActiveBallot(i32 116, i1 %15)\n"
+                "  br block3\n"
+                "block2:  ; preds = block0\n"
+                "  %17 = add i32 %10, 9\n"
+                "  store i32 %17, @lds0[2]\n"
+                "  br block3\n"
+                "block3:  ; preds = block1, block2\n"
+                "  store i32 %11, @lds0[3]\n"
+                "  call void @dx.op.barrier(i32 80, i32 9)\n"
+                "  ret void\n",
+                "numbering");
+}
+
+// Unreachable code (a branch on a constant, a block nobody enters) disappears with its phi entries.
+static void test_unreachable() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVar v = ir_var(m, IR_I32);
+    IrVal x = thread_id(m, 0);
+    ir_var_write(m, v, x);
+    IrBlock a = ir_block(m), dead = ir_block(m), join = ir_block(m), orphan = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, i32c(1), i32c(1)), a, dead); // folds to br a
+    ir_seal(m, a);
+    ir_seal(m, dead);
+    ir_set_block(m, a);
+    ir_br(m, join);
+    ir_set_block(m, dead); // no predecessors: the variable is undef here
+    ir_var_write(m, v, ir_binop(m, IR_ADD, ir_var_read(m, v), i32c(1)));
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_seal(m, orphan); // created, never filled or entered
+    ir_set_block(m, join);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 1);
+    ir_store(m, out, i32c(0), ir_var_read(m, v));
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    CHECK(ir_block_count(m) == 3);
+    CHECK(count_opcode(m, IR_OP_PHI) == 0);
+}
+
+// --- verifier
+// -----------------------------------------------------------------------------------------------
+
+static void test_verify_catches() {
+    IrModule* m = g_m;
+    char error[256];
+    log_set_level(LOG_LEVEL_FATAL); // the builder errors below are intended
+
+    begin(m);
+    ir_seal(m, ir_block(m)); // never terminated
+    ir_ret(m);
+    CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "terminator"));
+
+    begin(m);
+    IrBlock b1 = ir_block(m);
+    ir_br(m, b1);
+    ir_set_block(m, b1);
+    ir_ret(m);
+    CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "sealed"));
+
+    begin(m);
+    ir_binop(m, IR_ADD, i32c(1), ir_const_f32(m, 0)); // mixed types
+    ir_ret(m);
+    CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "builder"));
+
+    begin(m);
+    ir_ret(m);
+    ir_ret(m); // after the terminator
+    CHECK(!ir_verify(m, error, sizeof error));
+
+    begin(m);
+    ir_dxop(m, DXOP_ThreadId, IR_VOID, nullptr, 0); // missing argument
+    ir_ret(m);
+    CHECK(!ir_verify(m, error, sizeof error));
+
+    // A value used where its definition does not dominate.
+    begin(m);
+    IrVal x = thread_id(m, 0);
+    IrBlock t = ir_block(m), e = ir_block(m), j = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, x, i32c(0)), t, e);
+    ir_seal(m, t);
+    ir_seal(m, e);
+    ir_set_block(m, t);
+    IrVal only_here = ir_binop(m, IR_MUL, x, x);
+    ir_br(m, j);
+    ir_set_block(m, e);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 1);
+    ir_store(m, out, i32c(0), only_here);
+    ir_br(m, j);
+    ir_seal(m, j);
+    ir_set_block(m, j);
+    ir_ret(m);
+    CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "dominate"));
+
+    log_set_level(LOG_LEVEL_WARN);
+}
+
+// --- dump
+// ---------------------------------------------------------------------------------------------------
+
+static void test_dump() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVal x = thread_id(m, 0);
+    IrVal f = ir_cast(m, IR_BITCAST, IR_F32, x);
+    IrVal g = ir_binop(m, IR_FMUL, f, ir_const_f32(m, 0x3FC00000)); // 1.5
+    IrVal h = ir_binop(m, IR_FADD, g, ir_const_f32(m, 0x00000001)); // a denormal: printed as bits
+    IrVal r = ir_cast(m, IR_BITCAST, IR_I32, h);
+    IrVal cbuf_args[2] = {ir_undef(m, IR_HANDLE), i32c(3)};
+    IrVal row = ir_dxop(m, DXOP_CBufferLoadLegacy, IR_I32, cbuf_args, 2);
+    IrVal comp = ir_extract(m, row, 2);
+    IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 16);
+    IrVal old = ir_atomic(m, IR_ATOMIC_ADD, lds, comp, r);
+    ir_cmpxchg(m, lds, i32c(1), old, i32c(0xFFFFFFFF));
+    IrBlock a = ir_block(m), b = ir_block(m);
+    u32 cases[1] = {7};
+    ir_switch(m, comp, a, cases, &b, 1);
+    ir_seal(m, a);
+    ir_seal(m, b);
+    ir_set_block(m, a);
+    ir_ret(m);
+    ir_set_block(m, b);
+    ir_store(m, lds, i32c(0x12345678),
+             ir_cast(m, IR_ZEXT, IR_I32, ir_icmp(m, IR_ICMP_SLT, comp, i32c((u32)-5))));
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    dump_equals(m,
+                "@lds0 = groupshared [16 x i32]\n"
+                "block0:\n"
+                "  %12 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
+                "  %13 = bitcast i32 %12 to float\n"
+                "  %14 = fmul float %13, 1.5\n"
+                "  %15 = fadd float %14, 1.40129846e-45\n"
+                "  %16 = bitcast float %15 to i32\n"
+                "  %17 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle "
+                "undef, i32 3)\n"
+                "  %18 = extractvalue %dx.types.CBufRet.i32 %17, 2\n"
+                "  %19 = atomicrmw add @lds0[%18], i32 %16\n"
+                "  %20 = cmpxchg @lds0[1], i32 %19, i32 -1\n"
+                "  switch i32 %18, block1 [ 7: block2 ]\n"
+                "block1:  ; preds = block0\n"
+                "  ret void\n"
+                "block2:  ; preds = block0\n"
+                "  %21 = icmp slt i32 %18, -5\n"
+                "  %22 = zext i1 %21 to i32\n"
+                "  store i32 %22, @lds0[0x12345678]\n"
+                "  ret void\n",
+                "dump");
+    // Dense values: constants and undefs first, then instruction results in block order.
+    IrVal first_inst = 1;
+    while (first_inst < ir_value_count(m) && ir_value_kind(m, first_inst) != IR_VALUE_INST)
+        first_inst++;
+    for (IrVal v = first_inst; v < ir_value_count(m); v++)
+        CHECK(ir_value_kind(m, v) == IR_VALUE_INST);
+    IrVal expect = first_inst;
+    for (u32 b = 0; b < ir_block_count(m); b++) {
+        for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+            IrInstView in = ir_inst(m, b, i);
+            if (in.value)
+                CHECK(in.value == expect++);
+        }
+    }
+    CHECK(expect == ir_value_count(m));
+}
+
+// --- randomized differential test
+// ----------------------------------------------------------------------------
+//
+// Random source programs over eight i32 variables (assignments, if/else, counted loops, switches, loads
+// and stores of a small array) are run by a reference evaluator, then built into IR, optimized, and run by
+// an IR interpreter. Every store must match.
+
+struct Rng {
+    u64 s;
+    u32 next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return (u32)(s >> 16);
+    }
+    u32 below(u32 n) { return next() % n; }
+};
+
+enum ExprKind : u8 { E_CONST, E_VAR, E_INPUT, E_BIN, E_SELECT, E_MASK, E_FLOAT, E_CAST16, E_MULHI, E_LOAD };
+enum StmtKind : u8 { S_ASSIGN, S_IF, S_LOOP, S_SWITCH, S_STORE };
+
+struct Expr {
+    ExprKind kind;
+    u8 op; // IrBinOp / IrPred / float op / signedness
+    u32 value;
+    u32 a, b, c, d;
+};
+
+struct Stmt {
+    StmtKind kind;
+    u32 var;
+    u32 expr;
+    u32 expr2;
+    u32 child[3]; // if: then, else; loop: body; switch: case 0, case 1, default (lists, ~0 when empty)
+    u32 next;     // ~0 ends the list
+    u32 trips;
+};
+
+#define NO_STMT   0xFFFFFFFFu
+#define VAR_COUNT 8
+#define MEM_SIZE  8
+#define MAX_DEPTH 6
+
+struct Program {
+    Expr exprs[4096];
+    u32 expr_count;
+    Stmt stmts[2048];
+    u32 stmt_count;
+    u32 root;
+};
+
+static Program g_program;
+static u32 g_straight_percent; // share of statements forced to be assignments (speed test)
+
+static u32 gen_expr(Program& p, Rng& r, u32 depth) {
+    if (p.expr_count + 1 >= ARRAY_COUNT(p.exprs))
+        return r.below(p.expr_count); // full: share an existing expression
+    if (p.expr_count + 64 >= ARRAY_COUNT(p.exprs))
+        depth = 0;
+    u32 index = p.expr_count++;
+    Expr e = {};
+    u32 pick = depth == 0 ? r.below(3) : r.below(10);
+    static const u32 interesting[] = {0,          1,          2,          3,          31,  32,
+                                      0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0x3F800000, 0xFF};
+    switch (pick) {
+    case 0:
+        e.kind = E_CONST;
+        e.value = r.below(2) ? interesting[r.below(ARRAY_COUNT(interesting))] : r.next();
+        break;
+    case 1:
+        e.kind = E_VAR;
+        e.value = r.below(VAR_COUNT);
+        break;
+    case 2:
+        e.kind = E_INPUT;
+        e.value = r.below(3);
+        break;
+    case 3:
+    case 4: {
+        static const IrBinOp ops[] = {IR_ADD, IR_SUB,  IR_MUL,  IR_AND,  IR_OR,  IR_XOR,
+                                      IR_SHL, IR_LSHR, IR_ASHR, IR_UDIV, IR_UREM};
+        e.kind = E_BIN;
+        e.op = ops[r.below(ARRAY_COUNT(ops))];
+        e.a = gen_expr(p, r, depth - 1);
+        e.b = gen_expr(p, r, depth - 1);
+        break;
+    }
+    case 5: {
+        e.kind = E_SELECT;
+        e.op = (u8)(IR_ICMP_EQ + r.below(10));
+        e.a = gen_expr(p, r, depth - 1);
+        e.b = gen_expr(p, r, depth - 1);
+        e.c = gen_expr(p, r, depth - 1);
+        e.d = gen_expr(p, r, depth - 1);
+        break;
+    }
+    case 6:
+        // A broadcast mask of a != 0 applied to b with and/or/xor (the EXEC idioms).
+        e.kind = E_MASK;
+        e.op = (u8)r.below(4);
+        e.a = gen_expr(p, r, depth - 1);
+        e.b = gen_expr(p, r, depth - 1);
+        e.value = r.below(2);
+        break;
+    case 7:
+        e.kind = E_FLOAT;
+        e.op = (u8)r.below(3);
+        e.a = gen_expr(p, r, depth - 1);
+        e.b = r.below(3) ? gen_expr(p, r, depth - 1) : 0xFFFFFFFF; // or the constant 1.0
+        break;
+    case 8:
+        e.kind = r.below(2) ? E_CAST16 : E_MULHI;
+        e.op = (u8)r.below(2);
+        e.a = gen_expr(p, r, depth - 1);
+        e.b = gen_expr(p, r, depth - 1);
+        break;
+    default:
+        e.kind = E_LOAD;
+        e.a = gen_expr(p, r, depth - 1);
+        break;
+    }
+    p.exprs[index] = e;
+    return index;
+}
+
+static u32 gen_list(Program& p, Rng& r, u32 depth, u32 budget);
+
+static u32 gen_stmt(Program& p, Rng& r, u32 depth, u32 budget) {
+    u32 index = p.stmt_count++;
+    Stmt s = {};
+    s.next = NO_STMT;
+    s.child[0] = s.child[1] = s.child[2] = NO_STMT;
+    bool leaf =
+        depth >= MAX_DEPTH || p.stmt_count + 16 >= ARRAY_COUNT(p.stmts) || r.below(100) < g_straight_percent;
+    u32 pick = leaf ? 0 : r.below(12);
+    if (pick <= 5) {
+        s.kind = S_ASSIGN;
+        s.var = r.below(VAR_COUNT);
+        s.expr = gen_expr(p, r, 1 + r.below(3));
+    } else if (pick <= 7) {
+        s.kind = S_IF;
+        s.expr = gen_expr(p, r, 2);
+        s.expr2 = gen_expr(p, r, 1);
+        s.var = IR_ICMP_EQ + r.below(10); // the predicate
+        s.child[0] = gen_list(p, r, depth + 1, budget / 2);
+        s.child[1] = r.below(3) ? gen_list(p, r, depth + 1, budget / 2) : NO_STMT;
+    } else if (pick == 8) {
+        s.kind = S_LOOP;
+        s.trips = r.below(4);
+        s.child[0] = gen_list(p, r, depth + 1, budget / 2);
+    } else if (pick == 9) {
+        s.kind = S_SWITCH;
+        s.expr = gen_expr(p, r, 2);
+        for (u32 i = 0; i < 3; i++)
+            s.child[i] = r.below(4) ? gen_list(p, r, depth + 1, budget / 3) : NO_STMT;
+    } else {
+        s.kind = S_STORE;
+        s.expr = gen_expr(p, r, 1);
+        s.expr2 = gen_expr(p, r, 2);
+    }
+    p.stmts[index] = s;
+    return index;
+}
+
+static u32 gen_list(Program& p, Rng& r, u32 depth, u32 budget) {
+    u32 n = 1 + r.below(budget > 1 ? budget : 1);
+    u32 head = NO_STMT, tail = NO_STMT;
+    for (u32 i = 0; i < n && p.stmt_count + 1 < ARRAY_COUNT(p.stmts); i++) {
+        u32 s = gen_stmt(p, r, depth, budget);
+        if (tail == NO_STMT)
+            head = s;
+        else
+            p.stmts[tail].next = s;
+        tail = s;
+    }
+    return head;
+}
+
+// Float results go through a NaN canonicalization in both the source semantics and the IR, so folds that
+// keep a signaling NaN unquieted (x * 1.0 -> x, as LLVM does) cannot change a result.
+static u32 float_result(f32 v) {
+    if (isnan(v))
+        return 0x7FC00000;
+    u32 b;
+    memcpy(&b, &v, 4);
+    return b;
+}
+
+static f32 as_f32(u32 b) {
+    f32 v;
+    memcpy(&v, &b, 4);
+    return v;
+}
+
+struct RefState {
+    u32 vars[VAR_COUNT];
+    u32 loop_counters[MAX_DEPTH + 2];
+    u32 mem[MEM_SIZE];
+    u32 inputs[3];
+    u32 stores[4096][2];
+    u32 store_count;
+};
+
+static u32 ref_binop(IrBinOp op, u32 a, u32 b) {
+    switch (op) {
+    case IR_ADD:
+        return a + b;
+    case IR_SUB:
+        return a - b;
+    case IR_MUL:
+        return a * b;
+    case IR_AND:
+        return a & b;
+    case IR_OR:
+        return a | b;
+    case IR_XOR:
+        return a ^ b;
+    case IR_SHL:
+        return a << (b & 31);
+    case IR_LSHR:
+        return a >> (b & 31);
+    case IR_ASHR:
+        return (u32)((s32)a >> (b & 31));
+    case IR_UDIV:
+        return a / (b | 1);
+    case IR_UREM:
+        return a % (b | 1);
+    default:
+        return 0;
+    }
+}
+
+static bool ref_compare(u32 pred, u32 a, u32 b) {
+    switch (pred) {
+    case IR_ICMP_EQ:
+        return a == b;
+    case IR_ICMP_NE:
+        return a != b;
+    case IR_ICMP_UGT:
+        return a > b;
+    case IR_ICMP_UGE:
+        return a >= b;
+    case IR_ICMP_ULT:
+        return a < b;
+    case IR_ICMP_ULE:
+        return a <= b;
+    case IR_ICMP_SGT:
+        return (s32)a > (s32)b;
+    case IR_ICMP_SGE:
+        return (s32)a >= (s32)b;
+    case IR_ICMP_SLT:
+        return (s32)a < (s32)b;
+    default:
+        return (s32)a <= (s32)b;
+    }
+}
+
+static u32 ref_expr(const Program& p, RefState& st, u32 index) {
+    const Expr& e = p.exprs[index];
+    switch (e.kind) {
+    case E_CONST:
+        return e.value;
+    case E_VAR:
+        return st.vars[e.value];
+    case E_INPUT:
+        return st.inputs[e.value];
+    case E_BIN:
+        return ref_binop((IrBinOp)e.op, ref_expr(p, st, e.a), ref_expr(p, st, e.b));
+    case E_SELECT: {
+        bool c = ref_compare(e.op, ref_expr(p, st, e.a), ref_expr(p, st, e.b));
+        u32 t = ref_expr(p, st, e.c), f = ref_expr(p, st, e.d);
+        return c ? t : f;
+    }
+    case E_MASK: {
+        u32 a = ref_expr(p, st, e.a), b = ref_expr(p, st, e.b);
+        u32 mask = (a != 0) ? 0xFFFFFFFF : 0;
+        if (e.value)
+            mask = ~mask;
+        switch (e.op) {
+        case 0:
+            return mask & b;
+        case 1:
+            return mask | b;
+        case 2:
+            return mask ^ b;
+        default:
+            return (mask != 0) ? b : a;
+        }
+    }
+    case E_FLOAT: {
+        f32 a = as_f32(ref_expr(p, st, e.a));
+        f32 b = e.b == 0xFFFFFFFF ? 1.0f : as_f32(ref_expr(p, st, e.b));
+        f32 r = e.op == 0 ? a + b : e.op == 1 ? a - b : a * b;
+        return float_result(r);
+    }
+    case E_CAST16: {
+        u32 a = ref_expr(p, st, e.a) + ref_expr(p, st, e.b);
+        return e.op ? (u32)(s32)(s16)(u16)a : (u32)(u16)a;
+    }
+    case E_MULHI: {
+        u64 a = ref_expr(p, st, e.a), b = ref_expr(p, st, e.b);
+        return e.op ? (u32)((a * b) >> 32) : (u32)(a * b);
+    }
+    case E_LOAD:
+        return st.mem[ref_expr(p, st, e.a) & (MEM_SIZE - 1)];
+    }
+    return 0;
+}
+
+static void ref_list(const Program& p, RefState& st, u32 s, u32 depth);
+
+static void ref_stmt(const Program& p, RefState& st, const Stmt& s, u32 depth) {
+    switch (s.kind) {
+    case S_ASSIGN:
+        st.vars[s.var] = ref_expr(p, st, s.expr);
+        break;
+    case S_IF: {
+        u32 a = ref_expr(p, st, s.expr), b = ref_expr(p, st, s.expr2);
+        ref_list(p, st, ref_compare(s.var, a, b) ? s.child[0] : s.child[1], depth + 1);
+        break;
+    }
+    case S_LOOP:
+        for (st.loop_counters[depth] = 0; st.loop_counters[depth] < s.trips; st.loop_counters[depth]++)
+            ref_list(p, st, s.child[0], depth + 1);
+        break;
+    case S_SWITCH: {
+        u32 sel = ref_expr(p, st, s.expr) & 3;
+        ref_list(p, st, s.child[sel < 2 ? sel : 2], depth + 1);
+        break;
+    }
+    case S_STORE: {
+        u32 index = ref_expr(p, st, s.expr) & (MEM_SIZE - 1);
+        u32 value = ref_expr(p, st, s.expr2);
+        st.mem[index] = value;
+        if (st.store_count < ARRAY_COUNT(st.stores)) {
+            st.stores[st.store_count][0] = index;
+            st.stores[st.store_count][1] = value;
+        }
+        st.store_count++;
+        break;
+    }
+    }
+}
+
+static void ref_list(const Program& p, RefState& st, u32 s, u32 depth) {
+    for (; s != NO_STMT; s = p.stmts[s].next)
+        ref_stmt(p, st, p.stmts[s], depth);
+}
+
+// Building IR from the source program.
+struct Builder {
+    IrModule* m;
+    const Program* p;
+    IrVar vars[VAR_COUNT];
+    IrVar counters[MAX_DEPTH + 2];
+    IrArray mem;
+    IrArray out;
+};
+
+static IrVal build_expr(Builder& b, u32 index) {
+    IrModule* m = b.m;
+    const Expr& e = b.p->exprs[index];
+    switch (e.kind) {
+    case E_CONST:
+        return ir_const_i32(m, e.value);
+    case E_VAR:
+        return ir_var_read(m, b.vars[e.value]);
+    case E_INPUT:
+        return thread_id(m, e.value);
+    case E_BIN: {
+        IrVal x = build_expr(b, e.a), y = build_expr(b, e.b);
+        IrBinOp op = (IrBinOp)e.op;
+        if (op == IR_SHL || op == IR_LSHR || op == IR_ASHR)
+            y = ir_binop(m, IR_AND, y, ir_const_i32(m, 31));
+        if (op == IR_UDIV || op == IR_UREM)
+            y = ir_binop(m, IR_OR, y, ir_const_i32(m, 1));
+        return ir_binop(m, op, x, y);
+    }
+    case E_SELECT: {
+        IrVal c = ir_icmp(m, (IrPred)e.op, build_expr(b, e.a), build_expr(b, e.b));
+        IrVal t = build_expr(b, e.c), f = build_expr(b, e.d);
+        return ir_select(m, c, t, f);
+    }
+    case E_MASK: {
+        IrVal a = build_expr(b, e.a), y = build_expr(b, e.b);
+        IrVal nz = ir_icmp(m, IR_ICMP_NE, a, ir_const_i32(m, 0));
+        IrVal mask = e.value ? ir_select(m, nz, ir_const_i32(m, 0), ir_const_i32(m, 0xFFFFFFFF))
+                             : ir_select(m, nz, ir_const_i32(m, 0xFFFFFFFF), ir_const_i32(m, 0));
+        switch (e.op) {
+        case 0:
+            return ir_binop(m, IR_AND, mask, y);
+        case 1:
+            return ir_binop(m, IR_OR, mask, y);
+        case 2:
+            return ir_binop(m, IR_XOR, mask, y);
+        default:
+            return ir_select(m, ir_icmp(m, IR_ICMP_NE, mask, ir_const_i32(m, 0)), y, a);
+        }
+    }
+    case E_FLOAT: {
+        IrVal a = ir_cast(m, IR_BITCAST, IR_F32, build_expr(b, e.a));
+        IrVal y = e.b == 0xFFFFFFFF ? ir_const_f32(m, 0x3F800000)
+                                    : ir_cast(m, IR_BITCAST, IR_F32, build_expr(b, e.b));
+        IrVal r = ir_binop(m, e.op == 0 ? IR_FADD : e.op == 1 ? IR_FSUB : IR_FMUL, a, y);
+        IrVal is_nan = ir_fcmp(m, IR_FCMP_UNO, r, r);
+        return ir_select(m, is_nan, ir_const_i32(m, 0x7FC00000), ir_cast(m, IR_BITCAST, IR_I32, r));
+    }
+    case E_CAST16: {
+        IrVal sum = ir_binop(m, IR_ADD, build_expr(b, e.a), build_expr(b, e.b));
+        IrVal half = ir_cast(m, IR_TRUNC, IR_I16, sum);
+        return ir_cast(m, e.op ? IR_SEXT : IR_ZEXT, IR_I32, half);
+    }
+    case E_MULHI: {
+        IrVal x = ir_cast(m, IR_ZEXT, IR_I64, build_expr(b, e.a));
+        IrVal y = ir_cast(m, IR_ZEXT, IR_I64, build_expr(b, e.b));
+        IrVal prod = ir_binop(m, IR_MUL, x, y);
+        if (e.op)
+            prod = ir_binop(m, IR_LSHR, prod, ir_const_i64(m, 32));
+        return ir_cast(m, IR_TRUNC, IR_I32, prod);
+    }
+    case E_LOAD:
+        return ir_load(m, b.mem, ir_binop(m, IR_AND, build_expr(b, e.a), ir_const_i32(m, MEM_SIZE - 1)));
+    }
+    return IR_NONE;
+}
+
+static void build_list(Builder& b, u32 s, u32 depth);
+
+static void build_stmt(Builder& b, const Stmt& s, u32 depth) {
+    IrModule* m = b.m;
+    switch (s.kind) {
+    case S_ASSIGN:
+        ir_var_write(m, b.vars[s.var], build_expr(b, s.expr));
+        break;
+    case S_IF: {
+        IrVal x = build_expr(b, s.expr), y = build_expr(b, s.expr2);
+        IrVal c = ir_icmp(m, (IrPred)s.var, x, y);
+        IrBlock t = ir_block(m), e = ir_block(m), j = ir_block(m);
+        ir_cbr(m, c, t, e);
+        ir_seal(m, t);
+        ir_seal(m, e);
+        ir_set_block(m, t);
+        build_list(b, s.child[0], depth + 1);
+        ir_br(m, j);
+        ir_set_block(m, e);
+        build_list(b, s.child[1], depth + 1);
+        ir_br(m, j);
+        ir_seal(m, j);
+        ir_set_block(m, j);
+        break;
+    }
+    case S_LOOP: {
+        IrVar counter = b.counters[depth];
+        ir_var_write(m, counter, ir_const_i32(m, 0));
+        IrBlock header = ir_block(m), body = ir_block(m), exit = ir_block(m);
+        ir_br(m, header);
+        ir_set_block(m, header);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_ULT, ir_var_read(m, counter), ir_const_i32(m, s.trips)), body, exit);
+        ir_seal(m, body);
+        ir_set_block(m, body);
+        build_list(b, s.child[0], depth + 1);
+        ir_var_write(m, counter, ir_binop(m, IR_ADD, ir_var_read(m, counter), ir_const_i32(m, 1)));
+        ir_br(m, header);
+        ir_seal(m, header);
+        ir_seal(m, exit);
+        ir_set_block(m, exit);
+        break;
+    }
+    case S_SWITCH: {
+        IrVal sel = ir_binop(m, IR_AND, build_expr(b, s.expr), ir_const_i32(m, 3));
+        IrBlock c0 = ir_block(m), c1 = ir_block(m), dflt = ir_block(m), j = ir_block(m);
+        u32 cases[2] = {0, 1};
+        IrBlock targets[2] = {c0, c1};
+        ir_switch(m, sel, dflt, cases, targets, 2);
+        IrBlock order[3] = {c0, c1, dflt};
+        for (u32 i = 0; i < 3; i++) {
+            ir_seal(m, order[i]);
+            ir_set_block(m, order[i]);
+            build_list(b, s.child[i], depth + 1);
+            ir_br(m, j);
+        }
+        ir_seal(m, j);
+        ir_set_block(m, j);
+        break;
+    }
+    case S_STORE: {
+        IrVal index = ir_binop(m, IR_AND, build_expr(b, s.expr), ir_const_i32(m, MEM_SIZE - 1));
+        IrVal value = build_expr(b, s.expr2);
+        ir_store(m, b.mem, index, value);
+        break;
+    }
+    }
+}
+
+static void build_list(Builder& b, u32 s, u32 depth) {
+    for (; s != NO_STMT; s = b.p->stmts[s].next)
+        build_stmt(b, b.p->stmts[s], depth);
+}
+
+// Initial variable values come from the inputs, so nothing folds away before the program starts.
+static void build_program(IrModule* m, const Program& p) {
+    begin(m);
+    Builder b = {m, &p, {}, {}, 0, 0};
+    for (u32 i = 0; i < VAR_COUNT; i++)
+        b.vars[i] = ir_var(m, IR_I32);
+    for (u32 i = 0; i < ARRAY_COUNT(b.counters); i++)
+        b.counters[i] = ir_var(m, IR_I32);
+    b.mem = ir_array(m, IR_ARRAY_LOCAL, MEM_SIZE);
+    b.out = ir_array(m, IR_ARRAY_LOCAL, VAR_COUNT);
+    for (u32 i = 0; i < VAR_COUNT; i++)
+        ir_var_write(m, b.vars[i],
+                     ir_binop(m, IR_ADD, thread_id(m, i % 3), ir_const_i32(m, i * 0x9E3779B9u)));
+    build_list(b, p.root, 0);
+    for (u32 i = 0; i < VAR_COUNT; i++)
+        ir_store(m, b.out, ir_const_i32(m, i), ir_var_read(m, b.vars[i]));
+    ir_ret(m);
+}
+
+static void ref_program(const Program& p, RefState& st) {
+    for (u32 i = 0; i < VAR_COUNT; i++)
+        st.vars[i] = st.inputs[i % 3] + i * 0x9E3779B9u;
+    memset(st.mem, 0, sizeof st.mem);
+    st.store_count = 0;
+    ref_list(p, st, p.root, 0);
+}
+
+// The IR interpreter, on the read interface. Stores go to `mem` (array 0) and `out` (array 1).
+struct InterpState {
+    u64* values;
+    u32 mem[MEM_SIZE];
+    u32 out[VAR_COUNT];
+    u32 stores[4096][2];
+    u32 store_count;
+    bool failed;
+};
+
+static u64 interp_value(IrModule* m, InterpState& st, IrVal v) {
+    u64 bits = 0;
+    if (ir_const_value(m, v, &bits))
+        return bits;
+    if (ir_value_kind(m, v) == IR_VALUE_UNDEF)
+        return 0xDEADBEEF; // programs never read undefined values on executed paths
+    return st.values[v];
+}
+
+static u64 mask_of(IrType t) {
+    switch (t) {
+    case IR_I1:
+        return 1;
+    case IR_I8:
+        return 0xFF;
+    case IR_I16:
+        return 0xFFFF;
+    case IR_I64:
+        return ~0ull;
+    default:
+        return 0xFFFFFFFF;
+    }
+}
+
+static s64 sext_of(u64 v, IrType t) {
+    switch (t) {
+    case IR_I1:
+        return (v & 1) ? -1 : 0;
+    case IR_I8:
+        return (s8)v;
+    case IR_I16:
+        return (s16)v;
+    case IR_I32:
+        return (s32)v;
+    default:
+        return (s64)v;
+    }
+}
+
+static u64 interp_inst(IrModule* m, InterpState& st, const IrInstView& in) {
+    u64 a = in.arg_count > 0 ? interp_value(m, st, in.args[0]) : 0;
+    u64 b = in.arg_count > 1 ? interp_value(m, st, in.args[1]) : 0;
+    IrType at = in.arg_count > 0 ? ir_type(m, in.args[0]) : IR_VOID;
+    u64 mask = mask_of(in.type);
+    switch (in.opcode) {
+    case IR_OP_BINOP:
+        switch (in.sub) {
+        case IR_ADD:
+            return (a + b) & mask;
+        case IR_SUB:
+            return (a - b) & mask;
+        case IR_MUL:
+            return (a * b) & mask;
+        case IR_UDIV:
+            return b ? a / b : (st.failed = true, 0);
+        case IR_UREM:
+            return b ? a % b : (st.failed = true, 0);
+        case IR_SHL:
+            return b < 64 ? (a << b) & mask : (st.failed = true, 0);
+        case IR_LSHR:
+            return b < 64 ? a >> b : (st.failed = true, 0);
+        case IR_ASHR:
+            return b < 64 ? (u64)(sext_of(a, in.type) >> b) & mask : (st.failed = true, 0);
+        case IR_AND:
+            return a & b;
+        case IR_OR:
+            return a | b;
+        case IR_XOR:
+            return a ^ b;
+        case IR_FADD:
+            return float_result(as_f32((u32)a) + as_f32((u32)b));
+        case IR_FSUB:
+            return float_result(as_f32((u32)a) - as_f32((u32)b));
+        case IR_FMUL:
+            return float_result(as_f32((u32)a) * as_f32((u32)b));
+        default:
+            st.failed = true;
+            return 0;
+        }
+    case IR_OP_ICMP: {
+        s64 sa = sext_of(a, at), sb = sext_of(b, at);
+        switch (in.sub) {
+        case IR_ICMP_EQ:
+            return a == b;
+        case IR_ICMP_NE:
+            return a != b;
+        case IR_ICMP_UGT:
+            return a > b;
+        case IR_ICMP_UGE:
+            return a >= b;
+        case IR_ICMP_ULT:
+            return a < b;
+        case IR_ICMP_ULE:
+            return a <= b;
+        case IR_ICMP_SGT:
+            return sa > sb;
+        case IR_ICMP_SGE:
+            return sa >= sb;
+        case IR_ICMP_SLT:
+            return sa < sb;
+        default:
+            return sa <= sb;
+        }
+    }
+    case IR_OP_FCMP: {
+        f32 x = as_f32((u32)a), y = as_f32((u32)b);
+        if (in.sub == IR_FCMP_UNO)
+            return isnan(x) || isnan(y);
+        st.failed = true;
+        return 0;
+    }
+    case IR_OP_SELECT:
+        return a ? b : interp_value(m, st, in.args[2]);
+    case IR_OP_CAST:
+        switch (in.sub) {
+        case IR_TRUNC:
+        case IR_ZEXT:
+        case IR_BITCAST:
+            return a & mask;
+        case IR_SEXT:
+            return (u64)sext_of(a, at) & mask;
+        default:
+            st.failed = true;
+            return 0;
+        }
+    case IR_OP_DXOP:
+        if (in.aux == DXOP_ThreadId)
+            return st.values[0] >> (b * 16) & 0xFFFF; // inputs packed into the reserved slot
+        st.failed = true;
+        return 0;
+    case IR_OP_LOAD:
+        return in.aux == 0 ? st.mem[a & (MEM_SIZE - 1)] : st.out[a & (VAR_COUNT - 1)];
+    case IR_OP_STORE:
+        if (in.aux == 0) {
+            st.mem[a & (MEM_SIZE - 1)] = (u32)b;
+            if (st.store_count < ARRAY_COUNT(st.stores)) {
+                st.stores[st.store_count][0] = (u32)a;
+                st.stores[st.store_count][1] = (u32)b;
+            }
+            st.store_count++;
+        } else {
+            st.out[a & (VAR_COUNT - 1)] = (u32)b;
+        }
+        return 0;
+    default:
+        st.failed = true;
+        return 0;
+    }
+}
+
+static void interp_program(IrModule* m, InterpState& st, const u32 inputs[3]) {
+    static u64 values[1 << 16];
+    st.values = values;
+    if (ir_value_count(m) > ARRAY_COUNT(values)) {
+        st.failed = true;
+        return;
+    }
+    // Inputs are 16-bit so they pack into slot 0 (never a real value).
+    values[0] = (u64)inputs[0] | (u64)inputs[1] << 16 | (u64)inputs[2] << 32;
+    memset(st.mem, 0, sizeof st.mem);
+    memset(st.out, 0, sizeof st.out);
+    st.store_count = 0;
+    st.failed = false;
+    IrBlock block = 0, prev = IR_NO_BLOCK;
+    u64 phi_values[256];
+    for (u32 steps = 0; steps < 1000000 && !st.failed; steps++) {
+        u32 n = ir_inst_count(m, block);
+        u32 phis = 0;
+        while (phis < n && ir_inst(m, block, phis).opcode == IR_OP_PHI)
+            phis++;
+        // Phis read their incoming values together, before any of them is written.
+        for (u32 i = 0; i < phis && i < ARRAY_COUNT(phi_values); i++) {
+            IrInstView in = ir_inst(m, block, i);
+            u32 k = 0;
+            while (k < in.block_count && in.blocks[k] != prev)
+                k++;
+            if (k == in.block_count) {
+                st.failed = true;
+                return;
+            }
+            phi_values[i] = interp_value(m, st, in.args[k]);
+        }
+        for (u32 i = 0; i < phis && i < ARRAY_COUNT(phi_values); i++)
+            values[ir_inst(m, block, i).value] = phi_values[i];
+        for (u32 i = phis; i < n; i++) {
+            IrInstView in = ir_inst(m, block, i);
+            if (in.opcode == IR_OP_BR) {
+                prev = block;
+                block = in.blocks[0];
+                break;
+            }
+            if (in.opcode == IR_OP_CBR) {
+                prev = block;
+                block = interp_value(m, st, in.args[0]) ? in.blocks[0] : in.blocks[1];
+                break;
+            }
+            if (in.opcode == IR_OP_SWITCH) {
+                u64 v = interp_value(m, st, in.args[0]);
+                IrBlock target = in.blocks[0];
+                for (u32 c = 1; c < in.block_count; c++) {
+                    if (in.cases[c - 1] == v) {
+                        target = in.blocks[c];
+                        break;
+                    }
+                }
+                prev = block;
+                block = target;
+                break;
+            }
+            if (in.opcode == IR_OP_RET)
+                return;
+            u64 r = interp_inst(m, st, in);
+            if (in.value)
+                values[in.value] = r;
+        }
+    }
+    st.failed = true; // ran away
+}
+
+static RefState g_ref;
+static InterpState g_interp;
+
+static void test_random_programs() {
+    IrModule* m = g_m;
+    Rng r = {0x5EED1234ABCDull};
+    u32 mismatches = 0, programs = 0;
+    u64 insts_before = 0, insts_after = 0;
+    for (u32 iter = 0; iter < 400 && mismatches < 3; iter++) {
+        Program& p = g_program;
+        p.expr_count = 0;
+        p.stmt_count = 0;
+        p.root = gen_list(p, r, 0, 2 + r.below(10));
+        build_program(m, p);
+        insts_before += count_insts(m);
+        char error[256];
+        if (!ir_verify(m, error, sizeof error)) {
+            printf("FAIL random program %u does not verify before ir_optimize: %s\n", iter, error);
+            g_failures++;
+            mismatches++;
+            continue;
+        }
+        ir_optimize(m);
+        insts_after += count_insts(m);
+        if (!ir_verify(m, error, sizeof error)) {
+            printf("FAIL random program %u does not verify after ir_optimize: %s\n", iter, error);
+            g_failures++;
+            mismatches++;
+            continue;
+        }
+        programs++;
+        for (u32 run = 0; run < 4; run++) {
+            u32 inputs[3] = {r.below(0x10000), r.below(4), run == 0 ? 0 : r.below(0x10000)};
+            memcpy(g_ref.inputs, inputs, sizeof inputs);
+            ref_program(p, g_ref);
+            interp_program(m, g_interp, inputs);
+            bool same = !g_interp.failed && g_interp.store_count == g_ref.store_count;
+            for (u32 i = 0; same && i < g_ref.store_count && i < ARRAY_COUNT(g_ref.stores); i++)
+                same = g_interp.stores[i][0] == g_ref.stores[i][0] &&
+                       g_interp.stores[i][1] == g_ref.stores[i][1];
+            for (u32 i = 0; same && i < VAR_COUNT; i++)
+                same = g_interp.out[i] == g_ref.vars[i];
+            if (!same) {
+                printf("FAIL random program %u run %u: optimized IR disagrees with the source%s\n", iter, run,
+                       g_interp.failed ? " (interpreter failed)" : "");
+                for (u32 i = 0; i < VAR_COUNT; i++)
+                    printf("  var %u: source 0x%08X ir 0x%08X\n", i, g_ref.vars[i], g_interp.out[i]);
+                Text t;
+                ir_dump(m, &t);
+                if (t.data && t.length < 20000)
+                    printf("%s", t.data);
+                t.release();
+                g_failures++;
+                mismatches++;
+                break;
+            }
+        }
+    }
+    printf("  shader IR: %u random programs match their source (%llu instructions built, %llu after "
+           "ir_optimize)\n",
+           programs, (unsigned long long)insts_before, (unsigned long long)insts_after);
+}
+
+// --- speed
+// ----------------------------------------------------------------------------------------------------
+
+// Builds and optimizes one program 20 times (reusing the module, as a worker does) and reports the best
+// times. `straight` biases the source toward long blocks of assignments, like translated programs; the
+// default mix is branch heavy (hundreds of blocks and phis), a harder case.
+static void measure_speed(u32 straight, u64 seed, const char* what) {
+    IrModule* m = g_m;
+    Program& p = g_program;
+    // Grow the random source until it builds to roughly 5000 instructions.
+    Rng r = {seed};
+    g_straight_percent = straight;
+    u32 built = 0;
+    for (u32 tries = 0; tries < 400; tries++) {
+        p.expr_count = 0;
+        p.stmt_count = 0;
+        p.root = gen_list(p, r, 0, straight ? 400 : 60);
+        build_program(m, p);
+        built = count_insts(m);
+        if (built >= 4000 && built <= 7000)
+            break;
+    }
+    g_straight_percent = 0;
+    LARGE_INTEGER freq, t0, t1, t2;
+    QueryPerformanceFrequency(&freq);
+    f64 best_build = 1e9, best_opt = 1e9;
+    u32 after = 0;
+    for (u32 rep = 0; rep < 20; rep++) {
+        QueryPerformanceCounter(&t0);
+        build_program(m, p);
+        QueryPerformanceCounter(&t1);
+        ir_optimize(m);
+        QueryPerformanceCounter(&t2);
+        f64 build_ms = (f64)(t1.QuadPart - t0.QuadPart) * 1000.0 / (f64)freq.QuadPart;
+        f64 opt_ms = (f64)(t2.QuadPart - t1.QuadPart) * 1000.0 / (f64)freq.QuadPart;
+        if (build_ms < best_build)
+            best_build = build_ms;
+        if (opt_ms < best_opt)
+            best_opt = opt_ms;
+        after = count_insts(m);
+    }
+    CHECK(verifies(m));
+    printf("  shader IR (%s): %u instructions in %u blocks built in %.3f ms, optimized in %.3f ms to %u\n",
+           what, built, ir_block_count(m), best_build, best_opt, after);
+    CHECK(built >= 4000);
+    CHECK(best_build + best_opt < 5.0); // the target is well under 2 ms; this only catches regressions
+}
+
+static void test_speed() {
+    measure_speed(90, 0x57A1647ull, "straight");
+    measure_speed(0, 0xFA57C0DEull, "branchy");
+}
+
+void test_shader_ir() {
+    g_m = ir_create();
+    test_op_table();
+    test_folding();
+    test_ssa_diamond();
+    test_ssa_loop();
+    test_trivial_phi_chain();
+    test_numbering_and_dce();
+    test_unreachable();
+    test_verify_catches();
+    test_dump();
+    test_random_programs();
+    test_speed();
+    ir_destroy(g_m);
+    g_m = nullptr;
+}
