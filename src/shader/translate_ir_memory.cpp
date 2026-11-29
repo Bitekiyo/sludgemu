@@ -294,24 +294,30 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     if (x.stub_memory || !reads_by_shadow(t, insts[first], &reg, &dwords))
         return false;
     // The run: reads through the same descriptor, until an instruction that emits something else or one
-    // that changes the descriptor (`written`: its registers written so far, by bit from `reg`).
-    x.region_tags = t.tags;
+    // that changes the descriptor (`written`: its registers written so far, by bit from `reg`). Most runs
+    // are one read: the scan (which walks the tags along) only starts where the next instruction may
+    // continue the run.
+    x.region_tags = t.tags; // for the second arm
     u32 end = first + 1, written = 0;
-    for (u32 i = first; i < block_end; i++) {
-        const RdnaInst& in = insts[i];
-        u32 r, n;
-        if (i > first) {
-            if (reads_by_shadow(t, in, &r, &n) && r == reg && !(written & dword_mask(n)))
-                end = i + 1;
-            else if (!emits_nothing(in))
-                break;
+    const RdnaInst* after = first + 1 < block_end ? &insts[first + 1] : nullptr;
+    if (after && (emits_nothing(*after) || after->enc == ENC_SMEM || after->enc == ENC_MUBUF ||
+                  after->enc == ENC_MTBUF || after->enc == ENC_MIMG)) {
+        for (u32 i = first; i < block_end; i++) {
+            const RdnaInst& in = insts[i];
+            u32 r, n;
+            if (i > first) {
+                if (reads_by_shadow(t, in, &r, &n) && r == reg && !(written & dword_mask(n)))
+                    end = i + 1;
+                else if (!emits_nothing(in))
+                    break;
+            }
+            for (u32 k = 0; k < 8; k++)
+                if (writes_sgpr(in, (reg + k) & 127))
+                    written |= 1u << k;
+            tags_transfer(t, t.tags, in, i);
         }
-        for (u32 k = 0; k < 8; k++)
-            if (writes_sgpr(in, (reg + k) & 127))
-                written |= 1u << k;
-        tags_transfer(t, t.tags, in, i);
+        t.tags = x.region_tags;
     }
-    t.tags = x.region_tags;
     IrBlock read_only, join;
     open_view_branch(x, reg, region_kind_is_uav(x, reg, t.program.block_of[first]), &read_only, &join);
     x.view_forced = true;
