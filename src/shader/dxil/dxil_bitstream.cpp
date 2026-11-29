@@ -197,7 +197,8 @@ void DxilBitWriter::emit_op(const DxilAbbrevOp& op, u64 value) {
     }
 }
 
-void DxilBitWriter::record_abbrev(u32 abbrev_id, const u64* values, u32 count, const u8* blob, u32 blob_size) {
+void DxilBitWriter::record_abbrev(u32 abbrev_id, const u64* values, u32 count, const u8* blob,
+                                  u32 blob_size) {
     u32 base = depth_ > 0 ? blocks_[depth_ - 1].abbrev_base : 0;
     u32 index = abbrev_id - DXIL_FIRST_APPLICATION_ABBREV;
     if (abbrev_id < DXIL_FIRST_APPLICATION_ABBREV || base + index >= abbrevs_.count) {

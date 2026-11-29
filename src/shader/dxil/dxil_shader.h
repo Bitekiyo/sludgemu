@@ -112,40 +112,40 @@ enum DxilInterpolation : u8 {
 
 // Module shader flags (the i64 under tag 0 of the entry point's properties; DXIL.rst "Shader Flags").
 // They must be exactly what the module uses; the validator recomputes them.
-#define DXIL_FLAG_DISABLE_OPTIMIZATIONS        (1ull << 0)
-#define DXIL_FLAG_DOUBLES                      (1ull << 2)
-#define DXIL_FLAG_EARLY_DEPTH_STENCIL          (1ull << 3)
-#define DXIL_FLAG_RAW_STRUCTURED_BUFFERS       (1ull << 4)  // a raw/structured buffer in dx.resources
-#define DXIL_FLAG_LOW_PRECISION                (1ull << 5)
-#define DXIL_FLAG_DOUBLE_EXTENSIONS            (1ull << 6)
-#define DXIL_FLAG_SHADER_EXTENSIONS_11_1       (1ull << 7)
-#define DXIL_FLAG_VIEWPORT_RT_INDEX            (1ull << 9)
-#define DXIL_FLAG_INNER_COVERAGE               (1ull << 10)
-#define DXIL_FLAG_STENCIL_REF                  (1ull << 11)
-#define DXIL_FLAG_TILED_RESOURCES              (1ull << 12)
-#define DXIL_FLAG_TYPED_UAV_LOAD_FORMATS       (1ull << 13)
-#define DXIL_FLAG_64_UAVS                      (1ull << 15)
-#define DXIL_FLAG_UAVS_EVERY_STAGE             (1ull << 16)
-#define DXIL_FLAG_CS4_RAW_STRUCTURED           (1ull << 17)
-#define DXIL_FLAG_ROVS                         (1ull << 18)
-#define DXIL_FLAG_WAVE_OPS                     (1ull << 19)
-#define DXIL_FLAG_INT64                        (1ull << 20)
-#define DXIL_FLAG_VIEW_ID                      (1ull << 21)
-#define DXIL_FLAG_BARYCENTRICS                 (1ull << 22)
-#define DXIL_FLAG_NATIVE_LOW_PRECISION         (1ull << 23)
-#define DXIL_FLAG_SHADING_RATE                 (1ull << 24)
-#define DXIL_FLAG_RAYTRACING_1_1               (1ull << 25)
-#define DXIL_FLAG_SAMPLER_FEEDBACK             (1ull << 26)
-#define DXIL_FLAG_ATOMIC64_TYPED               (1ull << 27)
-#define DXIL_FLAG_ATOMIC64_GROUPSHARED         (1ull << 28)
-#define DXIL_FLAG_DERIVATIVES_IN_MESH          (1ull << 29)
-#define DXIL_FLAG_RESOURCE_HEAP                (1ull << 30) // createHandleFromHeap on the resource heap
-#define DXIL_FLAG_SAMPLER_HEAP                 (1ull << 31) // createHandleFromHeap on the sampler heap
-#define DXIL_FLAG_ATOMIC64_HEAP                (1ull << 32)
-#define DXIL_FLAG_ADVANCED_TEXTURE_OPS         (1ull << 34)
-#define DXIL_FLAG_WRITEABLE_MSAA               (1ull << 35)
-#define DXIL_FLAG_SAMPLECMP_GRADIENT_BIAS      (1ull << 37)
-#define DXIL_FLAG_EXTENDED_COMMAND_INFO        (1ull << 38)
+#define DXIL_FLAG_DISABLE_OPTIMIZATIONS   (1ull << 0)
+#define DXIL_FLAG_DOUBLES                 (1ull << 2)
+#define DXIL_FLAG_EARLY_DEPTH_STENCIL     (1ull << 3)
+#define DXIL_FLAG_RAW_STRUCTURED_BUFFERS  (1ull << 4) // a raw/structured buffer in dx.resources
+#define DXIL_FLAG_LOW_PRECISION           (1ull << 5)
+#define DXIL_FLAG_DOUBLE_EXTENSIONS       (1ull << 6)
+#define DXIL_FLAG_SHADER_EXTENSIONS_11_1  (1ull << 7)
+#define DXIL_FLAG_VIEWPORT_RT_INDEX       (1ull << 9)
+#define DXIL_FLAG_INNER_COVERAGE          (1ull << 10)
+#define DXIL_FLAG_STENCIL_REF             (1ull << 11)
+#define DXIL_FLAG_TILED_RESOURCES         (1ull << 12)
+#define DXIL_FLAG_TYPED_UAV_LOAD_FORMATS  (1ull << 13)
+#define DXIL_FLAG_64_UAVS                 (1ull << 15)
+#define DXIL_FLAG_UAVS_EVERY_STAGE        (1ull << 16)
+#define DXIL_FLAG_CS4_RAW_STRUCTURED      (1ull << 17)
+#define DXIL_FLAG_ROVS                    (1ull << 18)
+#define DXIL_FLAG_WAVE_OPS                (1ull << 19)
+#define DXIL_FLAG_INT64                   (1ull << 20)
+#define DXIL_FLAG_VIEW_ID                 (1ull << 21)
+#define DXIL_FLAG_BARYCENTRICS            (1ull << 22)
+#define DXIL_FLAG_NATIVE_LOW_PRECISION    (1ull << 23)
+#define DXIL_FLAG_SHADING_RATE            (1ull << 24)
+#define DXIL_FLAG_RAYTRACING_1_1          (1ull << 25)
+#define DXIL_FLAG_SAMPLER_FEEDBACK        (1ull << 26)
+#define DXIL_FLAG_ATOMIC64_TYPED          (1ull << 27)
+#define DXIL_FLAG_ATOMIC64_GROUPSHARED    (1ull << 28)
+#define DXIL_FLAG_DERIVATIVES_IN_MESH     (1ull << 29)
+#define DXIL_FLAG_RESOURCE_HEAP           (1ull << 30) // createHandleFromHeap on the resource heap
+#define DXIL_FLAG_SAMPLER_HEAP            (1ull << 31) // createHandleFromHeap on the sampler heap
+#define DXIL_FLAG_ATOMIC64_HEAP           (1ull << 32)
+#define DXIL_FLAG_ADVANCED_TEXTURE_OPS    (1ull << 34)
+#define DXIL_FLAG_WRITEABLE_MSAA          (1ull << 35)
+#define DXIL_FLAG_SAMPLECMP_GRADIENT_BIAS (1ull << 37)
+#define DXIL_FLAG_EXTENDED_COMMAND_INFO   (1ull << 38)
 
 // A resource: a root-bound one (declared in dx.resources and PSV0) or the shape of a heap view (for
 // its annotateHandle properties only).
@@ -166,8 +166,8 @@ struct DxilResource {
 };
 
 struct DxilSigElement {
-    const char* name;        // "SV_Position", "TEXCOORD", ...
-    u32 semantic_index;      // of the first row; further rows count up
+    const char* name;   // "SV_Position", "TEXCOORD", ...
+    u32 semantic_index; // of the first row; further rows count up
     DxilSemanticKind kind;
     DxilComponentType component_type;
     DxilInterpolation interpolation;
@@ -185,12 +185,12 @@ struct DxilSignature {
 
 struct DxilShaderDesc {
     DxilShaderKind kind;
-    u32 sm_minor; // shader model 6.x (6 for the SM 6.6 features the translator needs)
-    u64 flags;    // DXIL_FLAG_*
+    u32 sm_minor;           // shader model 6.x (6 for the SM 6.6 features the translator needs)
+    u64 flags;              // DXIL_FLAG_*
     const char* entry_name; // nullptr = "main"
     // Compute, mesh, amplification.
     u32 numthreads[3];
-    u32 wave_size; // compute only: [WaveSize(n)], 0 = none
+    u32 wave_size;                 // compute only: [WaveSize(n)], 0 = none
     const DxilResource* resources; // root-bound resources, any order (ids count per class in this order)
     u32 resource_count;
     DxilSignature inputs;

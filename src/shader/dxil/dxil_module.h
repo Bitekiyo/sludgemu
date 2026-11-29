@@ -88,11 +88,32 @@ enum DxilCastOp : u8 {
 
 // Compare predicates: LLVM's numbering (FCMP 0-15, ICMP 32-41), the same as IrPred in shader/ir.h.
 enum DxilPred : u8 {
-    DXIL_FCMP_FALSE = 0, DXIL_FCMP_OEQ, DXIL_FCMP_OGT, DXIL_FCMP_OGE, DXIL_FCMP_OLT, DXIL_FCMP_OLE,
-    DXIL_FCMP_ONE, DXIL_FCMP_ORD, DXIL_FCMP_UNO, DXIL_FCMP_UEQ, DXIL_FCMP_UGT, DXIL_FCMP_UGE,
-    DXIL_FCMP_ULT, DXIL_FCMP_ULE, DXIL_FCMP_UNE, DXIL_FCMP_TRUE,
-    DXIL_ICMP_EQ = 32, DXIL_ICMP_NE, DXIL_ICMP_UGT, DXIL_ICMP_UGE, DXIL_ICMP_ULT, DXIL_ICMP_ULE,
-    DXIL_ICMP_SGT, DXIL_ICMP_SGE, DXIL_ICMP_SLT, DXIL_ICMP_SLE,
+    DXIL_FCMP_FALSE = 0,
+    DXIL_FCMP_OEQ,
+    DXIL_FCMP_OGT,
+    DXIL_FCMP_OGE,
+    DXIL_FCMP_OLT,
+    DXIL_FCMP_OLE,
+    DXIL_FCMP_ONE,
+    DXIL_FCMP_ORD,
+    DXIL_FCMP_UNO,
+    DXIL_FCMP_UEQ,
+    DXIL_FCMP_UGT,
+    DXIL_FCMP_UGE,
+    DXIL_FCMP_ULT,
+    DXIL_FCMP_ULE,
+    DXIL_FCMP_UNE,
+    DXIL_FCMP_TRUE,
+    DXIL_ICMP_EQ = 32,
+    DXIL_ICMP_NE,
+    DXIL_ICMP_UGT,
+    DXIL_ICMP_UGE,
+    DXIL_ICMP_ULT,
+    DXIL_ICMP_ULE,
+    DXIL_ICMP_SGT,
+    DXIL_ICMP_SGE,
+    DXIL_ICMP_SLT,
+    DXIL_ICMP_SLE,
 };
 
 enum DxilAtomicOp : u8 {
@@ -111,7 +132,7 @@ enum DxilAtomicOp : u8 {
 
 // Address spaces DXIL uses.
 enum DxilAddressSpace : u8 {
-    DXIL_AS_DEFAULT = 0,     // allocas
+    DXIL_AS_DEFAULT = 0, // allocas
     DXIL_AS_DEVICE = 1,
     DXIL_AS_CBUFFER = 2,
     DXIL_AS_GROUPSHARED = 3,
@@ -128,25 +149,25 @@ enum DxilAttr : u32 {
 
 // DXIL's named struct types (%dx.types.*), created with their exact member lists.
 enum DxilNamedType : u8 {
-    DXIL_TYPE_HANDLE,          // %dx.types.Handle = { i8* }
-    DXIL_TYPE_RESBIND,         // %dx.types.ResBind = { i32 lower, i32 upper, i32 space, i8 class }
-    DXIL_TYPE_RESPROPS,        // %dx.types.ResourceProperties = { i32, i32 }
-    DXIL_TYPE_RESRET_I32,      // %dx.types.ResRet.i32 = { i32 x4, i32 status }
-    DXIL_TYPE_RESRET_F32,      // %dx.types.ResRet.f32 = { float x4, i32 }
-    DXIL_TYPE_RESRET_I16,      // %dx.types.ResRet.i16 = { i16 x4, i32 }
-    DXIL_TYPE_RESRET_F16,      // %dx.types.ResRet.f16 = { half x4, i32 }
-    DXIL_TYPE_RESRET_I64,      // %dx.types.ResRet.i64 = { i64 x4, i32 }
-    DXIL_TYPE_RESRET_F64,      // %dx.types.ResRet.f64 = { double x4, i32 }
-    DXIL_TYPE_CBUFRET_I32,     // %dx.types.CBufRet.i32 = { i32 x4 }
-    DXIL_TYPE_CBUFRET_F32,     // %dx.types.CBufRet.f32 = { float x4 }
-    DXIL_TYPE_CBUFRET_I16,     // %dx.types.CBufRet.i16 = { i16 x8 }
-    DXIL_TYPE_CBUFRET_F16,     // %dx.types.CBufRet.f16 = { half x8 }
-    DXIL_TYPE_CBUFRET_I64,     // %dx.types.CBufRet.i64 = { i64 x2 }
-    DXIL_TYPE_CBUFRET_F64,     // %dx.types.CBufRet.f64 = { double x2 }
-    DXIL_TYPE_DIMENSIONS,      // %dx.types.Dimensions = { i32 x4 }
-    DXIL_TYPE_FOURI32,         // %dx.types.fouri32 = { i32 x4 }
-    DXIL_TYPE_SPLITDOUBLE,     // %dx.types.splitdouble = { i32, i32 }
-    DXIL_TYPE_SAMPLEPOS,       // %dx.types.SamplePos = { float, float }
+    DXIL_TYPE_HANDLE,      // %dx.types.Handle = { i8* }
+    DXIL_TYPE_RESBIND,     // %dx.types.ResBind = { i32 lower, i32 upper, i32 space, i8 class }
+    DXIL_TYPE_RESPROPS,    // %dx.types.ResourceProperties = { i32, i32 }
+    DXIL_TYPE_RESRET_I32,  // %dx.types.ResRet.i32 = { i32 x4, i32 status }
+    DXIL_TYPE_RESRET_F32,  // %dx.types.ResRet.f32 = { float x4, i32 }
+    DXIL_TYPE_RESRET_I16,  // %dx.types.ResRet.i16 = { i16 x4, i32 }
+    DXIL_TYPE_RESRET_F16,  // %dx.types.ResRet.f16 = { half x4, i32 }
+    DXIL_TYPE_RESRET_I64,  // %dx.types.ResRet.i64 = { i64 x4, i32 }
+    DXIL_TYPE_RESRET_F64,  // %dx.types.ResRet.f64 = { double x4, i32 }
+    DXIL_TYPE_CBUFRET_I32, // %dx.types.CBufRet.i32 = { i32 x4 }
+    DXIL_TYPE_CBUFRET_F32, // %dx.types.CBufRet.f32 = { float x4 }
+    DXIL_TYPE_CBUFRET_I16, // %dx.types.CBufRet.i16 = { i16 x8 }
+    DXIL_TYPE_CBUFRET_F16, // %dx.types.CBufRet.f16 = { half x8 }
+    DXIL_TYPE_CBUFRET_I64, // %dx.types.CBufRet.i64 = { i64 x2 }
+    DXIL_TYPE_CBUFRET_F64, // %dx.types.CBufRet.f64 = { double x2 }
+    DXIL_TYPE_DIMENSIONS,  // %dx.types.Dimensions = { i32 x4 }
+    DXIL_TYPE_FOURI32,     // %dx.types.fouri32 = { i32 x4 }
+    DXIL_TYPE_SPLITDOUBLE, // %dx.types.splitdouble = { i32, i32 }
+    DXIL_TYPE_SAMPLEPOS,   // %dx.types.SamplePos = { float, float }
     DXIL_NAMED_TYPE_COUNT,
 };
 
@@ -167,7 +188,7 @@ void dxil_module_fail(DxilModule* m, const char* format, ...);
 // --- types --------------------------------------------------------------------------------------------
 
 DxilType dxil_type_void(DxilModule* m);
-DxilType dxil_type_int(DxilModule* m, u32 bits); // 1, 8, 16, 32, 64
+DxilType dxil_type_int(DxilModule* m, u32 bits);   // 1, 8, 16, 32, 64
 DxilType dxil_type_float(DxilModule* m, u32 bits); // 16 (half), 32, 64
 DxilType dxil_type_pointer(DxilModule* m, DxilType pointee, u32 address_space);
 DxilType dxil_type_array(DxilModule* m, DxilType element, u32 count);
