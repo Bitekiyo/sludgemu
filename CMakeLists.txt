@@ -69,6 +69,10 @@ target_link_options(sludge_options INTERFACE /DEBUG:FULL)
 # Third-party libraries are fetched at configure time; nothing is vendored into the repo.
 include(FetchContent)
 
+# Third-party libraries target the AVX2 generation of x86-64 (x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT,
+# MOVBE): titles we run require AVX2, so every machine that runs them has it.
+set(SLUDGE_THIRD_PARTY_ARCH /clang:-march=x86-64-v3)
+
 # libdeflate: fast zlib/deflate decompression (console DirectStorage requests).
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
@@ -80,7 +84,7 @@ FetchContent_Declare(libdeflate
     GIT_TAG v1.26
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(libdeflate)
-target_compile_options(libdeflate_static PRIVATE /w) # third-party: not our warnings to fix
+target_compile_options(libdeflate_static PRIVATE /w ${SLUDGE_THIRD_PARTY_ARCH}) # /w: not our warnings to fix
 
 # libopus: Opus decoding for the console audio decoder (XApu). It picks its C runtime itself.
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
@@ -89,19 +93,18 @@ set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+# Its AVX2/FMA code paths, called directly (no run-time CPU dispatch).
+set(OPUS_X86_MAY_HAVE_AVX2 ON CACHE BOOL "" FORCE)
+set(OPUS_X86_PRESUME_SSE ON CACHE BOOL "" FORCE)
+set(OPUS_X86_PRESUME_SSE2 ON CACHE BOOL "" FORCE)
+set(OPUS_X86_PRESUME_SSE4_1 ON CACHE BOOL "" FORCE)
+set(OPUS_X86_PRESUME_AVX2 ON CACHE BOOL "" FORCE)
 FetchContent_Declare(opus
     GIT_REPOSITORY https://github.com/xiph/opus.git
     GIT_TAG v1.5.2
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(opus)
-target_compile_options(opus PRIVATE /w) # third-party: not our warnings to fix
-# opus gives its SSE4.1 sources no target flag when the compiler is MSVC-like, as cl.exe accepts the
-# intrinsics without one; clang-cl needs -msse4.1 on exactly those files (opus picks them at run time
-# by CPU feature, so the rest of the library must stay baseline).
-get_target_property(opus_sse41_sources opus SOURCES)
-list(FILTER opus_sse41_sources INCLUDE REGEX "_sse4_1[.]c$")
-list(TRANSFORM opus_sse41_sources PREPEND "${opus_SOURCE_DIR}/")
-set_source_files_properties(${opus_sse41_sources} TARGET_DIRECTORY opus PROPERTIES COMPILE_OPTIONS -msse4.1)
+target_compile_options(opus PRIVATE /w ${SLUDGE_THIRD_PARTY_ARCH}) # /w: not our warnings to fix
 
 include(cmake/addrlib.cmake)
 
