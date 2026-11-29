@@ -165,6 +165,9 @@ struct ShaderInfo {
     // user_sgpr_first + user_sgprs: the console driver puts a value there that the layout doesn't know, so
     // the translated program would expect root data the desktop signature doesn't give.
     u8 mesh_root_end;
+    // Pixel shaders: 1 + the vertex shader export attribute i reads where that isn't export i (the
+    // console runtime links container pipelines by semantic), else 0.
+    u8 ps_input_param[32];
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is

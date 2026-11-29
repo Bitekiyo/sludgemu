@@ -1153,16 +1153,28 @@ static bool write_attribute_declarations(Translator& t, Text& h) {
         if (interpolated_modes & (1u << m))
             bary_mode = (Interpolation)m;
     h.put("struct Input {\n    float4 position : SV_Position;\n");
-    for (u32 i = 0; i < 32; i++) {
-        u8 modes = t.attribute_modes[i];
-        if (!modes)
-            continue;
-        bool mixed = (t.out->ps_mixed_mask & (1u << i)) != 0;
-        Interpolation single = INTERP_NONE;
-        for (u32 m = 0; m < 8; m++)
-            if (modes & (1u << m))
-                single = (Interpolation)m;
-        h.put("    %sfloat4 p%u : P%u;\n", interpolation_keyword(mixed ? INTERP_FLAT : single), i, i);
+    // Linked attributes (see ShaderInfo::ps_input_param) go in export order, after placeholders for the
+    // exports before them no attribute reads: desktop stages link by register as well as by semantic.
+    u32 linked_end = 0;
+    for (u32 i = 0; i < 32; i++)
+        if (t.attribute_modes[i] && t.info->ps_input_param[i] > linked_end)
+            linked_end = t.info->ps_input_param[i];
+    for (u32 param = 0; param < 32; param++) {
+        bool declared = false;
+        for (u32 i = 0; i < 32; i++) {
+            u8 modes = t.attribute_modes[i];
+            if (!modes || (t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i) != param)
+                continue;
+            bool mixed = (t.out->ps_mixed_mask & (1u << i)) != 0;
+            Interpolation single = INTERP_NONE;
+            for (u32 m = 0; m < 8; m++)
+                if (modes & (1u << m))
+                    single = (Interpolation)m;
+            h.put("    %sfloat4 p%u : P%u;\n", interpolation_keyword(mixed ? INTERP_FLAT : single), i, param);
+            declared = true;
+        }
+        if (!declared && param + 1 < linked_end)
+            h.put("    float4 unlinked%u : P%u;\n", param, param);
     }
     if (bary_mode != INTERP_NONE)
         h.put("    %sfloat3 barycentrics : SV_Barycentrics;\n", interpolation_keyword(bary_mode));
