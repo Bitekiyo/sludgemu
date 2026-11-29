@@ -1,0 +1,867 @@
+// shader_tool dxil-all: the direct DXIL path (IR front end -> ir_optimize -> dxil_from_ir) over runtime
+// dumps' compute programs, checked by dxil.dll's validator and measured against the HLSL + DXC path.
+//
+//   shader_tool dxil-all <sources> [out dir] [--dxc] [--pso] [-r <runs>]
+//
+// <sources>: dump directories (<key>.bin + <key>.info) and "@<list>" files (a line per program: its
+// path without extension), separated by ';'; a key found twice counts once. For every compute program:
+// - translation time (shader_translate_ir: front end + ir_optimize) and lowering time (dxil_from_ir),
+//   the best of -r runs (default 1);
+// - the container's size, dxil.dll validation (errors grouped by message, operands left out);
+// - --dxc: the HLSL front end's program compiled by dxcompiler.dll as the emulator compiles it (-O3),
+//   timed (HLSL translation + compile) and sized;
+// - --pso: CreateComputePipelineState on the Agility device with the emulator's root signature for the
+//   program, for our container and (with --dxc) DXC's, one after the other per program. The driver
+//   caches compiled pipelines per executable: copy shader_tool.exe to a new name for cold numbers.
+// The out dir gets <key>.dxil (ours), <key>.dxc.dxil, <key>.txt (validator messages of invalid ones) and
+// dxil_all.csv (a row per program).
+//
+// dxil.dll, dxcompiler.dll and D3D12\ (the Agility runtime) are copied next to shader_tool.exe.
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
+#include <dxcapi.h>
+
+#include "shader/dxil/dxil_from_ir.h"
+#include "shader/translate.h"
+#include "shader/translate_ir.h"
+
+// --- helpers -----------------------------------------------------------------------------------------
+
+static u8* read_whole_file(const char* path, u32* size) {
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return nullptr;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    u8* data = (u8*)malloc((usize)n + 4);
+    if (data && fread(data, 1, (usize)n, f) != (usize)n) {
+        free(data);
+        data = nullptr;
+    }
+    fclose(f);
+    *size = (u32)n;
+    return data;
+}
+
+static void write_whole_file(const char* path, const void* data, usize size) {
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(data, 1, size, f);
+        fclose(f);
+    }
+}
+
+// <path>.info and <path>.bin of a runtime dump; older builds' infos are shorter (what they lack is zero).
+static bool load_program(const char* path, ShaderInfo* info, u8** code, u32* size) {
+    char name[MAX_PATH + 8];
+    snprintf(name, sizeof(name), "%s.info", path);
+    u32 info_size = 0;
+    u8* info_bytes = read_whole_file(name, &info_size);
+    snprintf(name, sizeof(name), "%s.bin", path);
+    *code = read_whole_file(name, size);
+    bool ok = info_bytes && *code && info_size >= offsetof(ShaderInfo, flat_remap) &&
+              info_size <= sizeof(ShaderInfo);
+    if (ok) {
+        memset(info, 0, sizeof(*info));
+        memcpy(info, info_bytes, info_size);
+    } else {
+        free(*code);
+        *code = nullptr;
+    }
+    free(info_bytes);
+    return ok;
+}
+
+static f64 milliseconds_now() {
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart)
+        QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (f64)now.QuadPart * 1e3 / (f64)frequency.QuadPart;
+}
+
+template <typename T> static void release_com(T*& object) {
+    if (object)
+        object->Release();
+    object = nullptr;
+}
+
+// Opts the process and this thread out of execution-speed throttling: on hybrid CPUs, efficiency mode
+// runs compiles (ours, DXC's, the driver's) several times slower, and the timings would measure that.
+static void full_speed() {
+    PROCESS_POWER_THROTTLING_STATE p = {PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof(p));
+    THREAD_POWER_THROTTLING_STATE t = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                                       THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &t, sizeof(t));
+}
+
+// --- program list ------------------------------------------------------------------------------------
+
+struct ProgramList {
+    char (*paths)[MAX_PATH]; // "<dir>\<key>"
+    u32 count, capacity;
+    u64 seen[1 << 16]; // open addressing over the keys' FNV-1a hashes (0 = empty)
+};
+
+static u64 hash_key(const char* key) {
+    u64 h = 0xcbf29ce484222325ull;
+    for (const char* p = key; *p; p++)
+        h = (h ^ (u8)*p) * 0x100000001b3ull;
+    return h ? h : 1;
+}
+
+// Adds the program at `path` unless its key (the file name) is already listed.
+static void add_program(ProgramList* list, const char* path) {
+    const char* key = path;
+    for (const char* p = path; *p; p++)
+        if (*p == '\\' || *p == '/')
+            key = p + 1;
+    u64 h = hash_key(key);
+    u32 slot = (u32)h & (ARRAY_COUNT(list->seen) - 1);
+    while (list->seen[slot] && list->seen[slot] != h)
+        slot = (slot + 1) & (ARRAY_COUNT(list->seen) - 1);
+    if (list->seen[slot] || list->count + 1 >= ARRAY_COUNT(list->seen) / 2)
+        return;
+    if (list->count == list->capacity) {
+        u32 grown = list->capacity ? list->capacity * 2 : 1024;
+        void* p = realloc(list->paths, (usize)grown * MAX_PATH);
+        if (!p)
+            return;
+        list->paths = (char(*)[MAX_PATH])p;
+        list->capacity = grown;
+    }
+    list->seen[slot] = h;
+    snprintf(list->paths[list->count++], MAX_PATH, "%s", path);
+}
+
+static void add_source(ProgramList* list, const char* source) {
+    if (source[0] == '@') {
+        FILE* f = fopen(source + 1, "r");
+        if (!f) {
+            fprintf(stderr, "cannot open %s\n", source + 1);
+            return;
+        }
+        char line[MAX_PATH];
+        while (fgets(line, sizeof(line), f)) {
+            usize l = strlen(line);
+            while (l && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' '))
+                line[--l] = 0;
+            if (l)
+                add_program(list, line);
+        }
+        fclose(f);
+        return;
+    }
+    char pattern[MAX_PATH + 8];
+    snprintf(pattern, sizeof(pattern), "%s\\*.info", source);
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "no programs in %s\n", source);
+        return;
+    }
+    do {
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s\\%.16s", source, fd.cFileName);
+        add_program(list, path);
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+}
+
+// --- validation --------------------------------------------------------------------------------------
+
+// A blob over memory we own, for dxil.dll.
+struct MemoryBlob : IDxcBlob {
+    void* data;
+    SIZE_T size;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDxcBlob)) {
+            *out = this;
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return data; }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return size; }
+};
+
+static DxcCreateInstanceProc dxc_entry(const wchar_t* dll) {
+    HMODULE module = LoadLibraryW(dll);
+    return module ? (DxcCreateInstanceProc)GetProcAddress(module, "DxcCreateInstance") : nullptr;
+}
+
+// Validates a container with dxil.dll. False if invalid, with the validator's text in `messages`
+// (malloc'd, the caller frees it).
+static bool validate_dxil(IDxcValidator* validator, const DxilBytes& code, char** messages) {
+    *messages = nullptr;
+    MemoryBlob blob;
+    blob.data = code.data;
+    blob.size = code.size;
+    IDxcOperationResult* result = nullptr;
+    HRESULT status = E_FAIL;
+    if (SUCCEEDED(validator->Validate(&blob, DxcValidatorFlags_Default, &result)) && result)
+        result->GetStatus(&status);
+    if (FAILED(status)) {
+        IDxcBlobEncoding* errors = nullptr;
+        if (result)
+            result->GetErrorBuffer(&errors);
+        usize n = errors ? errors->GetBufferSize() : 0;
+        *messages = (char*)malloc(n + 32);
+        if (*messages) {
+            if (n)
+                memcpy(*messages, errors->GetBufferPointer(), n);
+            else
+                n = (usize)snprintf(*messages, 32, "error: validation failed");
+            (*messages)[n] = 0;
+        }
+        release_com(errors);
+    }
+    release_com(result);
+    return SUCCEEDED(status);
+}
+
+// Distinct messages with how many programs have each and the first one that does.
+struct MessageCount {
+    char text[160];
+    char example[24];
+    u32 count;
+};
+
+struct MessageTable {
+    MessageCount entries[256];
+    u32 used, dropped;
+};
+
+static void count_message(MessageTable* t, const char* text, const char* key) {
+    u32 i = 0;
+    while (i < t->used && strcmp(t->entries[i].text, text) != 0)
+        i++;
+    if (i == t->used) {
+        if (t->used == ARRAY_COUNT(t->entries)) {
+            t->dropped++;
+            return;
+        }
+        MessageCount& e = t->entries[t->used++];
+        snprintf(e.text, sizeof(e.text), "%s", text);
+        snprintf(e.example, sizeof(e.example), "%s", key);
+        e.count = 0;
+    }
+    t->entries[i].count++;
+}
+
+// Most frequent first.
+static void print_messages(const MessageTable* t) {
+    static bool shown[ARRAY_COUNT(MessageTable::entries)];
+    memset(shown, 0, sizeof(shown));
+    for (;;) {
+        u32 best = ~0u;
+        for (u32 i = 0; i < t->used; i++)
+            if (!shown[i] && (best == ~0u || t->entries[i].count > t->entries[best].count))
+                best = i;
+        if (best == ~0u)
+            break;
+        shown[best] = true;
+        printf("  %6u  %-100s %s\n", t->entries[best].count, t->entries[best].text, t->entries[best].example);
+    }
+    if (t->dropped)
+        printf("  %6u  (more distinct messages than listed)\n", t->dropped);
+}
+
+// Counts each kind of validator error in `messages` once: the "error:" lines with their quoted operands
+// (value names, instruction text) left out, so that errors group by what they are.
+static void count_validator_errors(MessageTable* t, const char* messages, const char* key) {
+    char seen[16][160];
+    u32 seen_count = 0;
+    for (const char* line = messages; line && *line;) {
+        const char* end = line;
+        while (*end && *end != '\n' && *end != '\r')
+            end++;
+        if (!strncmp(line, "error: ", 7) && strncmp(line, "error: validation errors", 24) != 0) {
+            char text[160];
+            usize n = 0;
+            bool quoted = false;
+            for (const char* p = line + 7; p < end && n + 4 < sizeof(text); p++) {
+                if (*p == '\'') {
+                    quoted = !quoted;
+                    if (quoted) {
+                        memcpy(text + n, "'*'", 3);
+                        n += 3;
+                    }
+                } else if (!quoted) {
+                    text[n++] = *p;
+                }
+            }
+            text[n] = 0;
+            u32 s = 0;
+            while (s < seen_count && strcmp(seen[s], text) != 0)
+                s++;
+            if (s == seen_count && seen_count < ARRAY_COUNT(seen)) {
+                snprintf(seen[seen_count++], sizeof(seen[0]), "%s", text);
+                count_message(t, text, key);
+            }
+        }
+        line = *end ? end + 1 : end;
+    }
+}
+
+// --- DXC and the driver ------------------------------------------------------------------------------
+
+// The DXC baseline: the HLSL front end's program compiled as the emulator compiles it.
+static bool dxc_compile(IDxcCompiler3* compiler, const Text& hlsl, IDxcBlob** object, char* error,
+                        u32 error_size) {
+    DxcBuffer source = {hlsl.data, hlsl.length, DXC_CP_UTF8};
+    const wchar_t* args[] = {L"-E",    L"main", L"-T",           L"cs_6_6",
+                             L"-O3",   L"-HV",  L"2021",         L"-Qstrip_debug",
+                             L"-Qstrip_reflect"};
+    IDxcResult* result = nullptr;
+    HRESULT status = E_FAIL;
+    if (SUCCEEDED(compiler->Compile(&source, args, ARRAY_COUNT(args), nullptr, IID_PPV_ARGS(&result))))
+        result->GetStatus(&status);
+    *object = nullptr;
+    if (SUCCEEDED(status))
+        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(object), nullptr);
+    if (!*object) {
+        IDxcBlobUtf8* errors = nullptr;
+        if (result)
+            result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);
+        snprintf(error, error_size, "dxc: %.120s", errors ? errors->GetStringPointer() : "failed");
+        release_com(errors);
+    }
+    release_com(result);
+    return *object != nullptr;
+}
+
+// The desktop root signature the emulator gives a compute program (hle/d3d12/root_signature.cpp): user
+// data as root constants (b0 space100), root descriptors as root SRVs/UAVs (space100), the descriptor
+// shadow (t0 space101), the program's inline samplers as static samplers (space103), and directly indexed
+// heaps. Console static samplers (space102) are left out: they don't change what the programs declare.
+static ID3D12RootSignature* program_root_signature(ID3D12Device* device, const ShaderInfo& info,
+                                                   const TranslatedShader& t) {
+    D3D12_ROOT_PARAMETER1 params[2 + SHADER_MAX_ROOT_PARAMETERS] = {};
+    u32 count = 0, dwords = 0;
+    u32 user_dwords = (info.user_sgprs + 3u) & ~3u; // programs read the user data as uint4s
+    if (user_dwords) {
+        D3D12_ROOT_PARAMETER1& p = params[count++];
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p.Constants.Num32BitValues = user_dwords;
+        p.Constants.RegisterSpace = 100;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        dwords += user_dwords;
+    }
+    for (u32 i = 0; i < info.parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++) {
+        const UserDataParameter& u = info.parameters[i];
+        if (u.kind != USER_DATA_ROOT_CBV && u.kind != USER_DATA_ROOT_SRV && u.kind != USER_DATA_ROOT_UAV)
+            continue;
+        D3D12_ROOT_PARAMETER1& p = params[count++];
+        p.ParameterType =
+            u.kind == USER_DATA_ROOT_UAV ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p.Descriptor.ShaderRegister = u.root_register;
+        p.Descriptor.RegisterSpace = 100;
+        p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        dwords += 2;
+    }
+    D3D12_ROOT_PARAMETER1& shadow = params[count++];
+    shadow.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    shadow.Descriptor.RegisterSpace = SHADER_DESCRIPTOR_SHADOW_SPACE;
+    shadow.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    shadow.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    dwords += 2;
+    if (dwords > 64) {
+        fprintf(stderr, "root signature over the desktop limit (%u dwords)\n", dwords);
+        return nullptr;
+    }
+    D3D12_STATIC_SAMPLER_DESC1 samplers[SHADER_MAX_INLINE_SAMPLERS] = {};
+    u32 sampler_count = t.sampler_count < SHADER_MAX_INLINE_SAMPLERS ? t.sampler_count : SHADER_MAX_INLINE_SAMPLERS;
+    for (u32 k = 0; k < sampler_count; k++) {
+        const InlineSampler& in = t.samplers[k];
+        D3D12_STATIC_SAMPLER_DESC1& d = samplers[k];
+        d.Filter = (D3D12_FILTER)in.filter;
+        d.AddressU = (D3D12_TEXTURE_ADDRESS_MODE)in.address[0];
+        d.AddressV = (D3D12_TEXTURE_ADDRESS_MODE)in.address[1];
+        d.AddressW = (D3D12_TEXTURE_ADDRESS_MODE)in.address[2];
+        d.MipLODBias = in.mip_bias;
+        d.MaxAnisotropy = in.max_anisotropy;
+        d.ComparisonFunc = (D3D12_COMPARISON_FUNC)in.comparison;
+        d.BorderColor = (D3D12_STATIC_BORDER_COLOR)in.border_color;
+        d.MinLOD = in.min_lod;
+        d.MaxLOD = in.max_lod;
+        d.ShaderRegister = k;
+        d.RegisterSpace = SHADER_INLINE_SAMPLER_SPACE;
+        d.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        d.Flags = in.unnormalized ? D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES : D3D12_SAMPLER_FLAG_NONE;
+    }
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
+    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
+    versioned.Desc_1_2.NumParameters = count;
+    versioned.Desc_1_2.pParameters = params;
+    versioned.Desc_1_2.NumStaticSamplers = sampler_count;
+    versioned.Desc_1_2.pStaticSamplers = samplers;
+    versioned.Desc_1_2.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                               D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* error = nullptr;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&versioned, &blob, &error))) {
+        fprintf(stderr, "root signature: %s\n", error ? (const char*)error->GetBufferPointer() : "?");
+        release_com(error);
+        return nullptr;
+    }
+    ID3D12RootSignature* rs = nullptr;
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs));
+    release_com(blob);
+    return rs;
+}
+
+// Creates a compute pipeline from `code`: the milliseconds it took, or -1 if the runtime refused it.
+static f64 create_compute_pipeline(ID3D12Device* device, ID3D12RootSignature* rs, const void* code,
+                                   usize size) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = rs;
+    d.CS = {code, size};
+    ID3D12PipelineState* pso = nullptr;
+    f64 t0 = milliseconds_now();
+    HRESULT hr = device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+    f64 elapsed = milliseconds_now() - t0;
+    release_com(pso);
+    return SUCCEEDED(hr) ? elapsed : -1.0;
+}
+
+static ID3D12Device* create_device() {
+    IDXGIFactory6* factory = nullptr;
+    IDXGIAdapter1* adapter = nullptr;
+    ID3D12Device* device = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                      IID_PPV_ARGS(&adapter)))) {
+        DXGI_ADAPTER_DESC1 desc = {};
+        adapter->GetDesc1(&desc);
+        if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))))
+            printf("device: %ls\n", desc.Description);
+    }
+    release_com(adapter);
+    release_com(factory);
+    return device;
+}
+
+// --- report ------------------------------------------------------------------------------------------
+
+// One program's row of the report.
+struct DxilRow {
+    char key[24];
+    u32 isa_bytes;
+    bool translated, lowered, valid;
+    f64 front_ms, lower_ms; // shader_translate_ir (front end + ir_optimize), dxil_from_ir
+    u32 dxil_bytes, instructions, blocks;
+    f64 dxc_ms; // HLSL translation + DXC -O3 (0: not measured)
+    u32 dxc_bytes;
+    f64 pso_ms, pso_dxc_ms; // CreateComputePipelineState (0: not measured, -1: refused)
+};
+
+static int compare_f64(const void* a, const void* b) {
+    f64 x = *(const f64*)a, y = *(const f64*)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static f64 sorted_percentile(const f64* sorted, u32 n, f64 q) {
+    return n ? sorted[(u32)(q * (n - 1) + 0.5)] : 0.0;
+}
+
+typedef f64 (*RowValue)(const DxilRow&);
+typedef bool (*RowFilter)(const DxilRow&);
+
+// Total, median, p10, p90 and maximum of a column over the rows `filter` accepts.
+static void print_column(const char* name, const DxilRow* rows, u32 count, f64* scratch, RowValue value,
+                         RowFilter filter) {
+    u32 n = 0;
+    f64 sum = 0;
+    for (u32 i = 0; i < count; i++)
+        if (filter(rows[i])) {
+            scratch[n] = value(rows[i]);
+            sum += scratch[n++];
+        }
+    if (!n)
+        return;
+    qsort(scratch, n, sizeof(f64), compare_f64);
+    printf("  %-30s %5u  total %11.1f  median %9.3f  p10 %9.3f  p90 %9.3f  max %9.2f\n", name, n, sum,
+           sorted_percentile(scratch, n, 0.5), sorted_percentile(scratch, n, 0.1),
+           sorted_percentile(scratch, n, 0.9), scratch[n - 1]);
+}
+
+static bool row_lowered(const DxilRow& r) {
+    return r.lowered;
+}
+static bool row_compared(const DxilRow& r) {
+    return r.valid && r.dxc_bytes;
+}
+static bool row_pso(const DxilRow& r) {
+    return r.valid && r.pso_ms > 0;
+}
+static bool row_pso_dxc(const DxilRow& r) {
+    return r.pso_dxc_ms > 0;
+}
+static bool row_pso_both(const DxilRow& r) {
+    return r.valid && r.pso_ms > 0 && r.pso_dxc_ms > 0;
+}
+static f64 col_front(const DxilRow& r) {
+    return r.front_ms;
+}
+static f64 col_lower(const DxilRow& r) {
+    return r.lower_ms;
+}
+static f64 col_translate(const DxilRow& r) {
+    return r.front_ms + r.lower_ms;
+}
+static f64 col_dxil_kb(const DxilRow& r) {
+    return r.dxil_bytes / 1024.0;
+}
+static f64 col_instructions(const DxilRow& r) {
+    return r.instructions;
+}
+static f64 col_dxc_ms(const DxilRow& r) {
+    return r.dxc_ms;
+}
+static f64 col_dxc_kb(const DxilRow& r) {
+    return r.dxc_bytes / 1024.0;
+}
+static f64 col_size_ratio(const DxilRow& r) {
+    return (f64)r.dxil_bytes / r.dxc_bytes;
+}
+static f64 col_pso(const DxilRow& r) {
+    return r.pso_ms;
+}
+static f64 col_pso_dxc(const DxilRow& r) {
+    return r.pso_dxc_ms;
+}
+static f64 col_pso_ratio(const DxilRow& r) {
+    return r.pso_ms / r.pso_dxc_ms;
+}
+static f64 col_pso_excess(const DxilRow& r) {
+    return r.pso_ms - r.pso_dxc_ms;
+}
+static f64 col_size_excess(const DxilRow& r) {
+    return (f64)r.dxil_bytes - (f64)r.dxc_bytes;
+}
+
+// The `limit` rows with the largest `value` among those `filter` accepts.
+static void print_worst(const char* title, const DxilRow* rows, u32 count, RowValue value, RowFilter filter,
+                        u32 limit) {
+    printf("\n%s:\n", title);
+    u32 picked[32];
+    u32 n = 0;
+    for (; n < limit && n < ARRAY_COUNT(picked); n++) {
+        u32 best = ~0u;
+        for (u32 i = 0; i < count; i++) {
+            if (!filter(rows[i]))
+                continue;
+            bool taken = false;
+            for (u32 k = 0; k < n && !taken; k++)
+                taken = picked[k] == i;
+            if (!taken && (best == ~0u || value(rows[i]) > value(rows[best])))
+                best = i;
+        }
+        if (best == ~0u)
+            break;
+        picked[n] = best;
+        const DxilRow& r = rows[best];
+        printf("  %s  isa %6u  dxil %7u / dxc %7u (x%.2f)  pso %8.2f / dxc %8.2f ms (x%.2f)\n", r.key,
+               r.isa_bytes, r.dxil_bytes, r.dxc_bytes, r.dxc_bytes ? (f64)r.dxil_bytes / r.dxc_bytes : 0.0,
+               r.pso_ms, r.pso_dxc_ms, r.pso_dxc_ms > 0 ? r.pso_ms / r.pso_dxc_ms : 0.0);
+    }
+}
+
+// --- dxil-all ----------------------------------------------------------------------------------------
+
+struct DxilAllOptions {
+    const char* out_dir;
+    bool dxc;
+    bool pso;
+    u32 runs;
+};
+
+static ProgramList g_programs;
+
+static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTarget& target) {
+    full_speed();
+    char source[MAX_PATH];
+    for (const char* s = sources; *s;) {
+        usize l = 0;
+        while (s[l] && s[l] != ';')
+            l++;
+        snprintf(source, sizeof(source), "%.*s", (int)l, s);
+        add_source(&g_programs, source);
+        s += l + (s[l] == ';');
+    }
+    DxcCreateInstanceProc create_validator = dxc_entry(L"dxil.dll");
+    IDxcValidator* validator = nullptr;
+    if (!create_validator || FAILED(create_validator(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
+        fprintf(stderr, "dxil.dll is missing (copy it next to shader_tool.exe)\n");
+        return 1;
+    }
+    IDxcCompiler3* compiler = nullptr;
+    if (o.dxc) {
+        DxcCreateInstanceProc create_compiler = dxc_entry(L"dxcompiler.dll");
+        if (!create_compiler || FAILED(create_compiler(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
+            fprintf(stderr, "dxcompiler.dll is missing (copy it next to shader_tool.exe)\n");
+            return 1;
+        }
+    }
+    ID3D12Device* device = nullptr;
+    if (o.pso && !(device = create_device())) {
+        fprintf(stderr, "no D3D12 device\n");
+        return 1;
+    }
+    FILE* csv = nullptr;
+    if (o.out_dir) {
+        // The directory and any missing parents.
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s", o.out_dir);
+        for (char* c = path + 1; *c; c++)
+            if ((*c == '\\' || *c == '/') && c[-1] != ':') {
+                char separator = *c;
+                *c = 0;
+                CreateDirectoryA(path, nullptr);
+                *c = separator;
+            }
+        CreateDirectoryA(path, nullptr);
+        snprintf(path, sizeof(path), "%s\\dxil_all.csv", o.out_dir);
+        csv = fopen(path, "w");
+        if (csv)
+            fprintf(csv, "key,isa_bytes,translated,lowered,valid,front_ms,lower_ms,dxil_bytes,instructions,"
+                         "blocks,dxc_ms,dxc_bytes,pso_ms,pso_dxc_ms,error\n");
+    }
+
+    DxilRow* rows = (DxilRow*)calloc(g_programs.count ? g_programs.count : 1, sizeof(DxilRow));
+    f64* scratch = (f64*)malloc(sizeof(f64) * (g_programs.count ? g_programs.count : 1));
+    static MessageTable failures, invalid, refused;
+    IrModule* ir = ir_create();
+    DxilLowering* lowering = dxil_lowering_create();
+    TranslatedShader out = {};
+    TranslatedShader hlsl = {};
+    IrShaderDesc desc;
+    DxilBytes code;
+    u32 count = 0;
+    for (u32 p = 0; p < g_programs.count; p++) {
+        const char* path = g_programs.paths[p];
+        ShaderInfo info;
+        u8* bin = nullptr;
+        u32 size = 0;
+        if (!load_program(path, &info, &bin, &size))
+            continue;
+        if (info.stage != SHADER_COMPUTE) {
+            free(bin);
+            continue;
+        }
+        DxilRow& r = rows[count++];
+        const char* key = path;
+        for (const char* c = path; *c; c++)
+            if (*c == '\\' || *c == '/')
+                key = c + 1;
+        snprintf(r.key, sizeof(r.key), "%s", key);
+        r.isa_bytes = size;
+        char error[256] = {};
+
+        // Translation and lowering, each the best of `runs`.
+        r.front_ms = r.lower_ms = 1e30;
+        for (u32 run = 0; run < o.runs; run++) {
+            f64 t0 = milliseconds_now();
+            r.translated = shader_translate_ir(bin, size, info, target, ir, &desc, &out);
+            f64 t1 = milliseconds_now();
+            if (t1 - t0 < r.front_ms)
+                r.front_ms = t1 - t0;
+            if (!r.translated)
+                break;
+            desc.desc.resources = desc.resources;
+            code.size = 0;
+            r.lowered = dxil_from_ir(lowering, ir, desc.desc, DXIL_HASH_RETAIL, &code, error, sizeof(error));
+            f64 t2 = milliseconds_now();
+            if (t2 - t1 < r.lower_ms)
+                r.lower_ms = t2 - t1;
+            if (!r.lowered)
+                break;
+        }
+        if (!r.translated) {
+            snprintf(error, sizeof(error), "%s", out.error);
+            r.front_ms = r.lower_ms = 0;
+            count_message(&failures, "translation fails (see ir-all)", r.key);
+        } else if (!r.lowered) {
+            r.lower_ms = 0;
+            count_message(&failures, error, r.key);
+        } else {
+            DxilLoweringStats stats = dxil_lowering_stats(lowering);
+            r.dxil_bytes = code.size;
+            r.instructions = stats.instructions;
+            r.blocks = stats.blocks;
+            char* messages = nullptr;
+            r.valid = validate_dxil(validator, code, &messages);
+            if (!r.valid) {
+                count_validator_errors(&invalid, messages, r.key);
+                snprintf(error, sizeof(error), "invalid");
+            }
+            if (o.out_dir) {
+                char name[MAX_PATH + 32];
+                snprintf(name, sizeof(name), "%s\\%s.dxil", o.out_dir, r.key);
+                write_whole_file(name, code.data, code.size);
+                if (messages) {
+                    snprintf(name, sizeof(name), "%s\\%s.txt", o.out_dir, r.key);
+                    write_whole_file(name, messages, strlen(messages));
+                }
+            }
+            free(messages);
+        }
+
+        // The baseline: HLSL translation + DXC.
+        IDxcBlob* object = nullptr;
+        if (compiler && r.valid) {
+            f64 t0 = milliseconds_now();
+            char dxc_error[160] = {};
+            if (shader_translate(bin, size, info, target, &hlsl) &&
+                dxc_compile(compiler, hlsl.hlsl, &object, dxc_error, sizeof(dxc_error))) {
+                r.dxc_ms = milliseconds_now() - t0;
+                r.dxc_bytes = (u32)object->GetBufferSize();
+                if (o.out_dir) {
+                    char name[MAX_PATH + 32];
+                    snprintf(name, sizeof(name), "%s\\%s.dxc.dxil", o.out_dir, r.key);
+                    write_whole_file(name, object->GetBufferPointer(), object->GetBufferSize());
+                }
+            } else {
+                count_message(&failures, dxc_error[0] ? dxc_error : "HLSL translation fails", r.key);
+            }
+        }
+
+        // The driver: ours first on even rows, DXC's first on odd ones, so neither always runs second.
+        if (device && r.valid) {
+            ID3D12RootSignature* rs = program_root_signature(device, info, out);
+            if (rs) {
+                for (u32 k = 0; k < 2; k++) {
+                    bool ours = (k ^ (count & 1)) == 0;
+                    if (ours)
+                        r.pso_ms = create_compute_pipeline(device, rs, code.data, code.size);
+                    else if (object)
+                        r.pso_dxc_ms = create_compute_pipeline(device, rs, object->GetBufferPointer(),
+                                                               object->GetBufferSize());
+                }
+                if (r.pso_ms < 0)
+                    count_message(&refused, "our pipeline refused", r.key);
+                if (r.pso_dxc_ms < 0)
+                    count_message(&refused, "DXC's pipeline refused", r.key);
+            }
+            release_com(rs);
+        }
+        release_com(object);
+        if (csv) {
+            for (char* c = error; *c; c++)
+                if (*c == ',' || *c == '\n' || *c == '\r')
+                    *c = ';';
+            fprintf(csv, "%s,%u,%d,%d,%d,%.4f,%.4f,%u,%u,%u,%.3f,%u,%.3f,%.3f,%s\n", r.key, r.isa_bytes,
+                    r.translated, r.lowered, r.valid, r.front_ms, r.lower_ms, r.dxil_bytes, r.instructions,
+                    r.blocks, r.dxc_ms, r.dxc_bytes, r.pso_ms, r.pso_dxc_ms, error);
+            fflush(csv);
+        }
+        free(bin);
+    }
+    if (csv)
+        fclose(csv);
+
+    u32 translated = 0, lowered = 0, valid = 0;
+    for (u32 i = 0; i < count; i++) {
+        translated += rows[i].translated;
+        lowered += rows[i].lowered;
+        valid += rows[i].valid;
+    }
+    printf("%u compute programs: %u translate, %u lower, %u validate\n", count, translated, lowered, valid);
+    if (failures.used) {
+        printf("\nnot lowered or not compared:\n");
+        print_messages(&failures);
+    }
+    if (invalid.used) {
+        printf("\nvalidator errors (programs with each):\n");
+        print_messages(&invalid);
+    }
+    if (refused.used) {
+        printf("\nruntime refusals:\n");
+        print_messages(&refused);
+    }
+    printf("\nper program (ms, KB):\n");
+    print_column("translate (front end + opt)", rows, count, scratch, col_front, row_lowered);
+    print_column("lower", rows, count, scratch, col_lower, row_lowered);
+    print_column("translate + lower", rows, count, scratch, col_translate, row_lowered);
+    print_column("DXIL KB", rows, count, scratch, col_dxil_kb, row_lowered);
+    print_column("DXIL instructions", rows, count, scratch, col_instructions, row_lowered);
+    if (o.dxc) {
+        printf("compared with HLSL + DXC -O3 (programs both build):\n");
+        print_column("ours: translate + lower", rows, count, scratch, col_translate, row_compared);
+        print_column("DXC: HLSL + compile", rows, count, scratch, col_dxc_ms, row_compared);
+        print_column("ours: DXIL KB", rows, count, scratch, col_dxil_kb, row_compared);
+        print_column("DXC: DXIL KB", rows, count, scratch, col_dxc_kb, row_compared);
+        print_column("size ours / DXC", rows, count, scratch, col_size_ratio, row_compared);
+    }
+    if (o.pso) {
+        printf("driver pipeline creation:\n");
+        print_column("ours", rows, count, scratch, col_pso, row_pso);
+        if (o.dxc) {
+            print_column("DXC", rows, count, scratch, col_pso_dxc, row_pso_dxc);
+            printf("  programs with both:\n");
+            print_column("ours", rows, count, scratch, col_pso, row_pso_both);
+            print_column("DXC", rows, count, scratch, col_pso_dxc, row_pso_both);
+            print_column("ours / DXC", rows, count, scratch, col_pso_ratio, row_pso_both);
+        }
+    }
+    if (o.dxc) {
+        print_worst("largest DXIL relative to DXC", rows, count, col_size_ratio, row_compared, 12);
+        print_worst("most DXIL bytes over DXC", rows, count, col_size_excess, row_compared, 12);
+    }
+    if (o.pso && o.dxc) {
+        print_worst("slowest pipelines relative to DXC's", rows, count, col_pso_ratio, row_pso_both, 12);
+        print_worst("most driver time over DXC's", rows, count, col_pso_excess, row_pso_both, 12);
+    }
+
+    out.hlsl.release();
+    hlsl.hlsl.release();
+    code.release();
+    dxil_lowering_destroy(lowering);
+    ir_destroy(ir);
+    free(rows);
+    free(scratch);
+    release_com(device);
+    release_com(compiler);
+    release_com(validator);
+    return valid == lowered && failures.used == 0 ? 0 : 1;
+}
+
+int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
+    DxilAllOptions o = {};
+    o.runs = 1;
+    const char* sources = argc >= 3 ? argv[2] : nullptr;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--dxc"))
+            o.dxc = true;
+        else if (!strcmp(argv[i], "--pso"))
+            o.pso = true;
+        else if (!strcmp(argv[i], "-r") && i + 1 < argc)
+            o.runs = (u32)atoi(argv[++i]);
+        else if (argv[i][0] != '-' && !o.out_dir)
+            o.out_dir = argv[i];
+        else
+            sources = nullptr;
+    }
+    if (!sources || !o.runs) {
+        fprintf(stderr, "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--dxc] [--pso] [-r <runs>]\n");
+        return 1;
+    }
+    return dxil_all(sources, o, target);
+}
