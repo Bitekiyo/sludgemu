@@ -26,4 +26,4 @@ target_include_directories(addrlib
             ${ADDRLIB_DIR}/src/chip/gfx10 ${ADDRLIB_DIR}/src/chip/gfx11 ${ADDRLIB_DIR}/src/chip/gfx12)
 # Same configuration as Mesa's build: no regparm calling convention, little endian, no asserts.
 target_compile_definitions(addrlib PUBLIC ADDR_FASTCALL= LITTLEENDIAN_CPU PRIVATE DEBUG=0)
-target_compile_options(addrlib PRIVATE /w ${SLUDGE_THIRD_PARTY_ARCH})
+target_compile_options(addrlib PRIVATE /w ${SLUDGE_ARCH})

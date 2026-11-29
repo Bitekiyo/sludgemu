@@ -38,10 +38,17 @@ if(SLUDGE_LTO_JOBS)
     add_link_options("$<$<NOT:$<CONFIG:Debug>>:/opt:lldltojobs=${SLUDGE_LTO_JOBS}>")
 endif()
 
+# Everything targets the AVX2 generation of x86-64 (x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE):
+# titles we run require AVX2, so every machine that runs them has it. The entry point checks it first
+# (src/cpu_check.cpp).
+set(SLUDGE_ARCH /clang:-march=x86-64-v3)
+set(SLUDGE_BASELINE_ARCH /clang:-march=x86-64)
+
 # Common compile options for our own code.
 add_library(sludge_options INTERFACE)
 target_compile_options(sludge_options INTERFACE
     /W4 /WX- /permissive- /utf-8 /Zi
+    ${SLUDGE_ARCH}
     /GR-                    # no RTTI
     /EHs-c-                 # no C++ exceptions
     # The code reinterprets console descriptors, command packets and title memory through other
@@ -69,10 +76,6 @@ target_link_options(sludge_options INTERFACE /DEBUG:FULL)
 # Third-party libraries are fetched at configure time; nothing is vendored into the repo.
 include(FetchContent)
 
-# Third-party libraries target the AVX2 generation of x86-64 (x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT,
-# MOVBE): titles we run require AVX2, so every machine that runs them has it.
-set(SLUDGE_THIRD_PARTY_ARCH /clang:-march=x86-64-v3)
-
 # libdeflate: fast zlib/deflate decompression (console DirectStorage requests).
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
@@ -84,7 +87,7 @@ FetchContent_Declare(libdeflate
     GIT_TAG v1.26
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(libdeflate)
-target_compile_options(libdeflate_static PRIVATE /w ${SLUDGE_THIRD_PARTY_ARCH}) # /w: not our warnings to fix
+target_compile_options(libdeflate_static PRIVATE /w ${SLUDGE_ARCH}) # /w: not our warnings to fix
 
 # libopus: Opus decoding for the console audio decoder (XApu). It picks its C runtime itself.
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
@@ -104,7 +107,7 @@ FetchContent_Declare(opus
     GIT_TAG v1.5.2
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(opus)
-target_compile_options(opus PRIVATE /w ${SLUDGE_THIRD_PARTY_ARCH}) # /w: not our warnings to fix
+target_compile_options(opus PRIVATE /w ${SLUDGE_ARCH}) # /w: not our warnings to fix
 
 include(cmake/addrlib.cmake)
 
