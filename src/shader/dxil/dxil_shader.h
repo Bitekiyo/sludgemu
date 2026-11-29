@@ -207,8 +207,8 @@ struct DxilShaderDesc {
 u64 dxil_feature_info(u64 flags);
 
 // Writes dx.version, dx.valver, dx.shaderModel, dx.resources and dx.entryPoints for `entry` (the
-// function definition). Call once, after or while building the function. False with
-// dxil_module_error on an inconsistent description.
+// function definition). Call once per module (dxil_build_shader does), before or after building the
+// function. False with dxil_module_error on an inconsistent description.
 bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& desc);
 
 // Constants for handle creation: %dx.types.ResBind {lower, upper, space, class} of a root-bound
@@ -217,6 +217,7 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
 DxilValue dxil_resource_bind(DxilModule* m, const DxilResource& r);
 DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r);
 
-// The DXIL version (dx.version / program header minor) for shader model 6.`sm_minor`.
+// The validator version our modules declare (dx.valver). It selects the rules the validator applies and
+// the PSV0 version (3 for 1.8); dx.version and the program header follow the shader model (1.x for 6.x).
 #define DXIL_VALIDATOR_MAJOR 1
 #define DXIL_VALIDATOR_MINOR 8

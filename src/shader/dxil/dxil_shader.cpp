@@ -263,6 +263,7 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
         dxil_module_fail(m, "more than 64 signature elements");
         return false;
     }
+    dxil_module_set_native_16bit(m, (d.flags & DXIL_FLAG_NATIVE_LOW_PRECISION) != 0);
     DxilMd version[2] = {dxil_md_i32(m, 1), dxil_md_i32(m, d.sm_minor)};
     DxilMd v = dxil_md_node(m, version, 2);
     dxil_md_named(m, "dx.version", &v, 1);

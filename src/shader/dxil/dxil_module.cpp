@@ -90,9 +90,12 @@ enum AttrKind : u32 { // LLVM 3.7 attribute kind encoding
 #define CALL_EXPLICIT_TYPE   (1u << 15)
 #define ALLOCA_EXPLICIT_TYPE (1u << 6)
 
-// DXIL's target strings (the data layout as DXC writes it without native 16-bit types).
+// DXIL's target strings. The data layout is DXC's: without native 16-bit types, i8/i16/half are
+// 32-bit aligned (minimum precision); with them, naturally aligned.
 static const char k_triple[] = "dxil-ms-dx";
 static const char k_datalayout[] = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+static const char k_datalayout_16bit[] =
+    "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
 
 // --- module representation ---------------------------------------------------------------------------------
 
@@ -207,6 +210,7 @@ struct DxilModule {
     // i32, i64, half, float, double.
     DxilType scalar_types[9];
     u32 definition; // index + 1 of the defined function, 0 = none yet
+    bool native_16bit; // the native 16-bit data layout
     DxilBlock current;
     char error[160];
     DxilModuleStats stats;
@@ -227,6 +231,10 @@ static void fail(DxilModule* m, const char* format, ...) {
     va_start(args, format);
     fail_v(m, format, args);
     va_end(args);
+}
+
+void dxil_module_set_native_16bit(DxilModule* m, bool native) {
+    m->native_16bit = native;
 }
 
 void dxil_module_fail(DxilModule* m, const char* format, ...) {
@@ -307,6 +315,7 @@ void dxil_module_reset(DxilModule* m) {
     for (u32 i = 0; i < ARRAY_COUNT(m->scalar_types); i++)
         m->scalar_types[i] = DXIL_NO_TYPE;
     m->definition = 0;
+    m->native_16bit = false;
     m->current = 0;
     m->error[0] = 0;
     memset(&m->stats, 0, sizeof(m->stats));
@@ -551,13 +560,17 @@ static DxilValue add_value(DxilModule* m, ValueKind kind, DxilType type, u32 ind
     return m->values.count - 1;
 }
 
-// Allocation size under DXIL's data layout (i1/i8/i16/half are 32-bit aligned, so they occupy 4 bytes).
+// Allocation size under DXIL's data layout (i8/i16/half occupy 4 bytes unless the native 16-bit layout
+// is in use; i1 always does).
 static u32 type_alloc_size(const DxilModule* m, DxilType t, u32* align) {
     const TypeEntry* e = type_at(m, t);
     switch (e->kind) {
     case TK_INT:
     case TK_FLOAT:
-        *align = e->a == 64 ? 8 : 4;
+        if (m->native_16bit && (e->a == 8 || e->a == 16))
+            *align = e->a / 8;
+        else
+            *align = e->a == 64 ? 8 : 4;
         return *align;
     case TK_POINTER:
         *align = 4;
@@ -1550,7 +1563,7 @@ static void write_globals_and_functions(Writer& wr) {
     rec_string(wr, k_triple);
     rec_emit(wr, MODULE_TRIPLE);
     rec_begin(wr);
-    rec_string(wr, k_datalayout);
+    rec_string(wr, m->native_16bit ? k_datalayout_16bit : k_datalayout);
     rec_emit(wr, MODULE_DATALAYOUT);
     for (u32 i = 0; i < m->globals.count; i++) {
         const GlobalEntry& g = m->globals[i];
