@@ -102,7 +102,7 @@ flowchart LR
 | Console memory model | Working | Page frames, aliasing, commit on demand and the graphics address window |
 | CPU instruction compatibility | Working | Fault-handler fallbacks for AMD-specific instructions |
 | Console D3D12 runtime | Partial | Devices, queues, command lists, descriptors, resources, fences and pipelines |
-| Shader recompiler | Partial | Translation and compilation run on worker threads. Draws are skipped until their programs are ready. |
+| Shader recompiler | Partial | Vertex, pixel, compute and mesh programs. Translation and compilation run on worker threads. Draws are skipped until their programs are ready; dispatches wait for theirs. |
 | Texture layouts and detiling | Working | addrlib-exact layouts for both Series X and Series S |
 | DirectStorage | Partial | Requests, status arrays, fences, and zlib and BCPack decoding |
 | Audio | Partial | XMA, Opus and DSP are functional. SHAPE flowgraphs complete without processing. |
@@ -378,7 +378,9 @@ The translation model is as follows:
   into the desktop heaps, so the console code's own descriptor address arithmetic remains valid.
 - Vertex fetches are converted to input-assembler inputs.
 
-Draws whose programs are not yet ready are skipped rather than stalling the title.
+Draws whose programs are not yet ready are skipped rather than stalling the title. Dispatches wait
+for theirs, because other GPU work reads what they write (indirect arguments, culled lists), and compute
+programs are built first.
 `SLUDGE_SHADER_DUMP` and `shader_tool` can be used together to analyse programs offline.
 
 </details>

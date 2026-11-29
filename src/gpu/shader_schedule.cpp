@@ -157,18 +157,23 @@ static void advance(ShaderWaitBudget* b, u64 now_us) {
         b->balance_us -= elapsed;
     if (b->balance_us > SHADER_WAIT_BURST_US)
         b->balance_us = SHADER_WAIT_BURST_US;
+    if (b->balance_us < -(s64)SHADER_WAIT_BURST_US)
+        b->balance_us = -(s64)SHADER_WAIT_BURST_US;
     b->stamp_us = now_us;
 }
 
 u64 shader_wait_budget_begin(ShaderWaitBudget* b, u64 now_us, bool dispatch) {
     advance(b, now_us);
-    s64 floor = dispatch ? -(s64)SHADER_WAIT_RESERVE_US : 0;
-    if (b->balance_us <= floor)
+    if (dispatch) {
+        b->waiters++;
+        return SHADER_WAIT_NO_DEADLINE;
+    }
+    if (b->balance_us <= 0)
         return 0;
     b->waiters++;
-    // While waits run the balance drains at the wall time less the refill, so it reaches the floor
-    // after (balance - floor) * SHARE / (SHARE - 1); at least a microsecond, so never 0.
-    u64 left = (u64)(b->balance_us - floor);
+    // While waits run the balance drains at the wall time less the refill, so it reaches zero after
+    // balance * SHARE / (SHARE - 1); at least a microsecond, so never 0.
+    u64 left = (u64)b->balance_us;
     return b->stamp_us + left * SHADER_WAIT_REFILL_SHARE / (SHADER_WAIT_REFILL_SHARE - 1);
 }
 
