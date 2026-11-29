@@ -193,6 +193,11 @@ static u32 min_precision(DxilComponentType t, bool native_16bit) {
     }
 }
 
+static bool allocated(const DxilSigElement& e) {
+    return e.start_row != DXIL_SIG_UNALLOCATED;
+}
+
+// Unallocated elements have start column 0 (dxil_shader_metadata checks it), so the shifts hold for them.
 static u8 cols_mask(const DxilSigElement& e) {
     return (u8)(((1u << e.cols) - 1) << e.start_col);
 }
@@ -206,18 +211,27 @@ static u32 element_rows(const DxilSigElement& e) {
     return e.rows ? e.rows : 1;
 }
 
+// The register of an element row; unallocated elements have none (~0u, sorted last).
+static u32 element_register(const DxilSigElement& e, u32 row) {
+    return allocated(e) ? e.start_row + row : 0xFFFFFFFFu;
+}
+
 // Rows the signature occupies (what PSV0 calls its vectors).
 static u32 signature_vectors(const DxilSignature& s) {
     u32 n = 0;
     for (u32 i = 0; i < s.count; i++) {
+        if (!allocated(s.elements[i]))
+            continue;
         u32 end = s.elements[i].start_row + element_rows(s.elements[i]);
         n = end > n ? end : n;
     }
     return n;
 }
 
-// ISG1/OSG1/PSG1: one 32-byte entry per row, sorted by register (then name, as DXC sorts), then the
-// de-duplicated names in order of first use, padded to 4 bytes.
+// ISG1/OSG1/PSG1: one 32-byte entry per row, sorted by register, then the de-duplicated names in order of
+// first use, padded to 4 bytes. The validator compares these parts byte for byte with its own, so rows
+// sharing a register sort like DXC's: by name offset (first use, not alphabetical), ties keep element
+// order (DXC's std::sort over small arrays is an insertion sort).
 static bool write_signature(DxilBytes* out, const DxilSignature& s, bool output, bool native_16bit) {
     struct Row {
         const DxilSigElement* e;
@@ -246,15 +260,16 @@ static bool write_signature(DxilBytes* out, const DxilSignature& s, bool output,
         if (first_use[i])
             strings += (u32)strlen(s.elements[i].name) + 1;
     }
-    // Insertion sort by register, then name.
+    // Insertion sort by register, then name offset.
     for (u32 i = 1; i < count; i++) {
         Row r = rows[i];
-        u32 reg = r.e->start_row + r.row;
+        u32 reg = element_register(*r.e, r.row);
+        u32 name = name_offset[r.e - s.elements];
         u32 j = i;
         while (j > 0) {
             const Row& p = rows[j - 1];
-            u32 preg = p.e->start_row + p.row;
-            if (preg < reg || (preg == reg && strcmp(p.e->name, r.e->name) <= 0))
+            u32 preg = element_register(*p.e, p.row);
+            if (preg < reg || (preg == reg && name_offset[p.e - s.elements] <= name))
                 break;
             rows[j] = rows[j - 1];
             j--;
@@ -274,7 +289,7 @@ static bool write_signature(DxilBytes* out, const DxilSignature& s, bool output,
         out->put_u32(e.semantic_index + rows[i].row);
         out->put_u32(system_value(e.kind));
         out->put_u32(signature_component_type(e.component_type));
-        out->put_u32(e.start_row + rows[i].row);
+        out->put_u32(element_register(e, rows[i].row));
         out->put_u8(mask);
         out->put_u8(output ? (u8)(~used & 0xF) : used); // never-writes (outputs) / always-reads (inputs)
         out->put_u8(0);
@@ -469,8 +484,8 @@ static bool write_psv(DxilBytes* out, const DxilShaderDesc& d, u32 groupshared_b
             memcpy(p, &name, 4);
             memcpy(p + 4, &index, 4);
             p[8] = (u8)element_rows(e);
-            p[9] = e.start_row;
-            p[10] = (u8)(e.cols | e.start_col << 4 | 1 << 6); // allocated
+            p[9] = allocated(e) ? e.start_row : 0;
+            p[10] = (u8)(allocated(e) ? e.cols | e.start_col << 4 | 1 << 6 : e.cols); // bit 6: allocated
             p[11] = e.kind;
             p[12] = (u8)signature_component_type(e.component_type);
             p[13] = e.interpolation;

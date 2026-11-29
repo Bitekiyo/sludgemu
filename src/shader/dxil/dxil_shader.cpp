@@ -221,8 +221,10 @@ static DxilMd signature_node(DxilModule* m, const DxilSignature& s) {
         const DxilSigElement& e = s.elements[i];
         DxilMd indices[32];
         u32 rows = e.rows ? e.rows : 1;
-        if (rows > ARRAY_COUNT(indices) || e.cols == 0 || e.cols > 4) {
-            dxil_module_fail(m, "signature element %s: %u rows, %u columns", e.name, rows, e.cols);
+        bool allocated = e.start_row != DXIL_SIG_UNALLOCATED;
+        if (rows > ARRAY_COUNT(indices) || e.cols == 0 || e.cols > 4 || (!allocated && e.start_col != 0)) {
+            dxil_module_fail(m, "signature element %s: %u rows, %u columns, start column %u", e.name, rows,
+                             e.cols, e.start_col);
             return DXIL_MD_NULL;
         }
         for (u32 r = 0; r < rows; r++)
@@ -230,11 +232,14 @@ static DxilMd signature_node(DxilModule* m, const DxilSignature& s) {
         u8 full = (u8)((1u << e.cols) - 1);
         u8 used = e.used_mask ? e.used_mask : full;
         DxilMd usage[2] = {dxil_md_i32(m, TAG_USAGE_MASK), dxil_md_i32(m, used)};
+        // Unallocated elements have start row and column -1.
+        u32 start_row = allocated ? e.start_row : 0xFFFFFFFFu;
+        u8 start_col = allocated ? e.start_col : 0xFF;
         DxilMd ops[11] = {
-            dxil_md_i32(m, i),          dxil_md_string(m, e.name),      dxil_md_i8(m, e.component_type),
-            dxil_md_i8(m, e.kind),      dxil_md_node(m, indices, rows), dxil_md_i8(m, e.interpolation),
-            dxil_md_i32(m, rows),       dxil_md_i8(m, e.cols),          dxil_md_i32(m, e.start_row),
-            dxil_md_i8(m, e.start_col), dxil_md_node(m, usage, 2),
+            dxil_md_i32(m, i),        dxil_md_string(m, e.name),      dxil_md_i8(m, e.component_type),
+            dxil_md_i8(m, e.kind),    dxil_md_node(m, indices, rows), dxil_md_i8(m, e.interpolation),
+            dxil_md_i32(m, rows),     dxil_md_i8(m, e.cols),          dxil_md_i32(m, start_row),
+            dxil_md_i8(m, start_col), dxil_md_node(m, usage, 2),
         };
         elements[i] = dxil_md_node(m, ops, 11);
     }
