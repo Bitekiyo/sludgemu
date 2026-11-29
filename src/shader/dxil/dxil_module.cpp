@@ -93,7 +93,8 @@ enum AttrKind : u32 { // LLVM 3.7 attribute kind encoding
 // DXIL's target strings. The data layout is DXC's: without native 16-bit types, i8/i16/half are
 // 32-bit aligned (minimum precision); with them, naturally aligned.
 static const char k_triple[] = "dxil-ms-dx";
-static const char k_datalayout[] = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+static const char k_datalayout[] =
+    "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
 static const char k_datalayout_16bit[] =
     "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
 
@@ -149,8 +150,23 @@ struct FunctionEntry {
 };
 
 enum InstOp : u8 {
-    IO_BINOP, IO_CAST, IO_CMP, IO_SELECT, IO_EXTRACT, IO_PHI, IO_CALL, IO_ALLOCA, IO_LOAD, IO_STORE,
-    IO_GEP, IO_ATOMIC, IO_CMPXCHG, IO_BR, IO_CBR, IO_SWITCH, IO_RET,
+    IO_BINOP,
+    IO_CAST,
+    IO_CMP,
+    IO_SELECT,
+    IO_EXTRACT,
+    IO_PHI,
+    IO_CALL,
+    IO_ALLOCA,
+    IO_LOAD,
+    IO_STORE,
+    IO_GEP,
+    IO_ATOMIC,
+    IO_CMPXCHG,
+    IO_BR,
+    IO_CBR,
+    IO_SWITCH,
+    IO_RET,
 };
 
 // Operand layout in ops per instruction (value handles unless noted):
@@ -159,8 +175,8 @@ enum InstOp : u8 {
 //   BR (block) | CBR cond (block) (block) | SWITCH v (block) (case target)* | RET [v]
 struct InstEntry {
     InstOp op;
-    u8 sub;   // binop / cast / predicate / atomic op
-    u8 flags; // binop flags, GEP inbounds
+    u8 sub;        // binop / cast / predicate / atomic op
+    u8 flags;      // binop flags, GEP inbounds
     DxilType type; // result type (void for no result)
     u32 first;
     u32 count;
@@ -209,7 +225,7 @@ struct DxilModule {
     // Scalar types by kind and width, since constants ask for them all the time: void, i1, i8, i16,
     // i32, i64, half, float, double.
     DxilType scalar_types[9];
-    u32 definition; // index + 1 of the defined function, 0 = none yet
+    u32 definition;    // index + 1 of the defined function, 0 = none yet
     bool native_16bit; // the native 16-bit data layout
     DxilBlock current;
     char error[160];
@@ -245,10 +261,11 @@ void dxil_module_fail(DxilModule* m, const char* format, ...) {
 }
 
 static bool pools_failed(const DxilModule* m) {
-    return m->strings.failed || m->types.failed || m->type_ops.failed || m->values.failed || m->consts.failed ||
-           m->const_ops.failed || m->const_table.failed || m->globals.failed || m->functions.failed ||
-           m->attr_sets.failed || m->insts.failed || m->ops.failed || m->blocks.failed || m->mds.failed ||
-           m->md_ops.failed || m->named.failed || m->order.failed || m->record.failed;
+    return m->strings.failed || m->types.failed || m->type_ops.failed || m->values.failed ||
+           m->consts.failed || m->const_ops.failed || m->const_table.failed || m->globals.failed ||
+           m->functions.failed || m->attr_sets.failed || m->insts.failed || m->ops.failed ||
+           m->blocks.failed || m->mds.failed || m->md_ops.failed || m->named.failed || m->order.failed ||
+           m->record.failed;
 }
 
 static u32 add_string(DxilModule* m, const char* s) {
@@ -392,11 +409,16 @@ DxilType dxil_type_void(DxilModule* m) {
 
 DxilType dxil_type_int(DxilModule* m, u32 bits) {
     switch (bits) {
-    case 1: return cached_scalar(m, 1, TK_INT, 1);
-    case 8: return cached_scalar(m, 2, TK_INT, 8);
-    case 16: return cached_scalar(m, 3, TK_INT, 16);
-    case 32: return cached_scalar(m, 4, TK_INT, 32);
-    case 64: return cached_scalar(m, 5, TK_INT, 64);
+    case 1:
+        return cached_scalar(m, 1, TK_INT, 1);
+    case 8:
+        return cached_scalar(m, 2, TK_INT, 8);
+    case 16:
+        return cached_scalar(m, 3, TK_INT, 16);
+    case 32:
+        return cached_scalar(m, 4, TK_INT, 32);
+    case 64:
+        return cached_scalar(m, 5, TK_INT, 64);
     default:
         fail(m, "unsupported integer width %u", bits);
         return DXIL_NO_TYPE;
@@ -405,9 +427,12 @@ DxilType dxil_type_int(DxilModule* m, u32 bits) {
 
 DxilType dxil_type_float(DxilModule* m, u32 bits) {
     switch (bits) {
-    case 16: return cached_scalar(m, 6, TK_FLOAT, 16);
-    case 32: return cached_scalar(m, 7, TK_FLOAT, 32);
-    case 64: return cached_scalar(m, 8, TK_FLOAT, 64);
+    case 16:
+        return cached_scalar(m, 6, TK_FLOAT, 16);
+    case 32:
+        return cached_scalar(m, 7, TK_FLOAT, 32);
+    case 64:
+        return cached_scalar(m, 8, TK_FLOAT, 64);
     default:
         fail(m, "unsupported float width %u", bits);
         return DXIL_NO_TYPE;
@@ -491,24 +516,59 @@ DxilType dxil_type_named(DxilModule* m, DxilNamedType which) {
         count = 4;
         name = "dx.types.ResBind";
         break;
-    case DXIL_TYPE_RESPROPS: REPEAT(i32, 2, "dx.types.ResourceProperties"); break;
-    case DXIL_TYPE_RESRET_I32: RESRET(i32, "dx.types.ResRet.i32"); break;
-    case DXIL_TYPE_RESRET_F32: RESRET(f32, "dx.types.ResRet.f32"); break;
-    case DXIL_TYPE_RESRET_I16: RESRET(i16, "dx.types.ResRet.i16"); break;
-    case DXIL_TYPE_RESRET_F16: RESRET(f16, "dx.types.ResRet.f16"); break;
-    case DXIL_TYPE_RESRET_I64: RESRET(i64, "dx.types.ResRet.i64"); break;
-    case DXIL_TYPE_RESRET_F64: RESRET(f64, "dx.types.ResRet.f64"); break;
-    case DXIL_TYPE_CBUFRET_I32: REPEAT(i32, 4, "dx.types.CBufRet.i32"); break;
-    case DXIL_TYPE_CBUFRET_F32: REPEAT(f32, 4, "dx.types.CBufRet.f32"); break;
-    case DXIL_TYPE_CBUFRET_I16: REPEAT(i16, 8, "dx.types.CBufRet.i16"); break;
-    case DXIL_TYPE_CBUFRET_F16: REPEAT(f16, 8, "dx.types.CBufRet.f16"); break;
-    case DXIL_TYPE_CBUFRET_I64: REPEAT(i64, 2, "dx.types.CBufRet.i64"); break;
-    case DXIL_TYPE_CBUFRET_F64: REPEAT(f64, 2, "dx.types.CBufRet.f64"); break;
-    case DXIL_TYPE_DIMENSIONS: REPEAT(i32, 4, "dx.types.Dimensions"); break;
-    case DXIL_TYPE_FOURI32: REPEAT(i32, 4, "dx.types.fouri32"); break;
-    case DXIL_TYPE_SPLITDOUBLE: REPEAT(i32, 2, "dx.types.splitdouble"); break;
-    case DXIL_TYPE_SAMPLEPOS: REPEAT(f32, 2, "dx.types.SamplePos"); break;
-    default: break;
+    case DXIL_TYPE_RESPROPS:
+        REPEAT(i32, 2, "dx.types.ResourceProperties");
+        break;
+    case DXIL_TYPE_RESRET_I32:
+        RESRET(i32, "dx.types.ResRet.i32");
+        break;
+    case DXIL_TYPE_RESRET_F32:
+        RESRET(f32, "dx.types.ResRet.f32");
+        break;
+    case DXIL_TYPE_RESRET_I16:
+        RESRET(i16, "dx.types.ResRet.i16");
+        break;
+    case DXIL_TYPE_RESRET_F16:
+        RESRET(f16, "dx.types.ResRet.f16");
+        break;
+    case DXIL_TYPE_RESRET_I64:
+        RESRET(i64, "dx.types.ResRet.i64");
+        break;
+    case DXIL_TYPE_RESRET_F64:
+        RESRET(f64, "dx.types.ResRet.f64");
+        break;
+    case DXIL_TYPE_CBUFRET_I32:
+        REPEAT(i32, 4, "dx.types.CBufRet.i32");
+        break;
+    case DXIL_TYPE_CBUFRET_F32:
+        REPEAT(f32, 4, "dx.types.CBufRet.f32");
+        break;
+    case DXIL_TYPE_CBUFRET_I16:
+        REPEAT(i16, 8, "dx.types.CBufRet.i16");
+        break;
+    case DXIL_TYPE_CBUFRET_F16:
+        REPEAT(f16, 8, "dx.types.CBufRet.f16");
+        break;
+    case DXIL_TYPE_CBUFRET_I64:
+        REPEAT(i64, 2, "dx.types.CBufRet.i64");
+        break;
+    case DXIL_TYPE_CBUFRET_F64:
+        REPEAT(f64, 2, "dx.types.CBufRet.f64");
+        break;
+    case DXIL_TYPE_DIMENSIONS:
+        REPEAT(i32, 4, "dx.types.Dimensions");
+        break;
+    case DXIL_TYPE_FOURI32:
+        REPEAT(i32, 4, "dx.types.fouri32");
+        break;
+    case DXIL_TYPE_SPLITDOUBLE:
+        REPEAT(i32, 2, "dx.types.splitdouble");
+        break;
+    case DXIL_TYPE_SAMPLEPOS:
+        REPEAT(f32, 2, "dx.types.SamplePos");
+        break;
+    default:
+        break;
     }
 #undef RESRET
 #undef REPEAT
@@ -521,11 +581,16 @@ const char* dxil_overload_name(const DxilModule* m, DxilType type) {
     const TypeEntry* e = type_at(m, type);
     if (e->kind == TK_INT) {
         switch (e->a) {
-        case 1: return "i1";
-        case 8: return "i8";
-        case 16: return "i16";
-        case 32: return "i32";
-        default: return "i64";
+        case 1:
+            return "i1";
+        case 8:
+            return "i8";
+        case 16:
+            return "i16";
+        case 32:
+            return "i32";
+        default:
+            return "i64";
         }
     }
     if (e->kind == TK_FLOAT)
@@ -959,7 +1024,8 @@ DxilValue dxil_select(DxilModule* m, DxilValue cond, DxilValue if_true, DxilValu
     DxilValue v[3] = {cond, if_true, if_false};
     if (!check_values(m, "select", v, 3))
         return DXIL_NO_VALUE;
-    if (!dxil_type_is_int(m, m->values[cond].type, 1) || m->values[if_true].type != m->values[if_false].type) {
+    if (!dxil_type_is_int(m, m->values[cond].type, 1) ||
+        m->values[if_true].type != m->values[if_false].type) {
         fail(m, "select needs an i1 condition and operands of one type");
         return DXIL_NO_VALUE;
     }
@@ -1005,7 +1071,8 @@ DxilValue dxil_phi(DxilModule* m, DxilType type, u32 count) {
 }
 
 void dxil_phi_incoming(DxilModule* m, DxilValue phi, u32 index, DxilValue value, DxilBlock from) {
-    if (!valid_value(m, phi) || m->values[phi].kind != VK_INST || m->insts[m->values[phi].index].op != IO_PHI) {
+    if (!valid_value(m, phi) || m->values[phi].kind != VK_INST ||
+        m->insts[m->values[phi].index].op != IO_PHI) {
         fail(m, "dxil_phi_incoming on a non-phi");
         return;
     }
@@ -1215,7 +1282,8 @@ void dxil_switch(DxilModule* m, DxilValue value, DxilBlock fallback, const DxilV
     }
     for (u32 i = 0; i < count; i++) {
         const ValueEntry& c = m->values[case_values[i]];
-        if (c.kind != VK_CONST || m->consts[c.index].kind != CK_INT || c.type != t || targets[i] >= m->blocks.count) {
+        if (c.kind != VK_CONST || m->consts[c.index].kind != CK_INT || c.type != t ||
+            targets[i] >= m->blocks.count) {
             fail(m, "switch case %u: not an integer constant of the condition's type, or unknown block", i);
             return;
         }
@@ -1477,7 +1545,8 @@ static void write_attributes(Writer& wr) {
     wr.w.enter_block(BLOCK_PARAMATTR_GROUP, 3);
     static const struct {
         u32 flag, kind;
-    } k_attrs[] = { // in LLVM's kind order, as attribute sets are sorted
+    } k_attrs[] = {
+        // in LLVM's kind order, as attribute sets are sorted
         {DXIL_ATTR_NODUPLICATE, ATTR_NO_DUPLICATE},
         {DXIL_ATTR_NOUNWIND, ATTR_NO_UNWIND},
         {DXIL_ATTR_READNONE, ATTR_READ_NONE},
@@ -1580,12 +1649,12 @@ static void write_globals_and_functions(Writer& wr) {
         const FunctionEntry& f = m->functions[i];
         rec_begin(wr);
         rec_push(wr, f.type);
-        rec_push(wr, 0);                    // calling convention: C
-        rec_push(wr, f.defined ? 0 : 1);    // is a declaration
-        rec_push(wr, 0);                    // linkage: external
-        rec_push(wr, f.attr_set);           // attribute list
-        for (u32 k = 0; k < 10; k++)        // alignment, section, visibility, gc, unnamed_addr,
-            rec_push(wr, 0);                // prologue, dll storage, comdat, prefix, personality
+        rec_push(wr, 0);                 // calling convention: C
+        rec_push(wr, f.defined ? 0 : 1); // is a declaration
+        rec_push(wr, 0);                 // linkage: external
+        rec_push(wr, f.attr_set);        // attribute list
+        for (u32 k = 0; k < 10; k++)     // alignment, section, visibility, gc, unnamed_addr,
+            rec_push(wr, 0);             // prologue, dll storage, comdat, prefix, personality
         rec_emit(wr, MODULE_FUNCTION);
     }
 }
@@ -1716,7 +1785,8 @@ static void emit_symbol(Writer& wr) {
     bool is_char6 = true, is_char7 = true;
     for (u32 i = 2; i < wr.r.count; i++) {
         u64 c = wr.r[i];
-        is_char6 &= (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_';
+        is_char6 &= (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                    c == '_';
         is_char7 &= c < 128;
     }
     rec_emit_abbrev(wr, 1, is_char6 ? A_VST_ENTRY_6 : is_char7 ? A_VST_ENTRY_7 : A_VST_ENTRY_8);

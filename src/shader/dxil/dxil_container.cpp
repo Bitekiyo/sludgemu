@@ -5,7 +5,8 @@
 
 #include "shader/dxil/dxil_module.h"
 
-// --- retail hash ---------------------------------------------------------------------------------------------
+// --- retail hash
+// ---------------------------------------------------------------------------------------------
 //
 // MD5's compression function (RFC 1321) with DXC's own final block layout (DxilHash.cpp,
 // ComputeHashRetail; University of Illinois/NCSA license, see THIRD_PARTY.md): instead of MD5's
@@ -98,27 +99,48 @@ void dxil_hash_retail(const u8* data, u32 size, u8 digest[16]) {
 // DxilProgramSigSemantic (D3D_NAME) of a semantic kind.
 static u32 system_value(DxilSemanticKind kind) {
     switch (kind) {
-    case DXIL_SEM_POSITION: return 1;
-    case DXIL_SEM_CLIP_DISTANCE: return 2;
-    case DXIL_SEM_CULL_DISTANCE: return 3;
-    case DXIL_SEM_RENDER_TARGET_ARRAY_INDEX: return 4;
-    case DXIL_SEM_VIEWPORT_ARRAY_INDEX: return 5;
-    case DXIL_SEM_VERTEX_ID: return 6;
-    case DXIL_SEM_PRIMITIVE_ID: return 7;
-    case DXIL_SEM_INSTANCE_ID: return 8;
-    case DXIL_SEM_IS_FRONT_FACE: return 9;
-    case DXIL_SEM_SAMPLE_INDEX: return 10;
-    case DXIL_SEM_BARYCENTRICS: return 23;
-    case DXIL_SEM_SHADING_RATE: return 24;
-    case DXIL_SEM_CULL_PRIMITIVE: return 25;
-    case DXIL_SEM_TARGET: return 64;
-    case DXIL_SEM_DEPTH: return 65;
-    case DXIL_SEM_COVERAGE: return 66;
-    case DXIL_SEM_DEPTH_GREATER_EQUAL: return 67;
-    case DXIL_SEM_DEPTH_LESS_EQUAL: return 68;
-    case DXIL_SEM_STENCIL_REF: return 69;
-    case DXIL_SEM_INNER_COVERAGE: return 70;
-    default: return 0;
+    case DXIL_SEM_POSITION:
+        return 1;
+    case DXIL_SEM_CLIP_DISTANCE:
+        return 2;
+    case DXIL_SEM_CULL_DISTANCE:
+        return 3;
+    case DXIL_SEM_RENDER_TARGET_ARRAY_INDEX:
+        return 4;
+    case DXIL_SEM_VIEWPORT_ARRAY_INDEX:
+        return 5;
+    case DXIL_SEM_VERTEX_ID:
+        return 6;
+    case DXIL_SEM_PRIMITIVE_ID:
+        return 7;
+    case DXIL_SEM_INSTANCE_ID:
+        return 8;
+    case DXIL_SEM_IS_FRONT_FACE:
+        return 9;
+    case DXIL_SEM_SAMPLE_INDEX:
+        return 10;
+    case DXIL_SEM_BARYCENTRICS:
+        return 23;
+    case DXIL_SEM_SHADING_RATE:
+        return 24;
+    case DXIL_SEM_CULL_PRIMITIVE:
+        return 25;
+    case DXIL_SEM_TARGET:
+        return 64;
+    case DXIL_SEM_DEPTH:
+        return 65;
+    case DXIL_SEM_COVERAGE:
+        return 66;
+    case DXIL_SEM_DEPTH_GREATER_EQUAL:
+        return 67;
+    case DXIL_SEM_DEPTH_LESS_EQUAL:
+        return 68;
+    case DXIL_SEM_STENCIL_REF:
+        return 69;
+    case DXIL_SEM_INNER_COVERAGE:
+        return 70;
+    default:
+        return 0;
     }
 }
 
@@ -126,22 +148,32 @@ static u32 system_value(DxilSemanticKind kind) {
 static u32 signature_component_type(DxilComponentType t) {
     switch (t) {
     case DXIL_COMP_I1:
-    case DXIL_COMP_U32: return 1;
-    case DXIL_COMP_I32: return 2;
+    case DXIL_COMP_U32:
+        return 1;
+    case DXIL_COMP_I32:
+        return 2;
     case DXIL_COMP_F32:
     case DXIL_COMP_SNORM_F32:
-    case DXIL_COMP_UNORM_F32: return 3;
-    case DXIL_COMP_U16: return 4;
-    case DXIL_COMP_I16: return 5;
+    case DXIL_COMP_UNORM_F32:
+        return 3;
+    case DXIL_COMP_U16:
+        return 4;
+    case DXIL_COMP_I16:
+        return 5;
     case DXIL_COMP_F16:
     case DXIL_COMP_SNORM_F16:
-    case DXIL_COMP_UNORM_F16: return 6;
-    case DXIL_COMP_U64: return 7;
-    case DXIL_COMP_I64: return 8;
+    case DXIL_COMP_UNORM_F16:
+        return 6;
+    case DXIL_COMP_U64:
+        return 7;
+    case DXIL_COMP_I64:
+        return 8;
     case DXIL_COMP_F64:
     case DXIL_COMP_SNORM_F64:
-    case DXIL_COMP_UNORM_F64: return 9;
-    default: return 0;
+    case DXIL_COMP_UNORM_F64:
+        return 9;
+    default:
+        return 0;
     }
 }
 
@@ -150,10 +182,14 @@ static u32 min_precision(DxilComponentType t, bool native_16bit) {
     if (native_16bit)
         return 0;
     switch (t) {
-    case DXIL_COMP_F16: return 1;
-    case DXIL_COMP_I16: return 4;
-    case DXIL_COMP_U16: return 5;
-    default: return 0;
+    case DXIL_COMP_F16:
+        return 1;
+    case DXIL_COMP_I16:
+        return 4;
+    case DXIL_COMP_U16:
+        return 5;
+    default:
+        return 0;
     }
 }
 
@@ -258,8 +294,10 @@ static bool write_signature(DxilBytes* out, const DxilSignature& s, bool output,
 // PSVResourceType of a root-bound resource.
 static u32 psv_resource_type(const DxilResource& r) {
     switch (r.resource_class) {
-    case DXIL_CLASS_SAMPLER: return 1;
-    case DXIL_CLASS_CBV: return 2;
+    case DXIL_CLASS_SAMPLER:
+        return 1;
+    case DXIL_CLASS_CBV:
+        return 2;
     case DXIL_CLASS_SRV:
         if (r.kind == DXIL_KIND_RAW_BUFFER || r.kind == DXIL_KIND_RT_ACCELERATION_STRUCTURE)
             return 4;
@@ -313,7 +351,8 @@ struct IndexTable {
     }
 };
 
-static bool write_psv(DxilBytes* out, const DxilShaderDesc& d, u32 groupshared_bytes, char* error, u32 error_size) {
+static bool write_psv(DxilBytes* out, const DxilShaderDesc& d, u32 groupshared_bytes, char* error,
+                      u32 error_size) {
     const char* entry = d.entry_name ? d.entry_name : "main";
     StringTable strings;
     strings.size = 1;
@@ -458,7 +497,8 @@ static bool write_psv(DxilBytes* out, const DxilShaderDesc& d, u32 groupshared_b
     return true;
 }
 
-// --- container -----------------------------------------------------------------------------------------------
+// --- container
+// -----------------------------------------------------------------------------------------------
 
 static u32 fourcc(const char* s) {
     return (u32)(u8)s[0] | (u32)(u8)s[1] << 8 | (u32)(u8)s[2] << 16 | (u32)(u8)s[3] << 24;
@@ -479,16 +519,26 @@ bool dxil_write_container(const DxilShaderDesc& d, const u8* bitcode, u32 bitcod
     for (u32 p = 0; p < 6 && !why; p++) {
         u32 code;
         switch (p) {
-        case 0: code = fourcc("SFI0"); break;
-        case 1: code = fourcc("ISG1"); break;
-        case 2: code = fourcc("OSG1"); break;
+        case 0:
+            code = fourcc("SFI0");
+            break;
+        case 1:
+            code = fourcc("ISG1");
+            break;
+        case 2:
+            code = fourcc("OSG1");
+            break;
         case 3:
             if (d.primitives.count == 0)
                 continue;
             code = fourcc("PSG1");
             break;
-        case 4: code = fourcc("PSV0"); break;
-        default: code = fourcc("DXIL"); break;
+        case 4:
+            code = fourcc("PSV0");
+            break;
+        default:
+            code = fourcc("DXIL");
+            break;
         }
         part_code[part_count] = code;
         part_start[part_count] = parts.size;
@@ -544,7 +594,7 @@ bool dxil_write_container(const DxilShaderDesc& d, const u8* bitcode, u32 bitcod
     u32 total = header + part_count * 8 + parts.size;
     u32 base = out->size;
     out->append("DXBC", 4);
-    out->zeros(16); // digest, below
+    out->zeros(16);  // digest, below
     out->put_u32(1); // version 1.0 (two u16)
     out->put_u32(total);
     out->put_u32(part_count);
@@ -576,10 +626,11 @@ bool dxil_build_shader(DxilModule* m, DxilValue entry, const DxilShaderDesc& des
     DxilBytes bitcode;
     bool ok = dxil_shader_metadata(m, entry, desc) && dxil_module_write(m, &bitcode);
     if (!ok)
-        snprintf(error, error_size, "%s", dxil_module_error(m) ? dxil_module_error(m) : "module write failed");
+        snprintf(error, error_size, "%s",
+                 dxil_module_error(m) ? dxil_module_error(m) : "module write failed");
     else
-        ok = dxil_write_container(desc, bitcode.data, bitcode.size, dxil_groupshared_bytes(m), hash, out, error,
-                                  error_size);
+        ok = dxil_write_container(desc, bitcode.data, bitcode.size, dxil_groupshared_bytes(m), hash, out,
+                                  error, error_size);
     bitcode.release();
     return ok;
 }

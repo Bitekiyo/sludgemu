@@ -31,8 +31,9 @@ void dxil_hash_retail(const u8* data, u32 size, u8 digest[16]);
 // Writes the container for `desc` around `bitcode` (from dxil_module_write) into `out` (appended).
 // `groupshared_bytes` is dxil_groupshared_bytes of the module (mesh shaders report it in PSV0).
 // False with a reason in `error` for descriptions the writer does not support.
-bool dxil_write_container(const DxilShaderDesc& desc, const u8* bitcode, u32 bitcode_size, u32 groupshared_bytes,
-                          DxilHashMode hash, DxilBytes* out, char* error, u32 error_size);
+bool dxil_write_container(const DxilShaderDesc& desc, const u8* bitcode, u32 bitcode_size,
+                          u32 groupshared_bytes, DxilHashMode hash, DxilBytes* out, char* error,
+                          u32 error_size);
 
 // The whole path: shader metadata into `m` for its definition `entry`, bitcode, container.
 bool dxil_build_shader(DxilModule* m, DxilValue entry, const DxilShaderDesc& desc, DxilHashMode hash,

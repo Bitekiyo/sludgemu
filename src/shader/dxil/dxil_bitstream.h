@@ -59,7 +59,7 @@ struct DxilAbbrev {
 };
 
 class DxilBitWriter {
-public:
+  public:
     DxilBytes out; // whole words written so far (the pending bits are flushed by end_block / align32)
 
     void release();
@@ -93,11 +93,11 @@ public:
     void record_abbrev(u32 abbrev_id, const u64* values, u32 count, const u8* blob = nullptr,
                        u32 blob_size = 0);
 
-private:
+  private:
     struct OpenBlock {
-        u32 length_word;  // index of the word that receives the block length
-        u32 outer_width;  // abbreviation width of the enclosing block
-        u32 abbrev_base;  // first index in abbrevs_ that belongs to this block
+        u32 length_word; // index of the word that receives the block length
+        u32 outer_width; // abbreviation width of the enclosing block
+        u32 abbrev_base; // first index in abbrevs_ that belongs to this block
         u32 block_id;
     };
     struct InfoAbbrev {
@@ -112,12 +112,12 @@ private:
     }
     void emit_op(const DxilAbbrevOp& op, u64 value);
 
-    u64 pending_ = 0;     // bits not yet in a whole word
+    u64 pending_ = 0; // bits not yet in a whole word
     u32 pending_bits_ = 0;
-    u32 width_ = 2;       // abbreviation id width of the current block (2 at the top level)
+    u32 width_ = 2; // abbreviation id width of the current block (2 at the top level)
     OpenBlock blocks_[8];
     u32 depth_ = 0;
-    DxilArray<DxilAbbrev> abbrevs_;     // abbreviations of the open blocks, innermost last
+    DxilArray<DxilAbbrev> abbrevs_;      // abbreviations of the open blocks, innermost last
     DxilArray<InfoAbbrev> info_abbrevs_; // BLOCKINFO definitions
     u32 info_target_ = 0xFFFFFFFFu;
     const char* error_ = nullptr;

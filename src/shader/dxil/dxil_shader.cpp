@@ -85,7 +85,8 @@ DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
         d0 |= 1u << 13;
     if (r.globally_coherent)
         d0 |= 1u << 14;
-    if ((r.kind == DXIL_KIND_SAMPLER && r.comparison) || (r.kind == DXIL_KIND_STRUCTURED_BUFFER && r.has_counter))
+    if ((r.kind == DXIL_KIND_SAMPLER && r.comparison) ||
+        (r.kind == DXIL_KIND_STRUCTURED_BUFFER && r.has_counter))
         d0 |= 1u << 15;
     u32 d1 = 0;
     switch (r.kind) {
@@ -230,17 +231,10 @@ static DxilMd signature_node(DxilModule* m, const DxilSignature& s) {
         u8 used = e.used_mask ? e.used_mask : full;
         DxilMd usage[2] = {dxil_md_i32(m, TAG_USAGE_MASK), dxil_md_i32(m, used)};
         DxilMd ops[11] = {
-            dxil_md_i32(m, i),
-            dxil_md_string(m, e.name),
-            dxil_md_i8(m, e.component_type),
-            dxil_md_i8(m, e.kind),
-            dxil_md_node(m, indices, rows),
-            dxil_md_i8(m, e.interpolation),
-            dxil_md_i32(m, rows),
-            dxil_md_i8(m, e.cols),
-            dxil_md_i32(m, e.start_row),
-            dxil_md_i8(m, e.start_col),
-            dxil_md_node(m, usage, 2),
+            dxil_md_i32(m, i),          dxil_md_string(m, e.name),      dxil_md_i8(m, e.component_type),
+            dxil_md_i8(m, e.kind),      dxil_md_node(m, indices, rows), dxil_md_i8(m, e.interpolation),
+            dxil_md_i32(m, rows),       dxil_md_i8(m, e.cols),          dxil_md_i32(m, e.start_row),
+            dxil_md_i8(m, e.start_col), dxil_md_node(m, usage, 2),
         };
         elements[i] = dxil_md_node(m, ops, 11);
     }
@@ -248,13 +242,14 @@ static DxilMd signature_node(DxilModule* m, const DxilSignature& s) {
 }
 
 static DxilMd threads_node(DxilModule* m, const DxilShaderDesc& d) {
-    DxilMd t[3] = {dxil_md_i32(m, d.numthreads[0]), dxil_md_i32(m, d.numthreads[1]), dxil_md_i32(m, d.numthreads[2])};
+    DxilMd t[3] = {dxil_md_i32(m, d.numthreads[0]), dxil_md_i32(m, d.numthreads[1]),
+                   dxil_md_i32(m, d.numthreads[2])};
     return dxil_md_node(m, t, 3);
 }
 
 bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& d) {
-    static const char* const k_stage_names[] = {"ps", "vs", "gs", "hs", "ds", "cs", "", "", "", "", "", "", "",
-                                                "ms", "as"};
+    static const char* const k_stage_names[] = {"ps", "vs", "gs", "hs", "ds", "cs", "",  "",
+                                                "",   "",   "",   "",   "",   "ms", "as"};
     if (d.kind >= ARRAY_COUNT(k_stage_names) || !k_stage_names[d.kind][0]) {
         dxil_module_fail(m, "unsupported shader kind %u", d.kind);
         return false;
@@ -270,7 +265,8 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
     DxilMd valver[2] = {dxil_md_i32(m, DXIL_VALIDATOR_MAJOR), dxil_md_i32(m, DXIL_VALIDATOR_MINOR)};
     DxilMd vv = dxil_md_node(m, valver, 2);
     dxil_md_named(m, "dx.valver", &vv, 1);
-    DxilMd model[3] = {dxil_md_string(m, k_stage_names[d.kind]), dxil_md_i32(m, 6), dxil_md_i32(m, d.sm_minor)};
+    DxilMd model[3] = {dxil_md_string(m, k_stage_names[d.kind]), dxil_md_i32(m, 6),
+                       dxil_md_i32(m, d.sm_minor)};
     DxilMd sm = dxil_md_node(m, model, 3);
     dxil_md_named(m, "dx.shaderModel", &sm, 1);
 
@@ -300,8 +296,9 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
             props[n++] = dxil_md_node(m, &w, 1);
         }
     } else if (d.kind == DXIL_SHADER_MESH) {
-        DxilMd state[5] = {threads_node(m, d), dxil_md_i32(m, d.max_vertices), dxil_md_i32(m, d.max_primitives),
-                           dxil_md_i32(m, d.mesh_topology), dxil_md_i32(m, d.payload_bytes)};
+        DxilMd state[5] = {threads_node(m, d), dxil_md_i32(m, d.max_vertices),
+                           dxil_md_i32(m, d.max_primitives), dxil_md_i32(m, d.mesh_topology),
+                           dxil_md_i32(m, d.payload_bytes)};
         props[n++] = dxil_md_i32(m, TAG_MS_STATE);
         props[n++] = dxil_md_node(m, state, 5);
     } else if (d.kind == DXIL_SHADER_AMPLIFICATION) {
@@ -311,8 +308,8 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
     }
     DxilMd properties = n ? dxil_md_node(m, props, n) : DXIL_MD_NULL;
 
-    DxilMd ep[5] = {dxil_md_value(m, entry), dxil_md_string(m, d.entry_name ? d.entry_name : "main"), signatures,
-                    resources, properties};
+    DxilMd ep[5] = {dxil_md_value(m, entry), dxil_md_string(m, d.entry_name ? d.entry_name : "main"),
+                    signatures, resources, properties};
     DxilMd entry_point = dxil_md_node(m, ep, 5);
     dxil_md_named(m, "dx.entryPoints", &entry_point, 1);
     return dxil_module_error(m) == nullptr;
