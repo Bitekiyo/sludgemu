@@ -27,6 +27,7 @@ enum : u8 {
     INST_DEAD = 1,       // folded, forwarded or dead code: in no block list
     INST_INCOMPLETE = 2, // a phi of an unsealed block, completed by ir_seal
     INST_LIVE = 4,       // dead code removal mark
+    INST_INVARIANT = 8,  // a dx.op read of memory nothing writes while the program runs (ir_dxop_invariant)
 };
 
 // When two instructions with the same operands compute the same value.
@@ -175,6 +176,7 @@ struct IrModule {
     IrBlock current;
     u32 epoch;
     bool optimized;
+    bool fast_math; // ir_set_fast_math (a setting: ir_reset keeps it)
     char error[256];
 
     // Scratch for the passes, kept for the next program.
@@ -370,6 +372,8 @@ static NumberKind number_kind(const Inst& in) {
     case IR_OP_LOAD:
         return NUMBER_MEMORY;
     case IR_OP_DXOP: {
+        if (in.flags & INST_INVARIANT)
+            return NUMBER_PURE;
         const DxilOpInfo* op = dxil_op_info(in.aux);
         IrOpAttr attr = op ? dxil_op_ir_attr(op) : IR_OP_SIDE_EFFECTS;
         return attr == IR_OP_READNONE ? NUMBER_PURE : attr == IR_OP_READONLY ? NUMBER_MEMORY : NUMBER_NEVER;
@@ -743,6 +747,10 @@ void ir_reset(IrModule* m) {
     none->flags = INST_DEAD;
 }
 
+void ir_set_fast_math(IrModule* m, bool fast) {
+    m->fast_math = fast;
+}
+
 const char* ir_error(const IrModule* m) {
     return m->error[0] ? m->error : nullptr;
 }
@@ -892,14 +900,16 @@ static bool can_emit(IrModule* m) {
     return true;
 }
 
-// Places a new instruction unless an equal one exists in the block (then its value is returned).
+// Places a new instruction unless an equal one exists in the block (then its value is returned). `flags`:
+// INST_INVARIANT or 0.
 static IrVal emit_numbered(IrModule* m, IrOpcode op, IrType type, u8 sub, u32 aux, IrType overload,
-                           const IrVal* args, u32 count) {
+                           const IrVal* args, u32 count, u8 flags = 0) {
     if (!can_emit(m))
         return type == IR_VOID ? IR_NONE : ir_undef(m, type);
     u32 index = new_inst(m, op, type, sub, aux, args, count);
     Inst& in = m->insts[index];
     in.overload = overload;
+    in.flags = flags;
     Block& b = m->blocks[m->current];
     NumberKind kind = number_kind(in);
     if (kind == NUMBER_NEVER) {
@@ -1300,18 +1310,31 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
         return IR_NONE;
     }
     if (is_float(t)) {
-        // Exact identities only: x * 1 and x + -0 are x for every x (signaling NaNs aside, as in LLVM).
-        if (!cb || t == IR_F16)
+        if (t == IR_F16)
             return IR_NONE;
+        if (ca && (op == IR_FADD || op == IR_FMUL)) {
+            IrVal tmp = a;
+            a = b;
+            b = tmp;
+            ca = false;
+            cb = true;
+        }
+        if (!cb)
+            return IR_NONE;
+        // Exact identities: x * 1 and x + -0 are x for every x (signaling NaNs aside, as in LLVM). Fast
+        // math also takes x + 0 and x - -0 as x (no signed zeros) and x * 0 as 0 (no NaNs or infinities).
         u64 y = const_bits(m, b);
         u64 one = t == IR_F32 ? 0x3F800000ull : 0x3FF0000000000000ull;
         u64 sign = t == IR_F32 ? 0x80000000ull : 0x8000000000000000ull;
+        bool zero = (y & ~sign) == 0;
         if ((op == IR_FMUL || op == IR_FDIV) && y == one)
             return a;
-        if (op == IR_FADD && y == sign)
+        if ((op == IR_FADD && y == sign) || (op == IR_FSUB && y == 0))
             return a;
-        if (op == IR_FSUB && y == 0)
+        if (m->fast_math && zero && (op == IR_FADD || op == IR_FSUB))
             return a;
+        if (m->fast_math && zero && op == IR_FMUL)
+            return get_const(m, t, 0);
         return IR_NONE;
     }
     u64 ones = type_mask(t);
@@ -1376,6 +1399,15 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
             IrVal inner_b = m->operands.data[in->args + 1];
             if (is_const(m, inner_b) && fold_int_binop(op, t, const_bits(m, inner_b), y, &r))
                 return build_binop(m, op, m->operands.data[in->args], get_const(m, t, r));
+        }
+        if (op == IR_LSHR && in && in->opcode == IR_OP_BINOP && in->sub == IR_AND && y < type_bits(t)) {
+            // lshr (and x, c), k where c keeps every bit the shift keeps: lshr x, k (aligned addresses
+            // turned into indices).
+            IrVal inner_b = m->operands.data[in->args + 1];
+            if (is_const(m, inner_b) && (const_bits(m, inner_b) >> y) == (ones >> y)) {
+                IrVal x = m->operands.data[in->args];
+                return create ? build_binop(m, IR_LSHR, x, b) : IR_NONE;
+            }
         }
         if (op == IR_AND && in && in->opcode == IR_OP_BINOP && in->sub == IR_AND) {
             // and (and x, c1), c2 where c1 already clears what c2 clears: the inner and.
@@ -1693,6 +1725,15 @@ static IrVal simplify_extract(IrModule* m, IrVal agg, u32 index, IrType field) {
 // The bit counts of a constant (what DXC's constant folder does with them): Countbits, FirstbitLo (~0 for
 // 0) and FirstbitHi (the first set bit counted from the top, ~0 for 0). `args` follow the opcode.
 static IrVal simplify_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count) {
+    if ((opcode == DXOP_FMad || opcode == DXOP_Fma) && count == 3 && m->fast_math &&
+        (overload == IR_F32 || overload == IR_F64)) {
+        // Fast math: a product with a zero factor is zero (no NaNs or infinities, no signed zeros).
+        u64 sign = overload == IR_F32 ? 0x80000000ull : 0x8000000000000000ull;
+        for (u32 i = 0; i < 2; i++)
+            if (is_const(m, args[i]) && (const_bits(m, args[i]) & ~sign) == 0)
+                return args[2];
+        return IR_NONE;
+    }
     if (count != 1 || overload != IR_I32 || !is_const(m, args[0]))
         return IR_NONE;
     u32 v = (u32)const_bits(m, args[0]);
@@ -1892,10 +1933,14 @@ IrVal ir_extract(IrModule* m, IrVal aggregate, u32 index) {
     return emit_numbered(m, IR_OP_EXTRACT, fields[index], 0, index, IR_VOID, &aggregate, 1);
 }
 
-IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count) {
+static IrVal build_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count, u8 flags) {
     const DxilOpInfo* op = dxil_op_info(opcode);
     if (!op) {
         set_error(m, "dx.op %u is not in the op table", opcode);
+        return IR_NONE;
+    }
+    if ((flags & INST_INVARIANT) && dxil_op_ir_attr(op) != IR_OP_READONLY) {
+        set_error(m, "dx.op %s read as invariant memory, but it does not read memory", op->name);
         return IR_NONE;
     }
     if (overload == IR_VOID && !dxil_op_allows(op, IR_VOID))
@@ -1930,7 +1975,15 @@ IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 c
     IrVal folded = simplify_dxop(m, opcode, overload, all + 1, count);
     if (folded)
         return folded;
-    return emit_numbered(m, IR_OP_DXOP, result, 0, opcode, overload, all, count + 1);
+    return emit_numbered(m, IR_OP_DXOP, result, 0, opcode, overload, all, count + 1, flags);
+}
+
+IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count) {
+    return build_dxop(m, opcode, overload, args, count, 0);
+}
+
+IrVal ir_dxop_invariant(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count) {
+    return build_dxop(m, opcode, overload, args, count, INST_INVARIANT);
 }
 
 IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements) {
