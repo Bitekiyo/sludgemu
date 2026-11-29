@@ -1732,6 +1732,47 @@ static void test_half_interpolation() {
         CHECK(!translate(a, info));
         CHECK(error_has("source modifiers"));
     }
+    {
+        // The second step's output modifier and clamp apply before rounding to 16 bits; op_sel bit 3
+        // writes the high half and keeps the low one; op_sel bits 0-2 select nothing (no 16-bit sources).
+        static const u32 k_modified[] = {
+            0xd7420002, 0x02020043, // v_interp_p1ll_f16 v2, v0, attr3.y
+            0xd75a4002, 0x0c0a0243, // v_interp_p2_f16 v2, v1, attr3.y, v2 op_sel:[0,0,0,1] mul:2
+            0xd7420003, 0x02020143, // v_interp_p1ll_f16 v3, v0, attr3.y high
+            0xd75af803, 0x1c0e0343, // v_interp_p2_f16 v3, v1, attr3.y, v3 high op_sel:[1,1,1,1] clamp div:2
+            0xf800180f, 0x03030202, // exp mrt0, v2, v2, v3, v3 done vm
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_modified, ARRAY_COUNT(k_modified));
+        CHECK(translate(a, info));
+        CHECK(hlsl_has("((v2 & 0xffffu) | (f32tof16((attr3_center_half(y, 0) * 2.0f)) << 16))"));
+        CHECK(hlsl_has("((v3 & 0xffffu) | (f32tof16(saturate((attr3_center_half(y, 16) * 0.5f))) << 16))"));
+        RdnaInst in;
+        char text[128];
+        CHECK(rdna_decode(k_modified, ARRAY_COUNT(k_modified), 0x08, &in));
+        CHECK(in.op == OP_V_INTERP_P2_F16 && in.op_sel == 8 && in.omod == 1 && !in.clamp);
+        rdna_disassemble(in, text, sizeof(text));
+        CHECK(strstr(text, "v2, v1, attr3.y, v2 op_sel:[0,0,0,1] mul:2") != nullptr);
+        CHECK(rdna_decode(k_modified, ARRAY_COUNT(k_modified), 0x18, &in));
+        CHECK(in.op_sel == 15 && in.omod == 3 && in.clamp && in.attr_high);
+        CHECK(in.src[0].reg == 1 && in.src[1].reg == 3 && !in.src[0].neg && !in.src[1].neg);
+        rdna_disassemble(in, text, sizeof(text));
+        CHECK(strstr(text, "v3, v1, attr3.y, v3 high op_sel:[1,1,1,1] clamp div:2") != nullptr);
+    }
+    {
+        // The first step's f32 result is folded into the second: an output modifier on it still fails.
+        static const u32 k_p1_omod[] = {
+            0xd7420002, 0x0a020043, // v_interp_p1ll_f16 v2, v0, attr3.y mul:2
+            0xd75a0002, 0x040a0243, // v_interp_p2_f16 v2, v1, attr3.y, v2
+            0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_p1_omod, ARRAY_COUNT(k_p1_omod));
+        CHECK(!translate(a, info));
+        CHECK(error_has("v_interp_p1ll_f16 with an output modifier"));
+    }
 }
 
 // --- spill VGPRs with other uses ---------------------------------------------------------------------
