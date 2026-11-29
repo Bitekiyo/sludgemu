@@ -146,10 +146,11 @@ static u32 count_text(const char* text, const char* what) {
 }
 
 static void test_cross_lane(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
-    // ds_bpermute_b32 with two lanes per thread: per half, a read of the register of the half the address
-    // names (and of that half's EXEC dword, which folds: every lane runs).
+    // ds_bpermute_b32 with two lanes per thread: per half, reads of both halves' register at the named
+    // lane, picked by the reader's address (lane 31 of the first half names lane 32 here), and of both
+    // EXEC dwords, which fold: every lane runs.
     CHECK(translate(ir, k_bpermute, sizeof(k_bpermute), true, desc, out, dump));
-    CHECK(count_text(dump->data, "waveReadLaneAt") == 2);
+    CHECK(count_text(dump->data, "waveReadLaneAt") == 4);
     // Waves of 32: one read; the EXEC test reads a constant (every lane runs) and folds.
     ShaderInfo info32 = wave64_info();
     info32.wave_size = 32;
