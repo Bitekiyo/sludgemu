@@ -203,6 +203,9 @@ struct DxilModule {
     DxilArray<u32> md_ops;
     DxilArray<NamedMd> named;
     DxilType named_types[DXIL_NAMED_TYPE_COUNT];
+    // Scalar types by kind and width, since constants ask for them all the time: void, i1, i8, i16,
+    // i32, i64, half, float, double.
+    DxilType scalar_types[9];
     u32 definition; // index + 1 of the defined function, 0 = none yet
     DxilBlock current;
     char error[160];
@@ -301,6 +304,8 @@ void dxil_module_reset(DxilModule* m) {
     m->named.clear();
     for (u32 i = 0; i < DXIL_NAMED_TYPE_COUNT; i++)
         m->named_types[i] = DXIL_NO_TYPE;
+    for (u32 i = 0; i < ARRAY_COUNT(m->scalar_types); i++)
+        m->scalar_types[i] = DXIL_NO_TYPE;
     m->definition = 0;
     m->current = 0;
     m->error[0] = 0;
@@ -366,24 +371,38 @@ static DxilType list_type(DxilModule* m, TypeKind kind, u32 a, const DxilType* l
     return m->types.count - 1;
 }
 
+static DxilType cached_scalar(DxilModule* m, u32 slot, TypeKind kind, u32 bits) {
+    if (m->scalar_types[slot] == DXIL_NO_TYPE)
+        m->scalar_types[slot] = simple_type(m, kind, bits, 0);
+    return m->scalar_types[slot];
+}
+
 DxilType dxil_type_void(DxilModule* m) {
-    return simple_type(m, TK_VOID, 0, 0);
+    return cached_scalar(m, 0, TK_VOID, 0);
 }
 
 DxilType dxil_type_int(DxilModule* m, u32 bits) {
-    if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64) {
+    switch (bits) {
+    case 1: return cached_scalar(m, 1, TK_INT, 1);
+    case 8: return cached_scalar(m, 2, TK_INT, 8);
+    case 16: return cached_scalar(m, 3, TK_INT, 16);
+    case 32: return cached_scalar(m, 4, TK_INT, 32);
+    case 64: return cached_scalar(m, 5, TK_INT, 64);
+    default:
         fail(m, "unsupported integer width %u", bits);
         return DXIL_NO_TYPE;
     }
-    return simple_type(m, TK_INT, bits, 0);
 }
 
 DxilType dxil_type_float(DxilModule* m, u32 bits) {
-    if (bits != 16 && bits != 32 && bits != 64) {
+    switch (bits) {
+    case 16: return cached_scalar(m, 6, TK_FLOAT, 16);
+    case 32: return cached_scalar(m, 7, TK_FLOAT, 32);
+    case 64: return cached_scalar(m, 8, TK_FLOAT, 64);
+    default:
         fail(m, "unsupported float width %u", bits);
         return DXIL_NO_TYPE;
     }
-    return simple_type(m, TK_FLOAT, bits, 0);
 }
 
 DxilType dxil_type_pointer(DxilModule* m, DxilType pointee, u32 address_space) {
