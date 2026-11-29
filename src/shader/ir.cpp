@@ -1357,6 +1357,18 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
         }
         if (op == IR_OR && y == ones)
             return b;
+        // Unsigned division and remainder by a power of two are a shift and a mask.
+        if ((op == IR_UDIV || op == IR_UREM) && y && !(y & (y - 1))) {
+            if (op == IR_UREM && y == 1)
+                return get_const(m, t, 0);
+            if (!create)
+                return IR_NONE;
+            u32 shift = 0;
+            while ((1ull << shift) != y)
+                shift++;
+            return op == IR_UDIV ? build_binop(m, IR_LSHR, a, get_const(m, t, shift))
+                                 : build_binop(m, IR_AND, a, get_const(m, t, y - 1));
+        }
         // (x op c1) op c2 -> x op (c1 op c2) for the associative ops: this also merges repeated
         // masks of shift amounts.
         const Inst* in = def_of(m, a);
@@ -1595,6 +1607,38 @@ static bool fold_cast(IrCastOp op, IrType from, IrType to, u64 x, u64* out) {
     }
 }
 
+// trunc v to `to` computed without a trunc instruction: constants, the sources of extensions from `to`, and
+// add, sub, mul, and, or, xor and shl by a constant redone in `to` on narrowed operands (their low bits
+// depend only on the operands' low bits). Wide address arithmetic whose high half nothing reads becomes
+// 32-bit this way. IR_NONE where some operand would need a trunc of its own. With `build` false it only
+// checks (and returns 1 for yes), so that nothing is built for a narrowing that fails halfway.
+static IrVal narrow_int(IrModule* m, IrVal v, IrType to, u32 depth, bool build) {
+    if (is_const(m, v))
+        return build ? get_const(m, to, const_bits(m, v) & type_mask(to)) : 1;
+    const Inst* in = def_of(m, v);
+    if (!in)
+        return IR_NONE;
+    IrVal x = m->operands.data[in->args];
+    if (in->opcode == IR_OP_CAST && (in->sub == IR_ZEXT || in->sub == IR_SEXT) && ir_type(m, x) == to)
+        return build ? x : 1;
+    if (in->opcode != IR_OP_BINOP || depth >= 3)
+        return IR_NONE;
+    IrBinOp op = (IrBinOp)in->sub;
+    IrVal y = m->operands.data[in->args + 1];
+    if (op == IR_SHL) {
+        if (!is_const(m, y) || const_bits(m, y) >= type_bits(to))
+            return IR_NONE;
+    } else if (op != IR_ADD && op != IR_SUB && op != IR_MUL && op != IR_AND && op != IR_OR && op != IR_XOR) {
+        return IR_NONE;
+    }
+    // `in` may move while operands are built: everything needed is read above.
+    IrVal a = narrow_int(m, x, to, depth + 1, build);
+    IrVal b = a ? narrow_int(m, y, to, depth + 1, build) : IR_NONE;
+    if (!a || !b)
+        return IR_NONE;
+    return build ? build_binop(m, op, a, b) : 1;
+}
+
 static IrVal simplify_cast(IrModule* m, IrCastOp op, IrType to, IrVal v, bool create) {
     IrType from = ir_type(m, v);
     if (op == IR_BITCAST && from == to)
@@ -1608,6 +1652,8 @@ static IrVal simplify_cast(IrModule* m, IrCastOp op, IrType to, IrVal v, bool cr
         return IR_NONE;
     }
     const Inst* in = def_of(m, v);
+    if (create && op == IR_TRUNC && in && in->opcode == IR_OP_BINOP && narrow_int(m, v, to, 0, false))
+        return narrow_int(m, v, to, 0, true);
     if (!in || in->opcode != IR_OP_CAST)
         return IR_NONE;
     IrVal x = m->operands.data[in->args];
@@ -2489,6 +2535,8 @@ static void number_values(IrModule* m) {
             for (u32 i = 0; i < list->count; i++) {
                 u32 index = (*list)[i];
                 Inst* in = &m->insts[index];
+                if (in->flags & INST_DEAD)
+                    continue; // replaced by an earlier run (ir_optimize numbers again after simplify_cfg)
                 u32* args = m->operands.data + in->args;
                 bool changed = false;
                 for (u32 a = 0; a < in->arg_count; a++) {
@@ -2581,6 +2629,245 @@ static void number_values(IrModule* m) {
             }
         }
     }
+}
+
+// --- control flow cleanup -------------------------------------------------------------------------------
+//
+// The front end gives every console block (and every lane-masked memory write) its own blocks, and numbering
+// turns some branch conditions into constants. What a driver compiles is smaller without the leftovers:
+// - a block that only branches on a condition its predecessor already decided is skipped (each run of
+//   lane-masked writes guards every write with the same condition: the guards become one region);
+// - branches on constants become plain branches, and blocks nothing reaches any more are dropped;
+// - a block whose only predecessor branches to it unconditionally is appended to that predecessor.
+
+static u32 find_pred(const IrModule* m, IrBlock b, IrBlock pred) {
+    const Block& blk = m->blocks.data[b];
+    for (u32 p = 0; p < blk.pred_count; p++)
+        if (m->operands.data[blk.preds + p] == pred)
+            return p;
+    return ~0u;
+}
+
+// Removes predecessor entry `p` of `b` and the phi operands that come with it.
+static void remove_pred_entry(IrModule* m, IrBlock b, u32 p) {
+    Block& blk = m->blocks[b];
+    u32* preds = m->operands.data + blk.preds;
+    for (u32 i = p; i + 1 < blk.pred_count; i++)
+        preds[i] = preds[i + 1];
+    for (u32 k = 0; k < blk.phis.count; k++) {
+        Inst& in = m->insts[blk.phis[k]];
+        u32* args = m->operands.data + in.args;
+        for (u32 i = p; i + 1 < in.arg_count; i++)
+            args[i] = args[i + 1];
+        in.arg_count--;
+        in.block_count--;
+    }
+    blk.pred_count--;
+}
+
+// Adds `pred` to the predecessors of `b`, its phis taking the operands they have for entry `like`. The
+// lists move to the end of the operand pool (they are contiguous; phis share the predecessor list).
+static void add_pred_like(IrModule* m, IrBlock b, IrBlock pred, u32 like) {
+    Block& blk = m->blocks[b];
+    u32 n = blk.pred_count;
+    u32 preds = m->operands.count;
+    m->operands.grow(n + 1);
+    memcpy(m->operands.data + preds, m->operands.data + blk.preds, n * sizeof(u32));
+    m->operands[preds + n] = pred;
+    for (u32 k = 0; k < blk.phis.count; k++) {
+        Inst& in = m->insts[blk.phis[k]];
+        u32 args = m->operands.count;
+        m->operands.grow(n + 1);
+        memcpy(m->operands.data + args, m->operands.data + in.args, n * sizeof(u32));
+        m->operands[args + n] = m->operands[in.args + like];
+        in.args = args;
+        in.arg_count = n + 1;
+        in.blocks = preds;
+        in.block_count = n + 1;
+    }
+    blk.preds = preds;
+    blk.pred_count = n + 1;
+}
+
+// Whether condition `c` is decided on the edge from `p` into `into`: 1 true, 0 false, -1 unknown. It is
+// when `p` branches on `c`, or when `p` is reached only through a chain of unconditional branches from a
+// block that branches on `c`.
+static int known_on_edge(const IrModule* m, IrBlock p, IrBlock into, IrVal c) {
+    for (u32 steps = 0; steps < 16; steps++) {
+        const Inst& t = terminator_of(m, p);
+        if (t.opcode == IR_OP_CBR) {
+            IrBlock a = m->operands.data[t.blocks], b = m->operands.data[t.blocks + 1];
+            if (resolve(m, m->operands.data[t.args]) != c || a == b)
+                return -1;
+            return a == into ? 1 : 0;
+        }
+        const Block& pb = m->blocks.data[p];
+        if (t.opcode != IR_OP_BR || pb.pred_count != 1)
+            return -1;
+        IrBlock q = m->operands.data[pb.preds];
+        if (q == p)
+            return -1;
+        into = p;
+        p = q;
+    }
+    return -1;
+}
+
+// Skips blocks that hold nothing but a branch on a condition their predecessors decide: such a predecessor
+// branches straight to the target the condition picks. Loop headers stay (redirecting their back edges
+// could make loops with two entries); every other block J keeps the graph reducible, and the target's
+// phis take for the new edge what they took from J, which J (holding no instructions) passes on from its
+// dominators, which dominate J's predecessors too.
+static bool thread_known_branches(IrModule* m) {
+    const Dominators& d = m->dom;
+    bool changed = false;
+    for (IrBlock j = 1; j < m->blocks.count; j++) {
+        Block& jb = m->blocks[j];
+        if (jb.removed || jb.phis.count || jb.body.count != 1 || d.rpo_index[j] == ~0u)
+            continue;
+        const Inst& t = m->insts[jb.body[0]];
+        if (t.opcode != IR_OP_CBR)
+            continue;
+        IrVal c = resolve(m, m->operands[t.args]);
+        IrBlock x = m->operands[t.blocks], y = m->operands[t.blocks + 1];
+        if (x == y || x == j || y == j)
+            continue;
+        bool header = false;
+        for (u32 p = 0; p < jb.pred_count && !header; p++)
+            header = dominates(d, j, m->operands[jb.preds + p]);
+        if (header)
+            continue;
+        for (u32 i = 0; i < m->blocks[j].pred_count;) {
+            IrBlock p = m->operands[m->blocks[j].preds + i];
+            int known = known_on_edge(m, p, j, c);
+            IrBlock target = known == 1 ? x : y;
+            if (known < 0 || find_pred(m, target, p) != ~0u) {
+                i++;
+                continue;
+            }
+            const Inst& pt = terminator_of(m, p);
+            for (u32 s = 0; s < pt.block_count; s++) {
+                if (m->operands[pt.blocks + s] == j) {
+                    m->operands[pt.blocks + s] = target;
+                    break;
+                }
+            }
+            add_pred_like(m, target, p, find_pred(m, target, j));
+            remove_pred_entry(m, j, i);
+            changed = true;
+        }
+        // A block left without predecessors goes now, so that its targets see their real predecessors (a
+        // run of guards threads one after the other).
+        Block& left = m->blocks[j];
+        if (left.pred_count == 0) {
+            remove_pred_entry(m, x, find_pred(m, x, j));
+            remove_pred_entry(m, y, find_pred(m, y, j));
+            m->insts[left.body[0]].flags |= INST_DEAD;
+            left.body.clear();
+            left.removed = true;
+        }
+    }
+    return changed;
+}
+
+// Conditional branches on constants (or to one block twice) become plain branches.
+static bool fold_constant_branches(IrModule* m) {
+    bool changed = false;
+    for (IrBlock b = 0; b < m->blocks.count; b++) {
+        Block& blk = m->blocks[b];
+        if (blk.removed || !blk.body.count)
+            continue;
+        Inst& t = m->insts[blk.body.last()];
+        if (t.opcode != IR_OP_CBR)
+            continue;
+        IrVal c = resolve(m, m->operands[t.args]);
+        IrBlock a = m->operands[t.blocks], f = m->operands[t.blocks + 1];
+        if (!is_const(m, c) && a != f)
+            continue;
+        bool take_true = a == f || const_bits(m, c) != 0;
+        IrBlock kept = take_true ? a : f, dropped = take_true ? f : a;
+        u32 entry = find_pred(m, dropped, b);
+        if (entry != ~0u)
+            remove_pred_entry(m, dropped, entry);
+        t.opcode = IR_OP_BR;
+        t.arg_count = 0;
+        m->operands[t.blocks] = kept;
+        t.block_count = 1;
+        changed = true;
+    }
+    return changed;
+}
+
+// Appends each block whose only predecessor branches to it unconditionally to that predecessor.
+static void merge_block_chains(IrModule* m) {
+    for (IrBlock a = 0; a < m->blocks.count; a++) {
+        if (m->blocks[a].removed)
+            continue;
+        for (;;) {
+            Block& ab = m->blocks[a];
+            Inst& t = m->insts[ab.body.last()];
+            if (t.opcode != IR_OP_BR)
+                break;
+            IrBlock b = m->operands[t.blocks];
+            Block& bb = m->blocks[b];
+            if (b == a || b == 0 || bb.pred_count != 1)
+                break;
+            for (u32 k = 0; k < bb.phis.count; k++) {
+                Inst& phi = m->insts[bb.phis[k]];
+                forward_value(m, phi.value, m->operands[phi.args]);
+                phi.flags |= INST_DEAD;
+            }
+            bb.phis.clear();
+            t.flags |= INST_DEAD;
+            ab.body.pop();
+            for (u32 i = 0; i < bb.body.count; i++) {
+                m->insts[bb.body[i]].block = a;
+                ab.body.push(bb.body[i]);
+            }
+            const Inst& bt = m->insts[ab.body.last()];
+            for (u32 s = 0; s < bt.block_count; s++) {
+                Block& sb = m->blocks[m->operands[bt.blocks + s]];
+                for (u32 p = 0; p < sb.pred_count; p++)
+                    if (m->operands[sb.preds + p] == b)
+                        m->operands[sb.preds + p] = a;
+            }
+            bb.body.clear();
+            bb.removed = true;
+        }
+    }
+}
+
+// Marks the blocks reachable from the entry (blocks must be terminated).
+static void mark_reachable(IrModule* m, Array<u8>& reachable) {
+    Array<u32>& stack = m->work;
+    reachable.clear();
+    reachable.resize_zeroed(m->blocks.count);
+    stack.clear();
+    stack.push(0);
+    reachable[0] = 1;
+    while (stack.count) {
+        const Inst& t = terminator_of(m, stack.pop());
+        for (u32 s = 0; s < t.block_count; s++) {
+            u32 succ = m->operands[t.blocks + s];
+            if (!reachable[succ]) {
+                reachable[succ] = 1;
+                stack.push(succ);
+            }
+        }
+    }
+}
+
+// The cleanup above, after numbering (conditions resolved and folded, dominators current). Returns whether
+// anything but block merging changed, which can make phis trivial and instructions foldable.
+static bool simplify_cfg(IrModule* m) {
+    bool changed = thread_known_branches(m);
+    changed |= fold_constant_branches(m);
+    if (changed) {
+        mark_reachable(m, m->marks);
+        remove_unreachable(m, m->marks.data);
+    }
+    merge_block_chains(m);
+    return changed;
 }
 
 // Dead code removal and the final layout in one go: marks what side effects and terminators need
@@ -2744,6 +3031,12 @@ void ir_optimize(IrModule* m) {
     remove_trivial_phis(m);
     compute_dominators(m, m->dom);
     number_values(m);
+    if (simplify_cfg(m)) {
+        // Fewer edges: phis that became trivial, and what their users fold to.
+        remove_trivial_phis(m);
+        compute_dominators(m, m->dom);
+        number_values(m);
+    }
     remove_trivial_phis(m);
     sweep_and_compact(m);
     m->optimized = true;

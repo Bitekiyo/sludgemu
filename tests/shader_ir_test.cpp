@@ -473,7 +473,8 @@ static void test_unreachable() {
     ir_ret(m);
     ir_optimize(m);
     CHECK(verifies(m));
-    CHECK(ir_block_count(m) == 3);
+    // dead and orphan are dropped; entry, a and join form a chain of unconditional branches: one block.
+    CHECK(ir_block_count(m) == 1);
     CHECK(count_opcode(m, IR_OP_PHI) == 0);
 
     // A loop nothing enters (its header's only predecessor is its latch): reads inside climb a cycle of
@@ -500,7 +501,8 @@ static void test_unreachable() {
     ir_ret(m);
     CHECK(verifies(m));
     ir_optimize(m);
-    CHECK(verifies(m) && ir_block_count(m) == 2);
+    // The loop is dropped and live merges into the entry.
+    CHECK(verifies(m) && ir_block_count(m) == 1);
 }
 
 // --- edge cases --------------------------------------------------------------------------------------------
@@ -1612,6 +1614,69 @@ static void interp_program(IrModule* m, InterpState& st, const u32 inputs[3]) {
 static RefState g_ref;
 static InterpState g_interp;
 
+// Control flow cleanup in ir_optimize: guards on one condition in a row (lane-masked writes) become one
+// region, branches on conditions numbering folds become plain ones, and chains of blocks merge.
+static void test_cfg_cleanup() {
+    IrModule* m = g_m;
+    begin(m);
+    IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 16); // array 0: the interpreter records its stores
+    IrVal x = thread_id(m, 0);
+    IrVal c = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
+    for (u32 k = 0; k < 4; k++) {
+        IrBlock then = ir_block(m), join = ir_block(m);
+        ir_cbr(m, c, then, join);
+        ir_seal(m, then);
+        ir_set_block(m, then);
+        ir_store(m, mem, i32c(k), ir_binop(m, IR_ADD, x, i32c(k)));
+        ir_br(m, join);
+        ir_seal(m, join);
+        ir_set_block(m, join);
+    }
+    // A condition only numbering finds constant: (x & 0) == 0 is built from a value numbered later.
+    IrVar v = ir_var(m, IR_I32);
+    ir_var_write(m, v, i32c(1));
+    IrBlock then = ir_block(m), join = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_AND, x, i32c(0)), i32c(0)), then, join);
+    ir_seal(m, then);
+    ir_set_block(m, then);
+    ir_var_write(m, v, i32c(2));
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    ir_store(m, mem, i32c(10), ir_var_read(m, v));
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    // entry (cbr), the four stores, the rest.
+    CHECK(ir_block_count(m) == 3);
+    CHECK(count_opcode(m, IR_OP_CBR) == 1);
+    CHECK(count_opcode(m, IR_OP_STORE) == 5);
+    for (u32 input = 3; input < 40; input += 17) {
+        u32 inputs[3] = {input, 0, 0};
+        InterpState& st = g_interp;
+        interp_program(m, st, inputs);
+        u32 n = st.store_count;
+        bool inside = input < 8;
+        CHECK(!st.failed && n == (inside ? 5u : 1u));
+        for (u32 k = 0; inside && k < 4 && k < n; k++)
+            CHECK(st.stores[k][0] == k && st.stores[k][1] == input + k);
+        CHECK(n && st.stores[n - 1][0] == 10 && st.stores[n - 1][1] == 2);
+    }
+
+    // Folds that replace division: unsigned division and remainder by powers of two, and 64-bit arithmetic
+    // whose high half is cut off.
+    begin(m);
+    x = thread_id(m, 0);
+    CHECK(ir_binop(m, IR_UDIV, x, i32c(8)) == ir_binop(m, IR_LSHR, x, i32c(3)));
+    CHECK(ir_binop(m, IR_UREM, x, i32c(8)) == ir_binop(m, IR_AND, x, i32c(7)));
+    CHECK(ir_binop(m, IR_UREM, x, i32c(1)) == i32c(0));
+    IrVal wide = ir_binop(m, IR_SHL, ir_cast(m, IR_ZEXT, IR_I64, x), ir_const_i64(m, 4));
+    wide = ir_binop(m, IR_ADD, wide, ir_const_i64(m, 0x100000040ull));
+    CHECK(ir_cast(m, IR_TRUNC, IR_I32, wide) ==
+          ir_binop(m, IR_ADD, ir_binop(m, IR_SHL, x, i32c(4)), i32c(0x40)));
+    ir_ret(m);
+}
+
 static void test_random_programs() {
     IrModule* m = g_m;
     Rng r = {0x5EED1234ABCDull};
@@ -1740,6 +1805,7 @@ void test_shader_ir() {
     test_verify_catches();
     test_dump();
     test_random_programs();
+    test_cfg_cleanup();
     test_speed();
     ir_destroy(g_m);
     g_m = nullptr;
