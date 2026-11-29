@@ -291,3 +291,12 @@ u32 ir_value_count(const IrModule* m); // values are 1..count-1
 IrValueKind ir_value_kind(const IrModule* m, IrVal v);
 u32 ir_array_count(const IrModule* m);
 void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* elements);
+// The field types of a DXIL aggregate type (`fields` has room for 8); returns the count, 0 for scalars.
+u32 ir_aggregate_fields(IrType type, IrType* fields);
+// A struct constant's field values (ir_const_struct, masked to the field types); returns the count, 0 if
+// `v` is not a struct constant.
+u32 ir_const_fields(const IrModule* m, IrVal v, const u32** fields);
+// The first builder error, or nullptr; a module with an error is not lowered.
+const char* ir_error(const IrModule* m);
+// ir_optimize ran (and succeeded): the module is final and numbered for reading.
+bool ir_is_optimized(const IrModule* m);

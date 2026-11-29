@@ -3288,3 +3288,25 @@ void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* element
     *kind = m->arrays.data[a].kind;
     *elements = m->arrays.data[a].elements;
 }
+
+u32 ir_aggregate_fields(IrType type, IrType* fields) {
+    return aggregate_fields(type, fields);
+}
+
+u32 ir_const_fields(const IrModule* m, IrVal v, const u32** fields) {
+    const Value& val = m->values.data[v];
+    if (val.kind != IR_VALUE_CONST || !val.field_count) {
+        *fields = nullptr;
+        return 0;
+    }
+    *fields = m->operands.data + (u32)val.bits;
+    return val.field_count;
+}
+
+const char* ir_error(const IrModule* m) {
+    return m->error[0] ? m->error : nullptr;
+}
+
+bool ir_is_optimized(const IrModule* m) {
+    return m->optimized;
+}
