@@ -1362,6 +1362,9 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
                 return a;
         }
     }
+    // Zero shifted either way is zero (lane selects of all-zero patterns, for one).
+    if (ca && const_bits(m, a) == 0 && (op == IR_SHL || op == IR_LSHR || op == IR_ASHR))
+        return a;
     if (a == b) {
         if (op == IR_AND || op == IR_OR)
             return a;
@@ -1631,6 +1634,36 @@ static IrVal simplify_extract(IrModule* m, IrVal agg, u32 index, IrType field) {
     return IR_NONE;
 }
 
+// The bit counts of a constant (what DXC's constant folder does with them): Countbits, FirstbitLo (~0 for
+// 0) and FirstbitHi (the first set bit counted from the top, ~0 for 0). `args` follow the opcode.
+static IrVal simplify_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count) {
+    if (count != 1 || overload != IR_I32 || !is_const(m, args[0]))
+        return IR_NONE;
+    u32 v = (u32)const_bits(m, args[0]);
+    u32 r = 0;
+    switch (opcode) {
+    case DXOP_Countbits:
+        for (u32 b = v; b; b &= b - 1)
+            r++;
+        break;
+    case DXOP_FirstbitLo:
+        r = ~0u;
+        for (u32 i = 0; i < 32 && r == ~0u; i++)
+            if (v & (1u << i))
+                r = i;
+        break;
+    case DXOP_FirstbitHi:
+        r = ~0u;
+        for (u32 i = 0; i < 32 && r == ~0u; i++)
+            if (v & (0x80000000u >> i))
+                r = i;
+        break;
+    default:
+        return IR_NONE;
+    }
+    return get_const(m, IR_I32, r);
+}
+
 // --- builders
 // -----------------------------------------------------------------------------------------------
 
@@ -1838,6 +1871,9 @@ IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 c
         }
         all[i + 1] = v;
     }
+    IrVal folded = simplify_dxop(m, opcode, overload, all + 1, count);
+    if (folded)
+        return folded;
     return emit_numbered(m, IR_OP_DXOP, result, 0, opcode, overload, all, count + 1);
 }
 
@@ -2489,6 +2525,9 @@ static void number_values(IrModule* m) {
                         simple = simplify_extract(m, args[0], in->aux, fields[in->aux]);
                         break;
                     }
+                    case IR_OP_DXOP:
+                        simple = simplify_dxop(m, in->aux, in->overload, args + 1, in->arg_count - 1);
+                        break;
                     default:
                         break;
                     }
