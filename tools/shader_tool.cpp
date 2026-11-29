@@ -12,8 +12,10 @@
 //   shader_tool pipelines <dir>                      what the graphics packets of a dump say: stages,
 //                                                    user SGPRs, clip and cull distances, mesh shapes
 //   shader_tool ir-all <dir> [-v] [-o <csv>]         the IR front end over a runtime dump's compute
-//                                                    programs: coverage, failures, ir_verify, timing,
-//                                                    instruction counts (-o: a CSV row per program)
+//                                                    programs: coverage, failures (both front ends'),
+//                                                    disagreements with the HLSL front end, ir_verify,
+//                                                    timing, instruction and wave operation counts
+//                                                    (-o: a CSV row per program)
 //   shader_tool ir-dump <dir> <key> [--stub-memory]  one program's IR as text
 //
 // Translations are for a desktop device running compute waves of 32 lanes; --wave <min> <max> (before
@@ -32,6 +34,7 @@
 #include <windows.h>
 
 #include "shader/console_pipeline.h"
+#include "shader/dxil_ops.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
 #include "shader/translate_ir.h"
@@ -552,6 +555,13 @@ static void print_failures(FailureCount* table, u32 kinds, u32 limit) {
     }
 }
 
+// A message as one CSV field: its commas and line breaks become semicolons.
+static void csv_field(char* text) {
+    for (char* p = text; *p; p++)
+        if (*p == ',' || *p == '\n')
+            *p = ';';
+}
+
 static f64 seconds_now() {
     static LARGE_INTEGER frequency;
     if (!frequency.QuadPart)
@@ -561,13 +571,31 @@ static f64 seconds_now() {
     return (f64)now.QuadPart / (f64)frequency.QuadPart;
 }
 
+// Wave operations (dx.op wave* and quad* calls) in an optimized module: the program's cross-lane traffic,
+// which folding (known EXEC, dead SCC, reused ballots) is meant to keep low.
+static u32 count_wave_ops(const IrModule* m) {
+    u32 n = 0;
+    for (u32 b = 0; b < ir_block_count(m); b++)
+        for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+            IrInstView in = ir_inst(m, b, i);
+            if (in.opcode != IR_OP_DXOP)
+                continue;
+            const DxilOpInfo* op = dxil_op_info(in.aux);
+            if (op && (!strncmp(op->op_class, "wave", 4) || !strncmp(op->op_class, "quad", 4)))
+                n++;
+        }
+    return n;
+}
+
 // The IR front end over the compute programs of a runtime dump: coverage (and why the others fail),
-// against the HLSL front end; then again with memory instructions stubbed out (IrTranslateOptions), which
-// shows what everything but memory covers, whether ir_verify accepts the modules, how long translation
-// takes and how many instructions ir_optimize leaves. A row per program goes to `csv_path` if given.
+// against the HLSL front end, and where the two disagree; then again with memory instructions stubbed out
+// (IrTranslateOptions), which shows what everything but memory covers, whether ir_verify accepts the
+// modules, how long translation takes, how many instructions ir_optimize leaves and how many of them are
+// wave operations. A row per program goes to `csv_path` if given.
 static int ir_all(const char* dir, const char* csv_path, bool verbose) {
-    static FailureCount real_failures[512], stub_failures[512], verify_failures[512];
-    u32 real_kinds = 0, stub_kinds = 0, verify_kinds = 0;
+    static FailureCount real_failures[512], stub_failures[512], verify_failures[512], hlsl_failures[512];
+    static FailureCount stub_gap_failures[512];
+    u32 real_kinds = 0, stub_kinds = 0, verify_kinds = 0, hlsl_kinds = 0, gap_kinds = 0;
     char pattern[MAX_PATH];
     snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
     WIN32_FIND_DATAA fd;
@@ -576,17 +604,19 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         return 1;
     FILE* csv = csv_path ? fopen(csv_path, "w") : nullptr;
     if (csv)
-        fprintf(
-            csv,
-            "key,code_bytes,hlsl_ok,hlsl_us,ir_ok,stub_ok,stub_us,insts_built,insts_final,verified,error\n");
+        fprintf(csv, "key,code_bytes,hlsl_ok,hlsl_us,ir_ok,stub_ok,stub_us,insts_built,insts_final,wave_ops,"
+                     "verified,error,hlsl_error\n");
     IrModule* ir = ir_create();
     TranslatedShader out = {};
     IrShaderDesc desc;
     IrTranslateOptions stub = {};
     stub.stub_memory = true;
     u32 programs = 0, hlsl_ok = 0, real_ok = 0, stub_ok = 0, verified = 0;
+    // Disagreements: the IR translates what the HLSL refuses (a failure the IR doesn't mirror), or, with
+    // memory stubbed, refuses what the HLSL translates (a gap that isn't memory).
+    u32 ir_only = 0, stub_gaps = 0;
     f64 hlsl_time = 0, real_time = 0, stub_time = 0, stub_max = 0;
-    u64 built = 0, final_insts = 0;
+    u64 built = 0, final_insts = 0, wave_ops = 0;
     char slowest[32] = {};
     do {
         char key[32] = {};
@@ -604,6 +634,11 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         f64 t0 = seconds_now();
         bool h = shader_translate(code, size, info, g_target, &out);
         f64 t1 = seconds_now();
+        char hlsl_error[256] = {};
+        if (!h) {
+            snprintf(hlsl_error, sizeof(hlsl_error), "%s", out.error);
+            count_failure(hlsl_failures, &hlsl_kinds, out.error, key);
+        }
         bool r = shader_translate_ir(code, size, info, g_target, ir, &desc, &out);
         f64 t2 = seconds_now();
         hlsl_time += t1 - t0;
@@ -612,16 +647,23 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         real_ok += r;
         if (!r)
             count_failure(real_failures, &real_kinds, out.error, key);
+        if (r && !h) {
+            ir_only++;
+            printf("%s: the IR front end translates what the HLSL refuses: %s\n", key, hlsl_error);
+        }
         f64 t3 = seconds_now();
         bool s = shader_translate_ir(code, size, info, g_target, ir, &desc, &out, &stub);
         f64 elapsed = seconds_now() - t3;
         stub_time += elapsed;
         bool v = false;
         char error[256] = {};
+        u32 waves = 0;
         if (s) {
             stub_ok++;
             built += desc.insts_built;
             final_insts += desc.insts_final;
+            waves = count_wave_ops(ir);
+            wave_ops += waves;
             if (elapsed > stub_max) {
                 stub_max = elapsed;
                 snprintf(slowest, sizeof(slowest), "%s", key);
@@ -634,15 +676,19 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         } else {
             snprintf(error, sizeof(error), "%s", out.error);
             count_failure(stub_failures, &stub_kinds, out.error, key);
+            if (h) {
+                stub_gaps++;
+                count_failure(stub_gap_failures, &gap_kinds, out.error, key);
+            }
         }
         if (verbose && (!s || !v))
             printf("%s: %s\n", key, error);
         if (csv) {
-            for (char* p = error; *p; p++)
-                if (*p == ',' || *p == '\n')
-                    *p = ';';
-            fprintf(csv, "%s,%u,%d,%.0f,%d,%d,%.0f,%u,%u,%d,%s\n", key, size, h, (t1 - t0) * 1e6, r, s,
-                    elapsed * 1e6, s ? desc.insts_built : 0, s ? desc.insts_final : 0, v, error);
+            csv_field(error);
+            csv_field(hlsl_error);
+            fprintf(csv, "%s,%u,%d,%.0f,%d,%d,%.0f,%u,%u,%u,%d,%s,%s\n", key, size, h, (t1 - t0) * 1e6, r, s,
+                    elapsed * 1e6, s ? desc.insts_built : 0, s ? desc.insts_final : 0, waves, v, error,
+                    hlsl_error);
         }
         free(code);
     } while (FindNextFileA(find, &fd));
@@ -653,16 +699,26 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
     ir_destroy(ir);
     printf("%u compute programs: HLSL front end translates %u (%.1f s), IR front end %u (%.1f s)\n", programs,
            hlsl_ok, hlsl_time, real_ok, real_time);
+    if (hlsl_kinds) {
+        printf("HLSL failures:\n");
+        print_failures(hlsl_failures, hlsl_kinds, 20);
+    }
     printf("IR failures:\n");
     print_failures(real_failures, real_kinds, 20);
+    printf("IR translates, HLSL refuses: %u\n", ir_only);
     printf("\nWith memory instructions stubbed: %u translate, %u pass ir_verify\n", stub_ok, verified);
     if (stub_ok)
         printf("  translation %.2f ms per program on average, %.2f ms at most (%s)\n"
-               "  instructions %llu built, %llu after ir_optimize (%.1f%%)\n",
+               "  instructions %llu built, %llu after ir_optimize (%.1f%%), %llu of them wave operations\n",
                stub_time * 1e3 / programs, stub_max * 1e3, slowest, (unsigned long long)built,
-               (unsigned long long)final_insts, built ? 100.0 * (f64)final_insts / (f64)built : 0.0);
+               (unsigned long long)final_insts, built ? 100.0 * (f64)final_insts / (f64)built : 0.0,
+               (unsigned long long)wave_ops);
     printf("Failures:\n");
     print_failures(stub_failures, stub_kinds, 40);
+    if (gap_kinds) {
+        printf("Of them, programs the HLSL translates (%u):\n", stub_gaps);
+        print_failures(stub_gap_failures, gap_kinds, 20);
+    }
     if (verify_kinds) {
         printf("ir_verify failures:\n");
         print_failures(verify_failures, verify_kinds, 20);
