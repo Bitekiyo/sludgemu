@@ -733,6 +733,10 @@ void ir_reset(IrModule* m) {
     none->flags = INST_DEAD;
 }
 
+const char* ir_error(const IrModule* m) {
+    return m->error[0] ? m->error : nullptr;
+}
+
 // --- blocks -----------------------------------------------------------------------------------------------
 
 IrBlock ir_block(IrModule* m) {
