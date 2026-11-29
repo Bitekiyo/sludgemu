@@ -504,15 +504,20 @@ void ti_memory_prologue(IrTranslator& x) {
     for (u32 i = 0; i < t.pc_pool_count; i++) {
         if (!dynamic_pool[i])
             continue;
+        // A constant array (a static const table in DXIL), not stores into a local one in every thread.
         const PcPool& pool = t.pc_pools[i];
-        x.pc_array[i] = ir_array(x.m, IR_ARRAY_LOCAL, pool.dwords + 1);
-        for (u32 w = 0; w <= pool.dwords; w++) {
-            u32 v = 0;
-            u32 off = pool.base_off + w * 4;
-            if (w < pool.dwords && off + 4 <= t.code_size)
-                memcpy(&v, t.code + off, 4);
-            ir_store(x.m, x.pc_array[i], x.k(w), x.k(v));
+        u32* values = (u32*)calloc(pool.dwords + 1, sizeof(u32));
+        if (!values) {
+            translator_fail(t, "out of memory");
+            return;
         }
+        for (u32 w = 0; w < pool.dwords; w++) {
+            u32 off = pool.base_off + w * 4;
+            if (off + 4 <= t.code_size)
+                memcpy(&values[w], t.code + off, 4);
+        }
+        x.pc_array[i] = ir_array_constant(x.m, values, pool.dwords + 1);
+        free(values);
     }
 }
 

@@ -476,6 +476,21 @@ static void make_arrays(DxilLowering* l, const IrModule* ir) {
             char name[32];
             snprintf(name, sizeof name, "g_shared%u", a);
             l->arrays[a] = dxil_global(m, name, type, DXIL_AS_GROUPSHARED, 4, DXIL_NO_VALUE, false);
+        } else if (kind == IR_ARRAY_CONSTANT) {
+            // An internal constant global with the data as its initializer, as DXC writes a static
+            // const array.
+            const u32* data = ir_array_values(ir, a);
+            DxilValue* members = l->cases.reserve(elements) ? l->cases.data : nullptr;
+            if (!members) {
+                fail(l, "out of memory");
+                return;
+            }
+            for (u32 i = 0; i < elements; i++)
+                members[i] = dxil_const_i32(m, data[i]);
+            char name[32];
+            snprintf(name, sizeof name, "g_data%u", a);
+            l->arrays[a] = dxil_global(m, name, type, DXIL_AS_DEFAULT, 4,
+                                       dxil_const_aggregate(m, type, members, elements), true);
         } else {
             l->arrays[a] = dxil_alloca(m, type, 4);
         }
