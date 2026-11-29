@@ -147,8 +147,8 @@ static IrVal shadow_kind_is_uav(IrTranslator& x, u32 reg) {
 
 // shadow_kind_is_uav for a view region in program block `block`, computed once per descriptor value there.
 // Within a program block the IR blocks that view regions and guards add are diamonds, so each region
-// starts in a block every earlier region's start dominates: an earlier condition is still valid. (The
-// shadow is never written, but ir_optimize can't tell its loads apart from the program's stores.)
+// starts in a block every earlier region's start dominates: an earlier condition is still valid. (ir_optimize
+// would merge the shadow reads too, as they are invariant, but this saves building them.)
 static IrVal region_kind_is_uav(IrTranslator& x, u32 reg, u32 block) {
     IrVal descriptor = ti_sgpr(x, reg);
     if (x.kind_cache_block != block + 1) {

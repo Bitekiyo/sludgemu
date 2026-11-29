@@ -1674,7 +1674,57 @@ static void test_cfg_cleanup() {
     wide = ir_binop(m, IR_ADD, wide, ir_const_i64(m, 0x100000040ull));
     CHECK(ir_cast(m, IR_TRUNC, IR_I32, wide) ==
           ir_binop(m, IR_ADD, ir_binop(m, IR_SHL, x, i32c(4)), i32c(0x40)));
+    // lshr (and x, -32), 5 is lshr x, 5.
+    CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_AND, x, i32c(0xFFFFFFE0)), i32c(5)) ==
+          ir_binop(m, IR_LSHR, x, i32c(5)));
+    // Fast math (a module setting): x + 0, 0 + x, x * 0 and mad(0, y, z).
+    IrVal f = ir_cast(m, IR_BITCAST, IR_F32, x), g = ir_cast(m, IR_BITCAST, IR_F32, thread_id(m, 1));
+    IrVal fzero = ir_const_f32(m, 0), fneg_zero = ir_const_f32(m, 0x80000000);
+    CHECK(ir_binop(m, IR_FADD, f, fzero) != f); // exact: -0 + 0 is +0
+    CHECK(ir_binop(m, IR_FADD, f, fneg_zero) == f);
+    ir_set_fast_math(m, true);
+    CHECK(ir_binop(m, IR_FADD, fzero, f) == f);
+    CHECK(ir_binop(m, IR_FMUL, f, fneg_zero) == fzero);
+    IrVal mad[3] = {fzero, f, g};
+    CHECK(ir_dxop(m, DXOP_FMad, IR_F32, mad, 3) == g);
+    ir_set_fast_math(m, false);
+    CHECK(ir_binop(m, IR_FMUL, f, fzero) != fzero);
     ir_ret(m);
+
+    // Invariant reads (ir_dxop_invariant) are numbered across blocks; ordinary reads only between side
+    // effects in one block.
+    for (u32 invariant = 0; invariant < 2; invariant++) {
+        begin(m);
+        u32 bind[4] = {0, 0, 101, 0};
+        IrVal args[3] = {ir_const_struct(m, IR_RESBIND, bind, 4), i32c(0), ir_const_bool(m, false)};
+        IrVal handle = ir_dxop(m, DXOP_CreateHandleFromBinding, IR_VOID, args, 3);
+        IrVal load[5] = {handle, thread_id(m, 0), ir_undef(m, IR_I32), i32c(1), i32c(4)};
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 4);
+        IrVal first = invariant ? ir_dxop_invariant(m, DXOP_RawBufferLoad, IR_I32, load, 5)
+                                : ir_dxop(m, DXOP_RawBufferLoad, IR_I32, load, 5);
+        ir_store(m, out, i32c(0), ir_extract(m, first, 0));
+        IrBlock then = ir_block(m), join = ir_block(m);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, thread_id(m, 1), i32c(0)), then, join);
+        ir_seal(m, then);
+        ir_set_block(m, then);
+        IrVal again = invariant ? ir_dxop_invariant(m, DXOP_RawBufferLoad, IR_I32, load, 5)
+                                : ir_dxop(m, DXOP_RawBufferLoad, IR_I32, load, 5);
+        ir_store(m, out, i32c(1), ir_extract(m, again, 0));
+        ir_br(m, join);
+        ir_seal(m, join);
+        ir_set_block(m, join);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        u32 loads = 0;
+        for (u32 b = 0; b < ir_block_count(m); b++)
+            for (u32 i = 0; i < ir_inst_count(m, b); i++)
+                loads += ir_inst(m, b, i).opcode == IR_OP_DXOP && ir_inst(m, b, i).aux == DXOP_RawBufferLoad;
+        CHECK(loads == (invariant ? 1u : 2u));
+    }
+    begin(m);
+    IrVal ops[1] = {i32c(0)};
+    CHECK(!ir_dxop_invariant(m, DXOP_ThreadId, IR_VOID, ops, 1) && ir_error(m)); // not a memory read
 }
 
 static void test_random_programs() {

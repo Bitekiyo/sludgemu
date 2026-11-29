@@ -162,6 +162,10 @@ void ir_reset(IrModule* m);
 // The first building error (wrong operand types, an instruction after a terminator, ...), or nullptr.
 // Building goes on after one (results are undef), so a front end can check once at the end.
 const char* ir_error(const IrModule* m);
+// Float folding with fast-math assumptions (no NaNs, infinities or signed zeros), which is what the DXIL
+// backend's default float flags declare: x + 0 is x, x * 0 and mad(0, y, z)'s product are 0. Off by default
+// (only exact identities are folded); a setting of the module that ir_reset keeps.
+void ir_set_fast_math(IrModule* m, bool fast);
 
 // --- constants and types ----------------------------------------------------------------------------------
 
@@ -224,6 +228,10 @@ IrVal ir_extract(IrModule* m, IrVal aggregate, u32 index);
 // the only overload of ops that have exactly one (threadId is i32), and integer constant arguments are
 // converted to the parameter's type (an i32 constant passed for an i8 column index becomes i8).
 IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count);
+// ir_dxop for a readonly op reading memory that nothing writes while the program runs (a buffer only the
+// host fills): numbered like a pure value, across blocks along the dominator tree, instead of only between
+// side effects in one block. The caller vouches for the memory; any other op is an error.
+IrVal ir_dxop_invariant(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count);
 
 // Arrays of i32, addressed by element index (an i32 value).
 IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements);
