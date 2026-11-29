@@ -190,6 +190,58 @@ static const u32 k_halves_by_kind[] = {
     END,
 };
 
+// A unified buffer format (8_8_8_8 unorm) read and written through the root UAV: one dword each way.
+static const u32 k_formats[] = {
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xe9c31000, 0x80000402, // tbuffer_load_format_xyzw v[4:7], v2, s[0:3], 0 format:56 offen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe9c71400, 0x80000402, // tbuffer_store_format_xyzw v[4:7], v2, s[0:3], 0 format:56 offen offset:1024
+    END,
+};
+
+// A gather from a mip it picks with a constant sampler (point taps through a copy of it), a returning image
+// atomic on a written slot, and the wave counter.
+static const u32 k_gather_atomic_append[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf40c0406, 0xfa000000, // s_load_dwordx8 s[16:23], s[12:13], 0x0
+    0xf40c0606, 0xfa000020, // s_load_dwordx8 s[24:31], s[12:13], 0x20
+    0xb0200092,             // s_movk_i32 s32, 0x92
+    0x92219682,             // s_bfm_b32 s33, 2, 22
+    0xbea203ff, 0x14500000, // s_mov_b32 s34, 0x14500000
+    0xbea30380,             // s_mov_b32 s35, 0
+    0x7e020d00,             // v_cvt_f32_u32_e32 v1, v0
+    0x7e040301,             // v_mov_b32_e32 v2, v1
+    0x7e0602f2,             // v_mov_b32_e32 v3, 1.0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf1100108, 0x01040401, // image_gather4_l v[4:7], v[1:3], s[16:23], s[32:35] dmask:0x1 dim:2D
+    0x7e100280,             // v_mov_b32_e32 v8, 0
+    0x7e120281,             // v_mov_b32_e32 v9, 1
+    0xf0443108, 0x00060908, // image_atomic_add v9, v[8:9], s[24:31] dmask:0x1 dim:2D unorm glc
+    0xbefc0380,             // s_mov_b32 m0, 0
+    0xd8f80000, 0x0a000000, // ds_append v10
+    0xbf8c0070,             // s_waitcnt vmcnt(0) lgkmcnt(0)
+    0x4a081304,             // v_add_nc_u32_e32 v4, v4, v9
+    0x4a081504,             // v_add_nc_u32_e32 v4, v4, v10
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xe0701000, 0x80000402, // buffer_store_dword v4, v2, s[0:3], 0 offen
+    END,
+};
+
+// A 16-bit LDS store (a compare-exchange loop) and read, a global load through the root descriptor.
+static const u32 k_lds16_global[] = {
+    0x34020081,             // v_lshlrev_b32_e32 v1, 1, v0
+    0xd87c0000, 0x00000001, // ds_write_b16 v1, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xda9c0000, 0x04000001, // ds_read_u16_d16_hi v4, v1
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xdc308040, 0x05000002, // global_load_dword v5, v2, s[0:1] offset:64
+    0xbf8c0070,             // s_waitcnt vmcnt(0) lgkmcnt(0)
+    0x4a080b04,             // v_add_nc_u32_e32 v4, v4, v5
+    0xe0701000, 0x80000402, // buffer_store_dword v4, v2, s[0:3], 0 offen
+    END,
+};
+
 // Refused as the HLSL refuses it.
 static const u32 k_signed_lds_atomic[] = {
     0x34020082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -292,6 +344,23 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_guarded_root_load, sizeof(k_guarded_root_load), wave32, false, &desc, &out,
                          &dump));
     CHECK(count(dump, "br i1") == 1 && count(dump, "phi") >= 1);
+
+    CHECK(translate_with(ir, k_formats, sizeof(k_formats), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "rawBufferStore") == 1 &&
+          count(dump, "i8 1, i32 4") == 2);
+    CHECK(count(dump, "fdiv") == 4 &&
+          count(dump, "unary.f32(i32 26,") == 4); // unorm: x / 255, round(x * 255)
+
+    CHECK(translate_with(ir, k_gather_atomic_append, sizeof(k_gather_atomic_append), wave32, false, &desc,
+                         &out, &dump));
+    // The taps whose results are read (v4: one) and the two size queries that place them.
+    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "getDimensions") == 2 &&
+          count(dump, "atomicBinOp") == 1);
+    CHECK(out.sampler_count == 1 && out.samplers[0].filter == 0); // the taps' point copy
+    CHECK(count(dump, "atomicrmw add") == 1 && count(dump, "waveReadLaneAt") == 1);
+
+    CHECK(translate_with(ir, k_lds16_global, sizeof(k_lds16_global), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "cmpxchg") == 1 && count(dump, "rawBufferLoad") == 1);
 
     // What the HLSL refuses fails here with the same reason.
     TranslatedShader hlsl = {};
