@@ -1,0 +1,146 @@
+// Console shader translation to the IR: the DS instructions that work across the lanes of a wave rather
+// than on the group's memory: ds_bpermute_b32 (a lane read through the LDS crossbar) and ds_append /
+// ds_consume (one counter update for the whole wave). Mirrors their cases in translate_memory.cpp
+// (emit_lds, emit_bpermute): same decisions, same failures, same results, but for ds_bpermute_b32 with two
+// lanes per thread where the lanes of one desktop half name both console halves: the HLSL picks the half
+// inside WaveReadLaneAt, in the source lane, and reads the wrong one there. The other lane instructions
+// (readlane, writelane, readfirstlane, permlane, DPP, mbcnt, masks as data) are ALU instructions and live
+// in translate_ir_alu.cpp.
+
+#include "shader/translate_ir_internal.h"
+
+bool ti_is_wave_ds(RdnaOp op) {
+    switch (op) {
+    case OP_DS_BPERMUTE_B32:
+    case OP_DS_PERMUTE_B32:
+    case OP_DS_SWIZZLE_B32:
+    case OP_DS_APPEND:
+    case OP_DS_CONSUME:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static IrVal countbits(IrTranslator& x, IrVal v) {
+    return x.dx(DXOP_Countbits, IR_I32, v);
+}
+
+static IrVal firstbitlow(IrTranslator& x, IrVal v) {
+    return x.dx(DXOP_FirstbitLo, IR_I32, v); // ~0 for 0, as HLSL's firstbitlow
+}
+
+// A whole-wave instruction's result in one half of a two-lanes-per-thread wave: the lanes of that half's
+// EXEC take it (the HLSL's `if (EXEC<h>) v = ...`, as a select).
+static void write_half(IrTranslator& x, u32 reg, u32 half, IrVal value) {
+    IrVar var = x.vgpr_var[reg & 255][half];
+    IrVal exec = x.ne(ti_sgpr(x, SRC_EXEC_LO + half), x.k(0));
+    ir_var_write(x.m, var, x.sel(exec, value, ir_var_read(x.m, var)));
+}
+
+// ds_bpermute_b32: every lane reads data0 of the lane its address names (in bytes, plus the offset), 0 if
+// that lane is outside EXEC. The reads run in every lane (a lane may only be read while it takes part in
+// the read); EXEC applies to the writes.
+static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
+    Translator& t = x.t;
+    u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
+    if (t.lanes == 1) {
+        IrVal i = x.band(x.lshri(x.add(ti_vgpr(x, addr), x.k(offset)), 2u), x.k(31));
+        IrVal r = ti_read_lane(x, ti_vgpr(x, data), i);
+        IrVal e = x.nonzero(ti_read_lane(x, x.bool32(ti_exec_cond(x)), i));
+        ti_write_vgpr(x, in, dst, x.sel(e, r, x.k(0)));
+        return true;
+    }
+    // Two console lanes per thread (a whole-wave instruction): each half's address names one of 64 lanes,
+    // whose half picks the register and EXEC dword read. The pick is the reading lane's: a select inside
+    // the read would run in the source lane, with the source lane's address. So both halves are read at
+    // the named desktop lane and the reader picks (the EXEC reads fold under a known EXEC). Both halves
+    // are read before either is written.
+    IrVal results[2];
+    for (u32 h = 0; h < 2; h++) {
+        IrVal i = x.band(x.lshri(x.add(ti_vgpr_half(x, addr, h), x.k(offset)), 2u), x.k(63));
+        IrVal upper = x.nonzero(x.band(i, x.k(32)));
+        IrVal lane = x.band(i, x.k(31));
+        IrVal r = x.sel(upper, ti_read_lane(x, ti_vgpr_half(x, data, 1), lane),
+                        ti_read_lane(x, ti_vgpr_half(x, data, 0), lane));
+        IrVal exec = x.sel(upper, ti_read_lane(x, ti_sgpr(x, SRC_EXEC_HI), lane),
+                           ti_read_lane(x, ti_sgpr(x, SRC_EXEC_LO), lane));
+        results[h] = x.sel(x.nonzero(exec), r, x.k(0));
+    }
+    write_half(x, dst, 0, results[0]);
+    write_half(x, dst, 1, results[1]);
+    return true;
+}
+
+// ds_append / ds_consume: the wave's active lanes are counted and the first of them adds the count (or
+// its negation) to the LDS dword at M0's low half plus the offset, for the whole wave; every active lane
+// gets the old value (programs add their own position with v_mbcnt). Outside guards every desktop lane
+// runs, so the ballots of EXEC are its lanes.
+static bool emit_append(IrTranslator& x, const RdnaInst& in, u32 offset) {
+    Translator& t = x.t;
+    u32 dst = in.dst[0].reg;
+    IrVal count, first;
+    if (t.lanes == 2) {
+        IrVal b0 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO)), b1 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_HI));
+        count = x.add(countbits(x, b0), countbits(x, b1));
+        first = x.band(x.sel(x.nonzero(b0), firstbitlow(x, b0), firstbitlow(x, b1)), x.k(31));
+    } else {
+        IrVal b = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO));
+        count = countbits(x, b);
+        first = firstbitlow(x, b); // ~0 (no lane) without active lanes: then nothing runs
+    }
+    IrVal delta = in.op == OP_DS_APPEND ? count : x.sub(x.k(0), count);
+    IrVal index = x.lshri(x.add(x.band(ti_sgpr(x, SRC_M0), x.k(0xFFFF)), x.k(offset)), 2u);
+    IrVar old = ir_var(x.m, IR_I32);
+    ir_var_write(x.m, old, x.k(0));
+    ti_begin_guard(x, x.land(x.nonzero(count), x.eq(x.lane, first)));
+    ir_var_write(x.m, old, ir_atomic(x.m, IR_ATOMIC_ADD, x.lds, index, delta));
+    ti_end_guard(x);
+    IrVal value = ti_read_lane(x, ir_var_read(x.m, old), x.band(first, x.k(31)));
+    if (t.lanes == 2) {
+        write_half(x, dst, 0, value);
+        write_half(x, dst, 1, value);
+    } else {
+        ti_write_vgpr(x, in, dst, value);
+    }
+    return true;
+}
+
+// DS data registers must hold values, not descriptor dwords (check_stored_registers).
+static bool check_data(Translator& t, const RdnaInst& in, const RdnaOperand& o) {
+    if (o.kind != OPND_VGPR)
+        return true;
+    for (u32 i = 0; i < (o.count ? o.count : 1u); i++) {
+        if (heap_loaded(t.tags.vgpr[(o.reg + i) & 255])) {
+            translator_fail(t, "%s at 0x%x stores a descriptor dword", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ti_emit_wave_ds(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    if (!check_data(t, in, in.src[1]) || !check_data(t, in, in.src[2]))
+        return false;
+    if (in.mem.gds) {
+        translator_fail(t, "GDS access at 0x%x", in.offset);
+        return false;
+    }
+    u32 offset = (u32)in.mem.offset | ((u32)in.mem.offset1 << 8);
+    switch (in.op) {
+    case OP_DS_BPERMUTE_B32:
+        return emit_bpermute(x, in, offset); // exact lanes: the IR front end only takes compute programs
+    case OP_DS_APPEND:
+    case OP_DS_CONSUME:
+        if (x.lds == ~0u) { // program_uses_lds counts every DS instruction but ds_bpermute_b32
+            translator_fail(t, "IR: %s at 0x%x without groupshared memory", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        return emit_append(x, in, offset);
+    default:
+        // ds_permute_b32 and ds_swizzle_b32: the HLSL front end doesn't translate them either.
+        translator_fail(t, "unsupported %s", rdna_op_name(in.op));
+        return false;
+    }
+}
