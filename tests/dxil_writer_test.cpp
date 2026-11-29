@@ -747,6 +747,354 @@ static bool build_mesh_ps(DxilHashMode hash, DxilBytes* out) {
     return ok;
 }
 
+// --- edge cases ------------------------------------------------------------------------------------------
+//
+// Program G (heap UAV, 64 threads): every operand kind as a forward reference (the defining block `def`
+// is written last but runs first), constants at the edges of their encodings, and a loop with two back
+// edges whose phis list their predecessors in another order than the branches reach them.
+
+enum : u32 {
+    OP_UMAX = 39,
+    OP_GET_DIMENSIONS = 72,
+    OP_SAMPLE_INDEX = 90,
+};
+
+static const u32 k_edge_table[4] = {11, 22, 33, 44};
+
+static u32 edge_expected(u32 tid) {
+    u32 a = tid + 5, k = tid & 3;
+    bool c = tid < 32;
+    u32 x1 = a * a;
+    u32 terms[] = {
+        x1,
+        tid,               // fptoui(uitofp(tid))
+        c ? a : x1,        // select
+        a > 40 ? 1u : 0u,  // icmp + zext
+        k_edge_table[k],   // load through a forward pointer
+        a,                 // store + load through a forward pointer
+        k_edge_table[k],   // gep with a forward index
+        THREADS * 4,       // getDimensions of the raw UAV: bytes
+        tid,               // atomic add returns the stored tid
+        a > x1 ? a : x1,   // umax call with forward arguments
+        tid + a,           // cmpxchg returns the old value
+        a + 1,             // binop with flags
+        0x80000000u,       // (zext tid + INT64_MIN) >> 32
+        ~tid,              // zext tid ^ ~0
+        0x7FFFFFFFu,       // (zext tid ^ INT64_MAX) >> 32
+        tid + 0x80000000u, // INT32_MIN
+        0x7FC00001u,       // NaN payload bits through bitcast
+        0x80000000u,       // -0.0f bits
+        1,                 // select on i1 true
+        0u - tid,          // tid * -1
+        c ? 100u : 200u,   // phi after a branch on a forward condition
+        k == 0   ? 7u
+        : k == 2 ? 9u
+                 : 11u, // phi after a switch on a forward condition
+    };
+    u32 total = 0;
+    for (u32 t = 0; t < ARRAY_COUNT(terms); t++)
+        total += terms[t];
+    u32 n = (tid & 7) + 1;
+    for (u32 i = 0; i < n; i++)
+        total += (i & 1) ? 3 : 5;
+    return total;
+}
+
+static bool build_edge_cs(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilType i64 = dxil_type_int(m, 64);
+    DxilType quad = dxil_type_array(m, b.i32, 4);
+    DxilValue table_values[4];
+    for (u32 k = 0; k < 4; k++)
+        table_values[k] = c32(b, k_edge_table[k]);
+    DxilValue table = dxil_global(m, "table", quad, DXIL_AS_DEFAULT, 4,
+                                  dxil_const_aggregate(m, quad, table_values, 4), true);
+    DxilValue lds = dxil_global(m, "lds", dxil_type_array(m, b.i32, THREADS), DXIL_AS_GROUPSHARED, 4,
+                                DXIL_NO_VALUE, false);
+    DxilType dims_params[3] = {b.i32, b.handle, b.i32};
+    DxilValue get_dims =
+        declare(b, "dx.op.getDimensions", READONLY, dxil_type_named(m, DXIL_TYPE_DIMENSIONS), dims_params, 3);
+    DxilType binary_params[3] = {b.i32, b.i32, b.i32};
+    DxilValue binary = declare(b, "dx.op.binary.i32", READNONE, b.i32, binary_params, 3);
+
+    DxilValue main = dxil_function_define(m, "main");
+    // Write order = creation order: everything before `def` reads its values as forward references.
+    DxilBlock use = dxil_block(m);
+    DxilBlock t1 = dxil_block(m), f1 = dxil_block(m), m1 = dxil_block(m);
+    DxilBlock c0 = dxil_block(m), c2 = dxil_block(m), d2 = dxil_block(m), m2 = dxil_block(m);
+    DxilBlock loop = dxil_block(m), done = dxil_block(m), cont_a = dxil_block(m), cont_b = dxil_block(m);
+    DxilBlock def = dxil_block(m);
+
+    DxilValue tid = thread_id_x(b);
+    DxilValue local = dxil_alloca(m, quad, 4);
+    dxil_br(m, def);
+
+    dxil_set_block(m, def);
+    DxilValue h = raw_uav_handle(b, raw_uav_u0(), true);
+    DxilValue dims_args[2] = {h, dxil_const_undef(m, b.i32)};
+    DxilValue dims = op(b, get_dims, OP_GET_DIMENSIONS, dims_args, 2);
+    DxilValue a = dxil_binop(m, DXIL_ADD, tid, c32(b, 5));
+    DxilValue k = dxil_binop(m, DXIL_AND, tid, c32(b, 3));
+    DxilValue c = dxil_cmp(m, DXIL_ICMP_ULT, tid, c32(b, 32));
+    DxilValue f = dxil_cast(m, DXIL_UITOFP, b.f32, tid);
+    DxilValue zero = c32(b, 0);
+    DxilValue at_k[2] = {zero, k};
+    DxilValue p = dxil_gep(m, table, at_k, 2, true);
+    DxilValue lp = dxil_gep(m, local, at_k, 2, true);
+    DxilValue at_tid[2] = {zero, tid};
+    DxilValue slot = dxil_gep(m, lds, at_tid, 2, true);
+    dxil_store(m, slot, tid, 4);
+    dxil_br(m, use);
+
+    dxil_set_block(m, use);
+    DxilValue x1 = dxil_binop(m, DXIL_MUL, a, a); // both operands forward
+    dxil_store(m, lp, a, 4);                      // forward pointer and value
+    DxilValue x6 = dxil_load(m, lp, 4);
+    DxilValue max_args[2] = {a, x1};
+    DxilValue terms[] = {
+        x1,
+        dxil_cast(m, DXIL_FPTOUI, b.i32, f),
+        dxil_select(m, c, a, x1),
+        dxil_cast(m, DXIL_ZEXT, b.i32, dxil_cmp(m, DXIL_ICMP_UGT, a, c32(b, 40))),
+        dxil_load(m, p, 4),
+        x6,
+        dxil_load(m, dxil_gep(m, table, at_k, 2, true), 4),
+        dxil_extract(m, dims, 0),
+        dxil_atomic(m, DXIL_ATOMIC_ADD, slot, a),
+        op(b, binary, OP_UMAX, max_args, 2),
+        dxil_cmpxchg(m, slot, dxil_binop(m, DXIL_ADD, tid, x6), c32(b, 77)),
+        dxil_binop(m, DXIL_ADD, a, c32(b, 1), DXIL_FLAG_NUW),
+        DXIL_NO_VALUE, // the i64 constants, below (braced lists evaluate in order: side effects above
+        DXIL_NO_VALUE, // happen in the order listed)
+        DXIL_NO_VALUE,
+        dxil_binop(m, DXIL_ADD, tid, c32(b, 0x80000000u)),
+        dxil_cast(m, DXIL_BITCAST, b.i32, dxil_const_float(m, b.f32, 0x7FC00001u)),
+        dxil_cast(m, DXIL_BITCAST, b.i32, dxil_const_f32(m, -0.0f)),
+        dxil_select(m, dxil_const_i1(m, true), c32(b, 1), c32(b, 2)),
+        dxil_binop(m, DXIL_MUL, tid, c32(b, 0xFFFFFFFFu)),
+    };
+    DxilValue wide = dxil_cast(m, DXIL_ZEXT, i64, tid);
+    DxilValue shift = dxil_const_i64(m, 32);
+    terms[12] =
+        dxil_cast(m, DXIL_TRUNC, b.i32,
+                  dxil_binop(m, DXIL_LSHR,
+                             dxil_binop(m, DXIL_ADD, wide, dxil_const_i64(m, 0x8000000000000000ull)), shift));
+    terms[13] = dxil_cast(m, DXIL_TRUNC, b.i32, dxil_binop(m, DXIL_XOR, wide, dxil_const_i64(m, ~0ull)));
+    terms[14] =
+        dxil_cast(m, DXIL_TRUNC, b.i32,
+                  dxil_binop(m, DXIL_LSHR,
+                             dxil_binop(m, DXIL_XOR, wide, dxil_const_i64(m, 0x7FFFFFFFFFFFFFFFull)), shift));
+    DxilValue partial = zero;
+    for (u32 t = 0; t < ARRAY_COUNT(terms); t++)
+        partial = dxil_binop(m, DXIL_ADD, partial, terms[t]);
+    dxil_cbr(m, c, t1, f1); // forward condition
+
+    dxil_set_block(m, t1);
+    dxil_br(m, m1);
+    dxil_set_block(m, f1);
+    dxil_br(m, m1);
+    dxil_set_block(m, m1);
+    DxilValue side = dxil_phi(m, b.i32, 2);
+    dxil_phi_incoming(m, side, 0, c32(b, 200), f1);
+    dxil_phi_incoming(m, side, 1, c32(b, 100), t1);
+    DxilValue cases[2] = {zero, c32(b, 2)};
+    DxilBlock targets[2] = {c0, c2};
+    dxil_switch(m, k, d2, cases, targets, 2); // forward condition
+
+    dxil_set_block(m, c0);
+    dxil_br(m, m2);
+    dxil_set_block(m, c2);
+    dxil_br(m, m2);
+    dxil_set_block(m, d2);
+    dxil_br(m, m2);
+    dxil_set_block(m, m2);
+    DxilValue pick = dxil_phi(m, b.i32, 3);
+    dxil_phi_incoming(m, pick, 0, c32(b, 9), c2);
+    dxil_phi_incoming(m, pick, 1, c32(b, 11), d2);
+    dxil_phi_incoming(m, pick, 2, c32(b, 7), c0);
+    DxilValue n = dxil_binop(m, DXIL_ADD, dxil_binop(m, DXIL_AND, tid, c32(b, 7)), c32(b, 1));
+    dxil_br(m, loop);
+
+    // Odd iterations continue through cont_a (+3), even ones through cont_b (+5).
+    dxil_set_block(m, loop);
+    DxilValue i = dxil_phi(m, b.i32, 3);
+    DxilValue acc = dxil_phi(m, b.i32, 3);
+    DxilValue odd = dxil_cmp(m, DXIL_ICMP_NE, dxil_binop(m, DXIL_AND, i, c32(b, 1)), zero);
+    dxil_cbr(m, odd, cont_a, cont_b);
+    dxil_set_block(m, cont_a);
+    DxilValue i_a = dxil_binop(m, DXIL_ADD, i, c32(b, 1));
+    DxilValue acc_a = dxil_binop(m, DXIL_ADD, acc, c32(b, 3));
+    dxil_cbr(m, dxil_cmp(m, DXIL_ICMP_ULT, i_a, n), loop, done);
+    dxil_set_block(m, cont_b);
+    DxilValue i_b = dxil_binop(m, DXIL_ADD, i, c32(b, 1));
+    DxilValue acc_b = dxil_binop(m, DXIL_ADD, acc, c32(b, 5));
+    dxil_cbr(m, dxil_cmp(m, DXIL_ICMP_ULT, i_b, n), loop, done);
+    dxil_phi_incoming(m, i, 0, i_b, cont_b);
+    dxil_phi_incoming(m, i, 1, zero, m2);
+    dxil_phi_incoming(m, i, 2, i_a, cont_a);
+    dxil_phi_incoming(m, acc, 0, acc_b, cont_b);
+    dxil_phi_incoming(m, acc, 1, zero, m2);
+    dxil_phi_incoming(m, acc, 2, acc_a, cont_a);
+
+    dxil_set_block(m, done);
+    DxilValue acc_out = dxil_phi(m, b.i32, 2);
+    dxil_phi_incoming(m, acc_out, 0, acc_b, cont_b);
+    dxil_phi_incoming(m, acc_out, 1, acc_a, cont_a);
+    DxilValue total = dxil_binop(m, DXIL_ADD, partial, side);
+    total = dxil_binop(m, DXIL_ADD, total, pick);
+    total = dxil_binop(m, DXIL_ADD, total, acc_out);
+    store_dword(b, h, dxil_binop(m, DXIL_SHL, tid, c32(b, 2)), total); // forward handle argument
+    dxil_ret(m);
+
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_COMPUTE;
+    d.sm_minor = 6;
+    d.flags = DXIL_FLAG_RESOURCE_HEAP | DXIL_FLAG_INT64;
+    d.numthreads[0] = THREADS;
+    d.numthreads[1] = d.numthreads[2] = 1;
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the edge-case shader: %s\n", error);
+    dxil_module_destroy(m);
+    return ok;
+}
+
+// A VS + PS pair with a row shared by two elements listed against alphabetical order (TEXCOORD before
+// COLOR; DXC sorts such rows by first use and the validator compares signature parts byte for byte),
+// an unallocated input (SV_SampleIndex) and an unallocated output (SV_Depth).
+static const DxilSigElement k_edge_varyings[] = {
+    {"SV_Position", 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 1, 4, 0, 0, 0},
+    {"TEXCOORD", 0, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 1, 2, 1, 0, 0},
+    {"COLOR", 0, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 1, 2, 1, 2, 0},
+};
+static const DxilSigElement k_edge_ps_inputs[] = {
+    {"SV_Position", 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 1, 4, 0, 0, 0},
+    {"TEXCOORD", 0, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 1, 2, 1, 0, 0},
+    {"COLOR", 0, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 1, 2, 1, 2, 0},
+    {"SV_SampleIndex", 0, DXIL_SEM_SAMPLE_INDEX, DXIL_COMP_U32, DXIL_INTERP_CONSTANT, 1, 1,
+     DXIL_SIG_UNALLOCATED, 0, 0},
+};
+static const DxilSigElement k_edge_ps_outputs[] = {
+    {"SV_Target", 0, DXIL_SEM_TARGET, DXIL_COMP_F32, DXIL_INTERP_UNDEFINED, 1, 4, 0, 0, 0},
+    {"SV_Depth", 0, DXIL_SEM_DEPTH, DXIL_COMP_F32, DXIL_INTERP_UNDEFINED, 1, 1, DXIL_SIG_UNALLOCATED, 0, 0},
+};
+
+// VS: SV_Position = POSITION, TEXCOORD = (vertex id, 1), COLOR = (2, 3).
+static bool build_edge_vs(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilValue main = dxil_function_define(b.m, "main");
+    DxilValue id = load_input(b, b.i32, 1, 0);
+    for (u32 c = 0; c < 4; c++)
+        store_output(b, 0, c, load_input(b, b.f32, 0, c));
+    store_output(b, 1, 0, dxil_cast(b.m, DXIL_UITOFP, b.f32, id));
+    store_output(b, 1, 1, dxil_const_f32(b.m, 1.0f));
+    store_output(b, 2, 0, dxil_const_f32(b.m, 2.0f));
+    store_output(b, 2, 1, dxil_const_f32(b.m, 3.0f));
+    dxil_ret(b.m);
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_VERTEX;
+    d.sm_minor = 6;
+    d.inputs = {k_vs_inputs, ARRAY_COUNT(k_vs_inputs)};
+    d.outputs = {k_edge_varyings, ARRAY_COUNT(k_edge_varyings)};
+    char error[256] = "";
+    bool ok = dxil_build_shader(b.m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the edge-case vertex shader: %s\n", error);
+    dxil_module_destroy(b.m);
+    return ok;
+}
+
+// PS: SV_Target = (TEXCOORD, COLOR.x, COLOR.y + sample index), SV_Depth = 0.5.
+static bool build_edge_ps(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilValue main = dxil_function_define(m, "main");
+    DxilType sample_params[1] = {b.i32};
+    DxilValue sample_index = declare(b, "dx.op.sampleIndex.i32", READNONE, b.i32, sample_params, 1);
+    DxilValue si = dxil_cast(m, DXIL_UITOFP, b.f32, op(b, sample_index, OP_SAMPLE_INDEX, nullptr, 0));
+    store_output(b, 0, 0, load_input(b, b.f32, 1, 0));
+    store_output(b, 0, 1, load_input(b, b.f32, 1, 1));
+    store_output(b, 0, 2, load_input(b, b.f32, 2, 0));
+    store_output(b, 0, 3, dxil_binop(m, DXIL_ADD, load_input(b, b.f32, 2, 1), si, DXIL_FAST));
+    store_output(b, 1, 0, dxil_const_f32(m, 0.5f));
+    dxil_ret(m);
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_PIXEL;
+    d.sm_minor = 6;
+    d.inputs = {k_edge_ps_inputs, ARRAY_COUNT(k_edge_ps_inputs)};
+    d.outputs = {k_edge_ps_outputs, ARRAY_COUNT(k_edge_ps_outputs)};
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the edge-case pixel shader: %s\n", error);
+    dxil_module_destroy(m);
+    return ok;
+}
+
+// Field encodings read back bit by bit: fixed fields across word boundaries, VBR of 32- and 64-bit
+// values at chunk edges, char6 and alignment.
+struct BitReader {
+    const u8* data;
+    u64 pos;
+};
+
+static u64 read_fixed(BitReader& r, u32 width) {
+    u64 v = 0;
+    for (u32 i = 0; i < width; i++, r.pos++)
+        v |= (u64)((r.data[r.pos >> 3] >> (r.pos & 7)) & 1) << i;
+    return v;
+}
+
+static u64 read_vbr(BitReader& r, u32 width) {
+    u64 v = 0;
+    for (u32 shift = 0;; shift += width - 1) {
+        u64 chunk = read_fixed(r, width);
+        v |= (chunk & ((1ull << (width - 1)) - 1)) << shift;
+        if (!(chunk >> (width - 1)))
+            return v;
+    }
+}
+
+static void test_bit_fields() {
+    static const u64 k_values[] = {0,          1,          31,         32,   0x7FFFFFFFull, 0xFFFFFFFFull,
+                                   1ull << 32, 1ull << 63, ~0ull >> 1, ~0ull};
+    static const u32 k_widths[] = {2, 4, 6, 8, 32};
+    DxilBitWriter w;
+    w.fixed(5, 3); // misalign everything that follows
+    for (u32 v = 0; v < ARRAY_COUNT(k_values); v++) {
+        w.fixed(k_values[v], 64);
+        for (u32 k = 0; k < ARRAY_COUNT(k_widths); k++)
+            w.vbr(k_values[v], k_widths[k]);
+    }
+    w.fixed(0x1FFFFFFFFull, 33);
+    w.char6('z');
+    w.char6('_');
+    w.char6('7');
+    w.align32();
+    CHECK(!w.failed());
+    CHECK(w.out.size % 4 == 0);
+    BitReader r = {w.out.data, 0};
+    CHECK(read_fixed(r, 3) == 5);
+    for (u32 v = 0; v < ARRAY_COUNT(k_values); v++) {
+        CHECK(read_fixed(r, 64) == k_values[v]);
+        for (u32 k = 0; k < ARRAY_COUNT(k_widths); k++) {
+            u64 got = read_vbr(r, k_widths[k]);
+            if (got != k_values[v])
+                printf("FAIL dxil writer: vbr%u of 0x%llx read back as 0x%llx\n", k_widths[k],
+                       (unsigned long long)k_values[v], (unsigned long long)got);
+            CHECK(got == k_values[v]);
+        }
+    }
+    CHECK(read_fixed(r, 33) == 0x1FFFFFFFFull);
+    CHECK(read_fixed(r, 6) == 25);
+    CHECK(read_fixed(r, 6) == 63);
+    CHECK(read_fixed(r, 6) == 59);
+    CHECK(r.pos <= (u64)w.out.size * 8 && (u64)w.out.size * 8 - r.pos < 32);
+    w.release();
+}
+
 // --- dxil.dll
 // ------------------------------------------------------------------------------------------------
 
@@ -1087,7 +1435,8 @@ static bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding
     return true;
 }
 
-static bool make_graphics_pipeline(Gpu& g, const DxilBytes& vs, const DxilBytes& ps) {
+// With `depth`, the pipeline has a D32 depth target (for pixel shaders that write SV_Depth).
+static bool make_graphics_pipeline(Gpu& g, const DxilBytes& vs, const DxilBytes& ps, bool depth = false) {
     ID3D12RootSignature* root =
         make_root(g, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
     if (!root)
@@ -1108,6 +1457,12 @@ static bool make_graphics_pipeline(Gpu& g, const DxilBytes& vs, const DxilBytes&
     pd.NumRenderTargets = 1;
     pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     pd.SampleDesc.Count = 1;
+    if (depth) {
+        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    }
     ID3D12PipelineState* pso = nullptr;
     HRESULT hr = g.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
     if (FAILED(hr))
@@ -1242,6 +1597,7 @@ static void test_large(Gpu* g) {
 // ---------------------------------------------------------------------------------------------------
 
 void test_dxil_writer() {
+    test_bit_fields();
     // Bitstream basics: VBR and fixed fields round to whole words, blocks patch their length.
     {
         DxilBitWriter w;
@@ -1269,10 +1625,14 @@ void test_dxil_writer() {
         S_MESH_PS,
         S_SAMPLE,
         S_STORE16,
+        S_EDGE_CS,
+        S_EDGE_VS,
+        S_EDGE_PS,
         S_COUNT
     };
-    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs",     "ps",     "flow",
-                                                 "ms",         "mesh_ps",    "sample", "store16"};
+    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs",      "ps",
+                                                 "flow",       "ms",         "mesh_ps", "sample",
+                                                 "store16",    "edge_cs",    "edge_vs", "edge_ps"};
     DxilBytes code[S_COUNT][2];
     bool built = true;
     for (u32 h = 0; h < 2; h++) {
@@ -1286,6 +1646,9 @@ void test_dxil_writer() {
         built &= build_mesh_ps(hash, &code[S_MESH_PS][h]);
         built &= build_sample_cs(hash, &code[S_SAMPLE][h]);
         built &= build_store16_cs(hash, &code[S_STORE16][h]);
+        built &= build_edge_cs(hash, &code[S_EDGE_CS][h]);
+        built &= build_edge_vs(hash, &code[S_EDGE_VS][h]);
+        built &= build_edge_ps(hash, &code[S_EDGE_PS][h]);
     }
     CHECK(built);
 
@@ -1376,7 +1739,21 @@ void test_dxil_writer() {
                 printf("skip dxil writer flow compute: no waves of 32 lanes\n");
             }
 
+            snprintf(what, sizeof(what), "edge-case compute (%s)", hash);
+            ran = run_compute(g, what, code[S_EDGE_CS][h], BIND_HEAP, nullptr, out);
+            CHECK(ran);
+            u32 edge_wrong = 0;
+            for (u32 t = 0; ran && t < THREADS; t++)
+                if (out[t] != edge_expected(t) && edge_wrong++ < 4)
+                    printf("FAIL dxil writer: %s: out[%u] = 0x%x, expected 0x%x\n", what, t, out[t],
+                           edge_expected(t));
+            CHECK(edge_wrong == 0);
+            g_runs += ran;
+
             bool linked = make_graphics_pipeline(g, code[S_VS][h], code[S_PS][h]);
+            CHECK(linked);
+            g_pipelines += linked;
+            linked = make_graphics_pipeline(g, code[S_EDGE_VS][h], code[S_EDGE_PS][h], true);
             CHECK(linked);
             g_pipelines += linked;
             if (g.mesh) {
