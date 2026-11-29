@@ -9,13 +9,13 @@
 #include "test.h"
 
 static void test_schedule_for_machine() {
-    // Two cores left to the title, at most eight workers, half of them for background work.
+    // Half the cores, at most four workers, half of them for background work.
     ShaderSchedule s = shader_schedule_for(24, GiB(32));
     CHECK(s.workers == SHADER_MAX_WORKERS);
-    CHECK(s.background_slots == 4);
+    CHECK(s.background_slots == 2);
     CHECK(s.compile_budget == GiB(2));
-    s = shader_schedule_for(8, GiB(16));
-    CHECK(s.workers == 6 && s.background_slots == 3);
+    s = shader_schedule_for(6, GiB(16));
+    CHECK(s.workers == 3 && s.background_slots == 1);
     CHECK(s.compile_budget == GiB(1));
     // Few cores: still two workers, one of them always free of background work.
     for (u32 cores = 0; cores <= 4; cores++) {
