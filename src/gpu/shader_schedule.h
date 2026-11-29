@@ -20,7 +20,7 @@
 
 struct ShaderProgram;
 
-#define SHADER_MAX_WORKERS 8
+#define SHADER_MAX_WORKERS 4
 
 // What the workers may use, derived from the machine.
 struct ShaderSchedule {

@@ -6,12 +6,12 @@
 
 ShaderSchedule shader_schedule_for(u32 physical_cores, u64 physical_memory) {
     ShaderSchedule s;
-    // A core each, leaving two to the title's busiest threads. Cores rather than logical processors: a
-    // compile on the other half of a core the title runs on takes much of that core's speed and adds
-    // little of its own.
+    // Half the cores, at most four: the title's own threads come first, and its loading screens are when
+    // it needs the CPU most too. Cores rather than logical processors: a build on the other half of a
+    // core the title runs on takes much of that core's speed and adds little of its own.
     if (physical_cores == 0)
         physical_cores = 4;
-    s.workers = physical_cores > 4 ? physical_cores - 2 : 2;
+    s.workers = physical_cores / 2 > 2 ? physical_cores / 2 : 2;
     if (s.workers > SHADER_MAX_WORKERS)
         s.workers = SHADER_MAX_WORKERS;
     // Half for background work: the rest are free for work draws wait for whatever runs in the
