@@ -39,9 +39,9 @@ enum : u32 {
     OP_CREATE_HANDLE_FROM_HEAP = 218,
 };
 
-#define READNONE (DXIL_ATTR_NOUNWIND | DXIL_ATTR_READNONE)
-#define READONLY (DXIL_ATTR_NOUNWIND | DXIL_ATTR_READONLY)
-#define WRITES   DXIL_ATTR_NOUNWIND
+#define READNONE (DXIL_FN_NOUNWIND | DXIL_FN_READNONE)
+#define READONLY (DXIL_FN_NOUNWIND | DXIL_FN_READONLY)
+#define WRITES   DXIL_FN_NOUNWIND
 
 // The types and declarations a test shader uses.
 struct Builder {
@@ -354,7 +354,7 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     DxilValue barrier_fn;
     {
         DxilType params[2] = {b.i32, b.i32};
-        barrier_fn = declare(b, "dx.op.barrier", DXIL_ATTR_NOUNWIND | DXIL_ATTR_NODUPLICATE, b.v, params, 2);
+        barrier_fn = declare(b, "dx.op.barrier", DXIL_FN_NOUNWIND | DXIL_FN_NODUPLICATE, b.v, params, 2);
     }
     DxilValue sync_lds = c32(b, 9); // sync the group + groupshared fence
     DxilValue zero = c32(b, 0);

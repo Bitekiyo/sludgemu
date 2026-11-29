@@ -159,6 +159,9 @@ IrModule* ir_create();
 void ir_destroy(IrModule* m);
 // Empties the module for the next program, keeping its pools' memory.
 void ir_reset(IrModule* m);
+// The first building error (wrong operand types, an instruction after a terminator, ...), or nullptr.
+// Building goes on after one (results are undef), so a front end can check once at the end.
+const char* ir_error(const IrModule* m);
 
 // --- constants and types ----------------------------------------------------------------------------------
 
@@ -177,6 +180,9 @@ IrVal ir_const_struct(IrModule* m, IrType type, const u32* fields, u32 count);
 IrType ir_type(const IrModule* m, IrVal v);
 // The constant's bits (zero extended) if `v` is an integer, float or bool constant.
 bool ir_const_value(const IrModule* m, IrVal v, u64* bits);
+// The fields of a struct constant (ir_const_struct), at most `max` of them: how many it has, 0 if `v` is
+// not one.
+u32 ir_const_fields(const IrModule* m, IrVal v, u32* fields, u32 max);
 
 // --- blocks and control flow ----------------------------------------------------------------------------
 //

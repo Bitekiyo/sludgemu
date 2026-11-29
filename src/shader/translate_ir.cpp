@@ -1,0 +1,1315 @@
+// Console shader translation to the IR: the program around the instructions (registers, prologue, blocks,
+// branches), operand reads and register writes, masks, guards and resources. See translate_ir_internal.h.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "shader/translate_ir_internal.h"
+
+// --- registers ---------------------------------------------------------------------------------------
+
+IrVal ti_sgpr(IrTranslator& x, u32 reg) {
+    return ir_var_read(x.m, x.sgpr_var[reg & 127]);
+}
+
+IrVal ti_vgpr_half(IrTranslator& x, u32 reg, u32 half) {
+    return ir_var_read(x.m, x.vgpr_var[reg & 255][x.t.lanes == 2 ? half & 1 : 0]);
+}
+
+IrVal ti_vgpr(IrTranslator& x, u32 reg) {
+    return ti_vgpr_half(x, reg, x.t.half);
+}
+
+IrVal ti_spill(IrTranslator& x, u32 slot, u32 lane) {
+    return ir_var_read(x.m, x.spill_var[slot][lane & 63]);
+}
+
+static void write_var(IrTranslator& x, IrVar var, IrVal value) {
+    ir_var_write(x.m, var, value);
+}
+
+bool ti_sgpr_is_mask(IrTranslator& x, u32 reg) {
+    return sgpr_is_mask(x.t, reg);
+}
+
+IrVal ti_exec_cond(IrTranslator& x) {
+    return x.ne(ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t)), x.k(0));
+}
+
+// --- wave operations ---------------------------------------------------------------------------------
+
+// Wave operations are side effects to the IR (see translate_ir_internal.h): the same one on the same value in
+// one block (where the same lanes run) is computed once here instead.
+static IrVal wave_cached(IrTranslator& x, TiWaveOp op, IrVal key) {
+    IrBlock b = ir_current_block(x.m);
+    if (x.wave_cache_block != b) {
+        x.wave_cache_block = b;
+        x.wave_cache_count = 0;
+        return IR_NONE;
+    }
+    for (u32 i = 0; i < x.wave_cache_count; i++)
+        if (x.wave_cache[i].op == op && x.wave_cache[i].key == key)
+            return x.wave_cache[i].value;
+    return IR_NONE;
+}
+
+static void wave_remember(IrTranslator& x, TiWaveOp op, IrVal key, IrVal value) {
+    if (x.wave_cache_block != ir_current_block(x.m)) {
+        x.wave_cache_block = ir_current_block(x.m);
+        x.wave_cache_count = 0;
+    }
+    // Full: the oldest entry goes (programs reuse recent masks).
+    if (x.wave_cache_count == TI_MAX_WAVE_CACHE) {
+        memmove(x.wave_cache, x.wave_cache + 1, sizeof(x.wave_cache[0]) * (TI_MAX_WAVE_CACHE - 1));
+        x.wave_cache_count--;
+    }
+    x.wave_cache[x.wave_cache_count++] = {op, key, value};
+}
+
+// A ballot counts the lanes that run: inside a guard only the guarded ones do, so a mask's bits or a
+// whole-wave test computed there would miss the others (the HLSL emitter reads them before its guards).
+static bool outside_guard(IrTranslator& x, const char* what) {
+    if (x.guard_join == IR_NO_BLOCK)
+        return true;
+    translator_fail(x.t, "IR: %s inside a guard at 0x%x", what, x.t.inst_offset);
+    return false;
+}
+
+IrVal ti_mask_bits(IrTranslator& x, IrVal mask) {
+    u64 c;
+    // All set and all clear masks are known whichever lanes run.
+    if (ir_const_value(x.m, mask, &c))
+        return x.k(c ? 0xFFFFFFFFu : 0u);
+    if (!outside_guard(x, "lane mask read as bits"))
+        return x.k(0);
+    IrVal cached = wave_cached(x, TI_WAVE_BALLOT, mask);
+    if (cached)
+        return cached;
+    IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.ne(mask, x.k(0)));
+    IrVal bits = ir_extract(x.m, ballot, 0);
+    wave_remember(x, TI_WAVE_BALLOT, mask, bits);
+    return bits;
+}
+
+IrVal ti_wave_any(IrTranslator& x, IrVal cond) {
+    u64 c;
+    if (ir_const_value(x.m, cond, &c))
+        return cond;
+    if (!outside_guard(x, "whole-wave test"))
+        return x.kbool(false);
+    IrVal cached = wave_cached(x, TI_WAVE_ANY, cond);
+    if (cached)
+        return cached;
+    IrVal any = x.dx(DXOP_WaveAnyTrue, IR_VOID, cond);
+    wave_remember(x, TI_WAVE_ANY, cond, any);
+    return any;
+}
+
+IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
+    u64 c;
+    if (ir_const_value(x.m, bits, &c) && ((u32)c == 0 || (u32)c == 0xFFFFFFFFu))
+        return bits; // all clear and all set read the same either way
+    // The lane index is below 32 (waves of 32 lanes): no mask on the shift amount.
+    return x.mask_of(x.ne(x.band(ir_binop(x.m, IR_LSHR, bits, x.lane), x.k(1)), x.k(0)));
+}
+
+IrVal ti_mask_nonzero(IrTranslator& x, u32 reg) {
+    Translator& t = x.t;
+    if (t.in_lane_op) {
+        translator_fail(t, "whole-mask test of s%u by a vector instruction at 0x%x", reg, t.inst_offset);
+        return x.kbool(false);
+    }
+    bool mask = ti_sgpr_is_mask(x, reg);
+    if (!t.wave32 && ti_sgpr_is_mask(x, reg + 1) != mask) {
+        translator_fail(t, "s%u and s%u: one a lane mask, the other data", reg, reg + 1);
+        return x.kbool(false);
+    }
+    IrVal lo = ti_sgpr(x, reg);
+    if (mask) {
+        IrVal any = x.ne(lo, x.k(0));
+        if (t.lanes == 2)
+            any = x.lor(any, x.ne(ti_sgpr(x, reg + 1), x.k(0)));
+        return ti_wave_any(x, any);
+    }
+    return t.wave32 ? x.ne(lo, x.k(0)) : x.ne(x.bor(lo, ti_sgpr(x, reg + 1)), x.k(0));
+}
+
+// --- operands ----------------------------------------------------------------------------------------
+
+IrVal ti_register_data(IrTranslator& x, Tag tag, IrVal raw, bool vector) {
+    Translator& t = x.t;
+    if (!heap_loaded(tag) || t.copying)
+        return raw;
+    u32 payload = tag_payload(tag);
+    if (payload & HEAP_MODIFIED)
+        translator_fail(t, "register read as a value at 0x%x holds a descriptor dword on some paths only",
+                        t.inst_offset);
+    else if ((payload & 1) == HEAP_SAMPLERS)
+        translator_fail(t, "sampler descriptor dword read as a value at 0x%x", t.inst_offset);
+    // Lanes outside EXEC may hold anything in a vector register, and the shadow has no bounds: they read
+    // the first record instead (as in register_data).
+    if (vector)
+        raw = x.sel(ti_exec_cond(x), raw, x.k(0));
+    return ti_shadow_dword(x, raw);
+}
+
+IrVal ti_sgpr_data(IrTranslator& x, u32 reg) {
+    Translator& t = x.t;
+    reg &= 127;
+    if (!ti_sgpr_is_mask(x, reg))
+        return ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false);
+    if (!t.in_lane_op)
+        return ti_mask_bits(x, ti_sgpr(x, reg));
+    for (u32 k = 0; k < x.hoisted_count; k++)
+        if (x.hoisted_reg[k] == reg)
+            return x.hoisted_bits[k];
+    translator_fail(t, "lane mask s%u read as data by a vector instruction at 0x%x", reg, t.inst_offset);
+    return x.k(0);
+}
+
+IrVal ti_vgpr_data(IrTranslator& x, u32 reg) {
+    return ti_register_data(x, x.t.tags.vgpr[reg & 255], ti_vgpr(x, reg), true);
+}
+
+static const u32 k_inline_f32[9] = {0x3f000000, 0xbf000000, 0x3f800000, 0xbf800000, 0x40000000,
+                                    0xc0000000, 0x40800000, 0xc0800000, 0x3e22f983};
+static const u32 k_inline_f16[9] = {0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118};
+static const u32 k_inline_f64_hi[9] = {0x3fe00000, 0xbfe00000, 0x3ff00000, 0xbff00000, 0x40000000,
+                                       0xc0000000, 0x40100000, 0xc0100000, 0x3fc45f30};
+
+static IrVal operand_u32(IrTranslator& x, const RdnaOperand& o, OperandType type, u32 part) {
+    switch (o.kind) {
+    case OPND_SGPR:
+        return ti_sgpr_data(x, o.reg + part);
+    case OPND_VGPR:
+        return ti_vgpr_data(x, o.reg + part);
+    case OPND_LITERAL:
+        return x.k(part ? 0u : o.value);
+    case OPND_INLINE: {
+        if (o.reg <= SRC_INT_NEG_MAX) {
+            s32 v = o.reg <= SRC_INT_MAX ? (s32)o.reg - SRC_ZERO : SRC_INT_MAX - (s32)o.reg;
+            if (part)
+                return x.k(v < 0 ? 0xFFFFFFFFu : 0u);
+            return x.k((u32)v);
+        }
+        u32 index = o.reg - SRC_HALF;
+        if (index >= 9) {
+            translator_fail(x.t, "unsupported operand %u", o.reg);
+            return x.k(0);
+        }
+        if (type == TYPE_16)
+            return x.k(part ? 0u : k_inline_f16[index]);
+        if (type == TYPE_64)
+            return x.k(part ? k_inline_f64_hi[index] : (index == 8 ? 0x6dc9c882u : 0u));
+        return x.k(part ? 0u : k_inline_f32[index]);
+    }
+    case OPND_SPECIAL:
+        switch (o.reg) {
+        case SRC_VCC_LO:
+        case SRC_VCC_HI:
+        case SRC_EXEC_LO:
+        case SRC_EXEC_HI:
+        case SRC_M0:
+            return ti_sgpr_data(x, o.reg + part);
+        case SRC_NULL:
+            return x.k(0);
+        case SRC_SCC:
+            return x.bool32(ti_scc(x));
+        case SRC_VCCZ:
+            return x.bool32(x.lnot(ti_mask_nonzero(x, SRC_VCC_LO)));
+        case SRC_EXECZ:
+            return x.bool32(x.lnot(ti_mask_nonzero(x, SRC_EXEC_LO)));
+        default:
+            translator_fail(x.t, "unsupported operand %u", o.reg);
+            return x.k(0);
+        }
+    default:
+        translator_fail(x.t, "missing operand");
+        return x.k(0);
+    }
+}
+
+IrVal ti_src_u32(IrTranslator& x, const RdnaInst& in, u32 i, OperandType type, u32 part) {
+    if (x.t.dpp_active && i == 0 && part == 0)
+        return x.dpp_value;
+    IrVal value = operand_u32(x, in.src[i], type, part);
+    if (in.has_sdwa && i < 2 && in.sdwa.src_sel[i] != SDWA_DWORD) {
+        u32 sel = in.sdwa.src_sel[i];
+        u32 shift = sel <= SDWA_BYTE_3 ? sel * 8 : (sel - SDWA_WORD_0) * 16;
+        u32 width = sel <= SDWA_BYTE_3 ? 8 : 16;
+        if (in.sdwa.src_sext[i])
+            return x.ashri(x.shli(value, 32 - shift - width), 32 - width);
+        return x.band(x.lshri(value, shift), x.k((1u << width) - 1));
+    }
+    return value;
+}
+
+IrVal ti_src_f32(IrTranslator& x, const RdnaInst& in, u32 i) {
+    IrVal v = x.as_f(ti_src_u32(x, in, i));
+    const RdnaOperand& o = in.src[i];
+    if (o.abs)
+        v = x.fabs(v);
+    if (o.neg)
+        v = x.fneg(v);
+    return v;
+}
+
+IrVal ti_raw_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part) {
+    const RdnaOperand& o = in.src[i];
+    if (is_scalar_register(o))
+        return ti_sgpr(x, o.reg + part);
+    return ti_src_u32(x, in, i, TYPE_32, part);
+}
+
+IrVal ti_mask_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part) {
+    Translator& t = x.t;
+    const RdnaOperand& o = in.src[i];
+    if (is_scalar_register(o)) {
+        u32 reg = (o.reg + part) & 127;
+        u32 value;
+        if (sgpr_constant(t.tags, reg, &value) && !ti_sgpr_is_mask(x, reg))
+            return ti_lane_mask(x, x.k(value));
+        if (ti_sgpr_is_mask(x, reg) || sgpr_neutral(t.tags, reg))
+            return ti_sgpr(x, reg);
+        return ti_lane_mask(x, ti_sgpr(x, reg));
+    }
+    if (o.kind == OPND_VGPR) {
+        translator_fail(t, "lane mask from a vector register in %s at 0x%x", rdna_op_name(in.op), in.offset);
+        return x.k(0);
+    }
+    return ti_lane_mask(x, ti_src_u32(x, in, i, TYPE_32, part));
+}
+
+IrVal ti_float_result(IrTranslator& x, const RdnaInst& in, IrVal value) {
+    static const f32 k_omod[4] = {1.0f, 2.0f, 4.0f, 0.5f};
+    IrVal v = value;
+    if (in.omod)
+        v = x.fmul(v, x.kf(k_omod[in.omod & 3]));
+    if (in.clamp)
+        v = x.saturate(v);
+    return x.as_u(v);
+}
+
+// --- writes ------------------------------------------------------------------------------------------
+
+void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
+    Translator& t = x.t;
+    IrVar var = x.vgpr_var[reg & 255][t.lanes == 2 ? t.half & 1 : 0];
+    IrVal old = ir_var_read(x.m, var);
+    const RdnaOperand& d = in.dst[0];
+    u32 at = (reg - d.reg) & 255;
+    bool in_destination = d.kind == OPND_VGPR && at < (d.count ? d.count : 1u);
+    if (in_destination && at < 32)
+        t.lane_written |= 1u << at;
+    if (in.has_sdwa && in.sdwa.dst_sel != SDWA_DWORD) {
+        u32 sel = in.sdwa.dst_sel;
+        u32 shift = sel <= SDWA_BYTE_3 ? sel * 8 : (sel - SDWA_WORD_0) * 16;
+        u32 width = sel <= SDWA_BYTE_3 ? 8 : 16;
+        u32 field = ((1u << width) - 1) << shift;
+        IrVal bits = x.band(x.shli(value, shift), x.k(field));
+        if (in.sdwa.dst_unused == 2) { // preserve the other bits
+            value = x.bor(x.band(old, x.k(~field)), bits);
+            if (lane_write_replaces(t, in))
+                t.lane_check_failed = true;
+        } else {
+            value = bits;
+        }
+    }
+    if (value == old)
+        return; // a move onto itself
+    if (t.write_all_lanes) {
+        // The lanes outside EXEC are never read again (see translate_lanes.cpp): write them all, so
+        // that the old value dies here. Only the destination the analysis knows may be written so.
+        if (!in_destination || t.dpp_has_mask)
+            t.lane_check_failed = true;
+        write_var(x, var, value);
+        return;
+    }
+    if (x.guard_join != IR_NO_BLOCK) {
+        write_var(x, var, value); // only the guarded lanes run here
+        return;
+    }
+    IrVal cond = ti_exec_cond(x);
+    if (t.dpp_has_mask)
+        cond = x.land(cond, x.dpp_enable);
+    write_var(x, var, x.sel(cond, value, old));
+}
+
+void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal value) {
+    Translator& t = x.t;
+    if (dst.kind == OPND_SPECIAL && dst.reg == SRC_NULL)
+        return;
+    if (dst.kind != OPND_SGPR && dst.kind != OPND_SPECIAL) {
+        translator_fail(t, "bad scalar destination");
+        return;
+    }
+    u32 reg = (dst.reg + part) & 127;
+    if (t.exec_bits && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI))
+        value = ti_lane_mask(x, value);
+    write_var(x, x.sgpr_var[reg], value);
+}
+
+bool ti_scc_needed(const IrTranslator& x) {
+    return x.scc_live;
+}
+
+void ti_set_scc(IrTranslator& x, IrVal cond) {
+    if (x.scc_live)
+        write_var(x, x.scc_var, cond);
+}
+
+IrVal ti_scc(IrTranslator& x) {
+    return ir_var_read(x.m, x.scc_var);
+}
+
+// --- guards ------------------------------------------------------------------------------------------
+
+void ti_begin_guard(IrTranslator& x, IrVal cond) {
+    if (x.guard_join != IR_NO_BLOCK) {
+        translator_fail(x.t, "IR: nested guard at 0x%x", x.t.inst_offset);
+        return;
+    }
+    IrBlock body = ir_block(x.m);
+    IrBlock join = ir_block(x.m);
+    ir_cbr(x.m, cond, body, join);
+    ir_seal(x.m, body);
+    ir_set_block(x.m, body);
+    x.guard_join = join;
+}
+
+void ti_end_guard(IrTranslator& x) {
+    if (x.guard_join == IR_NO_BLOCK)
+        return;
+    IrBlock join = x.guard_join;
+    ir_br(x.m, join);
+    ir_seal(x.m, join);
+    ir_set_block(x.m, join);
+    x.guard_join = IR_NO_BLOCK;
+}
+
+// --- resources ---------------------------------------------------------------------------------------
+
+static IrVal annotate(IrTranslator& x, IrVal handle, const DxilResource& r) {
+    u32 words[2];
+    dxil_resource_property_words(r, words);
+    return x.dx(DXOP_AnnotateHandle, IR_VOID, handle, ir_const_struct(x.m, IR_RESPROPS, words, 2));
+}
+
+// A handle to a root-bound resource (createHandleFromBinding of a range of one), annotated.
+static IrVal binding_handle(IrTranslator& x, const DxilResource& r) {
+    u32 fields[4] = {r.lower_bound, r.lower_bound, r.space, r.resource_class};
+    IrVal bind = ir_const_struct(x.m, IR_RESBIND, fields, 4);
+    IrVal handle = x.dx(DXOP_CreateHandleFromBinding, IR_VOID, bind, x.k(r.lower_bound), x.kbool(false));
+    return annotate(x, handle, r);
+}
+
+static DxilResource user_data_resource(const Translator& t) {
+    DxilResource r = {};
+    r.resource_class = DXIL_CLASS_CBV;
+    r.kind = DXIL_KIND_CBUFFER;
+    r.space = 100;
+    r.count = 1;
+    r.size = (t.info->user_sgprs + 3) / 4 * 16;
+    return r;
+}
+
+static DxilResource shadow_resource() {
+    DxilResource r = {};
+    r.resource_class = DXIL_CLASS_SRV;
+    r.kind = DXIL_KIND_RAW_BUFFER;
+    r.space = SHADER_DESCRIPTOR_SHADOW_SPACE;
+    r.count = 1;
+    return r;
+}
+
+static DxilResource root_resource(const Translator& t, u32 parameter) {
+    const UserDataParameter& p = t.info->parameters[parameter];
+    DxilResource r = {};
+    r.resource_class = p.kind == USER_DATA_ROOT_UAV ? DXIL_CLASS_UAV : DXIL_CLASS_SRV;
+    r.kind = DXIL_KIND_RAW_BUFFER;
+    r.space = 100;
+    r.lower_bound = p.root_register;
+    r.count = 1;
+    return r;
+}
+
+static DxilResource sampler_resource(u32 index, bool comparison) {
+    DxilResource r = {};
+    r.resource_class = DXIL_CLASS_SAMPLER;
+    r.kind = DXIL_KIND_SAMPLER;
+    r.comparison = comparison;
+    r.space = SHADER_INLINE_SAMPLER_SPACE;
+    r.lower_bound = index;
+    r.count = 1;
+    return r;
+}
+
+IrVal ti_user_data(IrTranslator& x, u32 slot) {
+    IrVal handle = binding_handle(x, user_data_resource(x.t));
+    IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(slot / 4));
+    return ir_extract(x.m, row, slot % 4);
+}
+
+IrVal ti_raw_load(IrTranslator& x, IrVal handle, IrVal offset, u32 mask) {
+    IrVal args[5] = {handle, offset, ir_undef(x.m, IR_I32), x.k(mask), x.k(4)};
+    return ir_dxop(x.m, DXOP_RawBufferLoad, IR_I32, args, 5);
+}
+
+void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal values[4], u32 mask) {
+    IrVal undef = ir_undef(x.m, IR_I32);
+    IrVal args[9] = {handle, offset, undef, undef, undef, undef, undef, x.k(mask), x.k(4)};
+    for (u32 i = 0; i < 4; i++)
+        if (mask & (1u << i))
+            args[3 + i] = values[i];
+    ir_dxop(x.m, DXOP_RawBufferStore, IR_I32, args, 9);
+}
+
+IrVal ti_shadow_at(IrTranslator& x, IrVal address) {
+    // The dword at heap byte address a comes after the kinds of the a / 32 slots before it (shadow_at).
+    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36,
+                  "the shifts below assume 32-byte descriptors and a dword of kind after each");
+    return x.add(address, x.shli(x.lshri(address, 5u), 2u));
+}
+
+IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
+    x.uses_shadow = true;
+    return ir_extract(x.m, ti_raw_load(x, binding_handle(x, shadow_resource()), offset, 1), 0);
+}
+
+IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
+    return ti_shadow_raw(x, ti_shadow_at(x, address));
+}
+
+IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask) {
+    x.uses_shadow = true;
+    return ti_raw_load(x, binding_handle(x, shadow_resource()), ti_shadow_at(x, address), mask);
+}
+
+IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
+    x.t.root_used |= 1ull << parameter;
+    return binding_handle(x, root_resource(x.t, parameter));
+}
+
+IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform) {
+    IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(false), x.kbool(nonuniform));
+    return annotate(x, handle, shape);
+}
+
+IrVal ti_heap_sampler(IrTranslator& x, IrVal index, bool comparison, bool nonuniform) {
+    IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(true), x.kbool(nonuniform));
+    return annotate(x, handle, sampler_resource(0, comparison));
+}
+
+IrVal ti_inline_sampler(IrTranslator& x, u32 index, bool comparison) {
+    x.inline_samplers_used |= 1u << index;
+    return binding_handle(x, sampler_resource(index, comparison));
+}
+
+// --- SCC liveness ------------------------------------------------------------------------------------
+
+// Instructions whose emitters always write SCC (see translate_ir_alu.cpp and emit_scalar_op): where SCC is
+// written again before being read, the value an instruction leaves there is dead.
+static bool always_writes_scc(const RdnaInst& in) {
+    if (in.enc == ENC_SOPC)
+        return true;
+    if (in.op >= OP_S_CMPK_EQ_I32 && in.op <= OP_S_CMPK_LE_U32)
+        return true;
+    if ((in.op >= OP_S_AND_B32 && in.op <= OP_S_XNOR_B64) ||
+        (in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_XNOR_SAVEEXEC_B64) ||
+        (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32) ||
+        (in.op >= OP_S_ANDN1_SAVEEXEC_B64 && in.op <= OP_S_ANDN2_WREXEC_B64))
+        return true;
+    switch (in.op) {
+    case OP_S_NOT_B32:
+    case OP_S_NOT_B64:
+    case OP_S_WQM_B32:
+    case OP_S_WQM_B64:
+    case OP_S_ADD_U32:
+    case OP_S_SUB_U32:
+    case OP_S_ADDC_U32:
+    case OP_S_SUBB_U32:
+    case OP_S_ADD_I32:
+    case OP_S_SUB_I32:
+    case OP_S_ADDK_I32:
+    case OP_S_MIN_I32:
+    case OP_S_MAX_I32:
+    case OP_S_MIN_U32:
+    case OP_S_MAX_U32:
+    case OP_S_ABSDIFF_I32:
+    case OP_S_LSHL_B32:
+    case OP_S_LSHR_B32:
+    case OP_S_ASHR_I32:
+    case OP_S_LSHL1_ADD_U32:
+    case OP_S_LSHL2_ADD_U32:
+    case OP_S_LSHL3_ADD_U32:
+    case OP_S_LSHL4_ADD_U32:
+    case OP_S_BFE_U32:
+    case OP_S_BFE_I32:
+    case OP_S_ABS_I32:
+    case OP_S_BCNT0_I32_B32:
+    case OP_S_BCNT0_I32_B64:
+    case OP_S_BCNT1_I32_B32:
+    case OP_S_BCNT1_I32_B64:
+    case OP_S_LSHL_B64:
+    case OP_S_LSHR_B64:
+    case OP_S_ASHR_I64:
+    case OP_S_BFE_U64:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool reads_scc(const RdnaInst& in) {
+    switch (in.op) {
+    case OP_S_CBRANCH_SCC0:
+    case OP_S_CBRANCH_SCC1:
+    case OP_S_CMOV_B32:
+    case OP_S_CMOV_B64:
+    case OP_S_CMOVK_I32:
+    case OP_S_CSELECT_B32:
+    case OP_S_CSELECT_B64:
+    case OP_S_ADDC_U32:
+    case OP_S_SUBB_U32:
+        return true;
+    default:
+        break;
+    }
+    for (u32 i = 0; i < in.num_src; i++)
+        if (in.src[i].kind == OPND_SPECIAL && in.src[i].reg == SRC_SCC)
+            return true;
+    return false;
+}
+
+// Backward liveness of SCC over the block graph: scc_live_after[i] for every instruction.
+static bool analyze_scc(IrTranslator& x) {
+    const Program& p = x.t.program;
+    x.scc_live_after = (u8*)calloc(p.count + 1, 1);
+    u8* live_in = (u8*)calloc(p.block_count + 1, 1);
+    if (!x.scc_live_after || !live_in) {
+        free(live_in);
+        return false;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 b = p.block_count; b-- > 0;) {
+            const Block& blk = p.blocks[b];
+            bool live = false;
+            for (u32 k = 0; k < 2; k++)
+                if (blk.next[k] >= 0)
+                    live = live || live_in[blk.next[k]];
+            for (u32 i = blk.end; i-- > blk.first;) {
+                x.scc_live_after[i] = live;
+                if (always_writes_scc(p.insts[i]))
+                    live = false;
+                if (reads_scc(p.insts[i]))
+                    live = true;
+            }
+            if (live != (live_in[b] != 0)) {
+                live_in[b] = live;
+                changed = true;
+            }
+        }
+    }
+    free(live_in);
+    return true;
+}
+
+// --- instructions ------------------------------------------------------------------------------------
+
+bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    switch (in.enc) {
+    case ENC_SOPP:
+        switch (in.op) {
+        case OP_S_NOP:
+        case OP_S_WAITCNT:
+        case OP_S_INST_PREFETCH:
+        case OP_S_CLAUSE:
+        case OP_S_SETPRIO:
+        case OP_S_SLEEP:
+        case OP_S_WAITCNT_DEPCTR:
+        case OP_S_ICACHE_INV:
+        case OP_S_TTRACEDATA:
+        case OP_S_TTRACEDATA_IMM:
+        case OP_S_ROUND_MODE:
+        case OP_S_DENORM_MODE:
+        case OP_S_INCPERFLEVEL:
+        case OP_S_DECPERFLEVEL:
+            return true; // scheduling, waits and modes: nothing to do on the desktop
+        case OP_S_BARRIER:
+            // GroupMemoryBarrierWithGroupSync: sync the group, fence groupshared memory.
+            x.dx(DXOP_Barrier, IR_VOID, x.k(9));
+            return true;
+        case OP_S_SENDMSG:
+            translator_fail(t, "s_sendmsg 0x%x", in.simm16 & 0xFFFF);
+            return false;
+        default:
+            break; // branches and ends are handled with the blocks
+        }
+        if (in.op == OP_S_ENDPGM || in.op == OP_S_BRANCH ||
+            (in.op >= OP_S_CBRANCH_SCC0 && in.op <= OP_S_CBRANCH_EXECNZ))
+            return true;
+        translator_fail(t, "unsupported %s", rdna_op_name(in.op));
+        return false;
+    case ENC_SOPK:
+        if (in.op >= OP_S_WAITCNT_VSCNT && in.op <= OP_S_WAITCNT_LGKMCNT)
+            return true;
+        return ti_emit_alu(x, in);
+    case ENC_VINTRP:
+        translator_fail(t, "interpolation outside a pixel shader");
+        return false;
+    case ENC_VOP3:
+        if (in.op == OP_V_INTERP_P1LL_F16 || in.op == OP_V_INTERP_P1LV_F16 || in.op == OP_V_INTERP_P2_F16) {
+            translator_fail(t, "interpolation outside a pixel shader");
+            return false;
+        }
+        return ti_emit_alu(x, in);
+    case ENC_EXP:
+        translator_fail(t, "export from a compute shader");
+        return false;
+    case ENC_SMEM:
+    case ENC_MUBUF:
+    case ENC_MTBUF:
+    case ENC_MIMG:
+    case ENC_DS:
+    case ENC_FLAT:
+    case ENC_GLOBAL:
+        return ti_emit_memory(x, in);
+    default:
+        return ti_emit_alu(x, in);
+    }
+}
+
+// Masks a vector instruction reads as data, as bits: ballots before the halves (hoist_mask_reads), so that
+// the second half reads what the first one did.
+static void hoist_mask_reads(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    x.hoisted_count = 0;
+    if (!is_valu(in))
+        return;
+    for (u32 j = 0; j < in.num_src && !t.failed; j++) {
+        const RdnaOperand& o = in.src[j];
+        if (!is_scalar_register(o) || mask_position(in, j))
+            continue;
+        for (u32 k = 0; k < (o.count ? o.count : 1u); k++) {
+            u32 reg = (o.reg + k) & 127;
+            bool mask = ti_sgpr_is_mask(x, reg);
+            // Two lanes per thread: the first half's mask result would be read by the second half.
+            if (t.lanes == 2 && !mask && writes_sgpr(in, reg)) {
+                translator_fail(t, "%s at 0x%x reads s%u, which its lane mask result writes",
+                                rdna_op_name(in.op), in.offset, reg);
+                return;
+            }
+            bool known = false;
+            for (u32 h = 0; h < x.hoisted_count; h++)
+                known = known || x.hoisted_reg[h] == reg;
+            if (!mask || known)
+                continue;
+            if (x.hoisted_count == TI_MAX_HOISTED) {
+                translator_fail(t, "too many lane masks read as data at 0x%x", in.offset);
+                return;
+            }
+            x.hoisted_reg[x.hoisted_count] = (u8)reg;
+            x.hoisted_bits[x.hoisted_count++] = ti_mask_bits(x, ti_sgpr(x, reg));
+        }
+    }
+}
+
+// A per-lane instruction with exact lanes: once per half.
+static void emit_lanes(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    hoist_mask_reads(x, in);
+    t.in_lane_op = true;
+    for (u32 h = 0; h < t.lanes && !t.failed; h++) {
+        t.half = (u8)h;
+        ti_emit_instruction(x, in);
+    }
+    t.in_lane_op = false;
+    t.half = 0;
+    x.hoisted_count = 0;
+}
+
+void ti_emit_one(IrTranslator& x, u32 i) {
+    Translator& t = x.t;
+    const RdnaInst& in = t.program.insts[i];
+    t.inst_offset = in.offset;
+    t.copying = copies_tags(t, t.tags, in, i);
+    t.write_all_lanes = t.lane_write[i] != 0;
+    t.lane_written = 0;
+    x.scc_live = x.scc_live_after[i] != 0;
+    if (whole_wave(t, in))
+        ti_emit_instruction(x, in);
+    else
+        emit_lanes(x, in);
+    t.write_all_lanes = false;
+    if (x.guard_join != IR_NO_BLOCK) {
+        translator_fail(t, "IR: %s at 0x%x left a guard open", rdna_op_name(in.op), in.offset);
+        return;
+    }
+    if (!lane_write_complete(t, in, t.lane_written))
+        t.lane_check_failed = true;
+    tags_transfer(t, t.tags, in, i);
+}
+
+// A block's instructions (emit_block); t.tags ends as the state where it ends.
+static void emit_block_body(IrTranslator& x, u32 b) {
+    Translator& t = x.t;
+    const Block& blk = t.program.blocks[b];
+    t.tags = t.block_entry[b];
+    for (u32 i = blk.first; i < blk.end && !t.failed;) {
+        // Reads whose view a descriptor's kind decides go in runs under one branch on it.
+        if (!ti_emit_view_region(x, i, blk.end, &i))
+            ti_emit_one(x, i++);
+    }
+}
+
+// --- control flow ------------------------------------------------------------------------------------
+
+// Join conversions on the edge to block `next` (emit_join_conversions), with t.tags the state where the
+// current block ends; with `emitting` false, only whether there are any.
+static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
+    Translator& t = x.t;
+    if (next < 0)
+        return false;
+    const TagState& entry = t.block_entry[next];
+    bool any = false;
+    for (u32 r = 0; r < 128; r++) {
+        if (!sgpr_live_in(t, (u32)next, r))
+            continue;
+        if (join_converts(t.tags.sgpr[r]) && !heap_loaded(entry.sgpr[r])) {
+            any = true;
+            if (emitting)
+                write_var(x, x.sgpr_var[r], ti_shadow_dword(x, ti_sgpr(x, r)));
+        } else if (r != SRC_EXEC_LO && r != SRC_EXEC_HI && edge_converts(t, t.tags.sgpr[r], entry.sgpr[r])) {
+            any = true;
+            if (emitting)
+                write_var(x, x.sgpr_var[r], ti_mask_bits(x, ti_sgpr(x, r)));
+        }
+    }
+    for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
+        for (u32 lane = 0; lane < 64; lane++) {
+            if (!(t.spill_lanes[slot] & (1ull << lane)))
+                continue;
+            Tag out = t.tags.spill_tag[slot][lane], in = entry.spill_tag[slot][lane];
+            if (join_converts(out) && !heap_loaded(in)) {
+                any = true;
+                if (emitting)
+                    write_var(x, x.spill_var[slot][lane], ti_shadow_dword(x, ti_spill(x, slot, lane)));
+            } else if (edge_converts(t, out, in)) {
+                any = true;
+                if (emitting)
+                    write_var(x, x.spill_var[slot][lane], ti_mask_bits(x, ti_spill(x, slot, lane)));
+            }
+        }
+    return any;
+}
+
+static IrBlock exit_block(IrTranslator& x) {
+    if (x.exit_block == IR_NO_BLOCK) {
+        IrBlock current = ir_current_block(x.m);
+        x.exit_block = ir_block(x.m);
+        ir_set_block(x.m, x.exit_block);
+        ir_ret(x.m);
+        ir_set_block(x.m, current);
+    }
+    return x.exit_block;
+}
+
+// The condition (i1) under which the jump ending a block is taken (branch_condition).
+static IrVal branch_taken(IrTranslator& x, const RdnaInst& in) {
+    switch (in.op) {
+    case OP_S_CBRANCH_SCC0:
+        return x.lnot(ti_scc(x));
+    case OP_S_CBRANCH_SCC1:
+        return ti_scc(x);
+    case OP_S_CBRANCH_VCCZ:
+        return x.lnot(ti_mask_nonzero(x, SRC_VCC_LO));
+    case OP_S_CBRANCH_VCCNZ:
+        return ti_mask_nonzero(x, SRC_VCC_LO);
+    case OP_S_CBRANCH_EXECZ:
+        return x.lnot(ti_mask_nonzero(x, SRC_EXEC_LO));
+    case OP_S_CBRANCH_EXECNZ:
+        return ti_mask_nonzero(x, SRC_EXEC_LO);
+    default:
+        return x.kbool(true);
+    }
+}
+
+// An edge emitted: its target is sealed once every edge into it is.
+static void edge_done(IrTranslator& x, s32 next) {
+    if (next < 0)
+        return;
+    if (++x.edges_emitted[next] == x.edges_expected[next])
+        ir_seal(x.m, x.block_ir[next]);
+}
+
+// Where an arm of a conditional jump goes: the target, or an edge block converting registers first.
+// Edge blocks are filled after the jump (they need their predecessor's edge to read variables).
+static IrBlock arm_target(IrTranslator& x, s32 next, IrBlock* edge) {
+    *edge = IR_NO_BLOCK;
+    if (next < 0)
+        return exit_block(x);
+    if (!join_conversions(x, next, false))
+        return x.block_ir[next];
+    *edge = ir_block(x.m);
+    return *edge;
+}
+
+static void fill_edge(IrTranslator& x, IrBlock edge, s32 next) {
+    if (edge == IR_NO_BLOCK)
+        return;
+    ir_seal(x.m, edge);
+    ir_set_block(x.m, edge);
+    join_conversions(x, next, true);
+    ir_br(x.m, x.block_ir[next]);
+}
+
+// Where block b goes, after its instructions (t.tags: the state at its end).
+static void emit_jump(IrTranslator& x, u32 b) {
+    const Program& p = x.t.program;
+    const Block& blk = p.blocks[b];
+    const RdnaInst& last = p.insts[blk.end - 1];
+    s32 taken = blk.next[0], other = blk.next[1];
+    bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ && taken != other;
+    if (!conditional) {
+        if (taken < 0) {
+            ir_ret(x.m);
+            return;
+        }
+        join_conversions(x, taken, true);
+        ir_br(x.m, x.block_ir[taken]);
+        edge_done(x, taken);
+        return;
+    }
+    // A conditional jump at the program's last instruction falls through to the end (other < 0).
+    IrVal cond = branch_taken(x, last);
+    IrBlock edges[2];
+    IrBlock if_true = arm_target(x, taken, &edges[0]);
+    IrBlock if_false = arm_target(x, other, &edges[1]);
+    ir_cbr(x.m, cond, if_true, if_false);
+    fill_edge(x, edges[0], taken);
+    fill_edge(x, edges[1], other);
+    edge_done(x, taken);
+    edge_done(x, other);
+}
+
+// --- the prologue ------------------------------------------------------------------------------------
+
+// Whether the program touches LDS (emit_lds sets t.uses_lds the same way): any DS instruction but
+// ds_bpermute_b32, which uses the LDS hardware but not the group's memory.
+static bool program_uses_lds(const Translator& t) {
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
+            if (p.insts[i].enc == ENC_DS && p.insts[i].op != OP_DS_BPERMUTE_B32 && !p.insts[i].mem.gds)
+                return true;
+    }
+    return false;
+}
+
+// Whether anything reads the console thread IDs: the thread ID VGPRs, or EXEC where a group's last console
+// wave is partial. Where nothing does, the waves need no numbering (the HLSL numbers them all the same; the
+// result is the same).
+static bool thread_ids_read(const Translator& t) {
+    if (t.wave_threads % (t.lanes * 32u) != 0)
+        return true;
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            if (picks_registers_at_run_time(p.insts[i].op))
+                return true;
+            u8 regs[256] = {};
+            vector_registers_read(p.insts[i], regs);
+            for (u32 r = 0; r < t.info->thread_id_count && r < 3; r++)
+                if (regs[r])
+                    return true;
+        }
+    }
+    return false;
+}
+
+// The console thread ID VGPR of `axis` for the half's lane, from the flat index (thread_id).
+static IrVal thread_id(IrTranslator& x, u32 axis, u32 half) {
+    const ShaderInfo& info = *x.t.info;
+    u32 tx = info.threads[0] ? info.threads[0] : 1u;
+    u32 ty = info.threads[1] ? info.threads[1] : 1u;
+    u32 tz = info.threads[2] ? info.threads[2] : 1u;
+    IrVal c = x.thread[half];
+    if (axis == 0)
+        return ty * tz == 1 ? c : x.urem(c, x.k(tx));
+    if (axis == 1)
+        return ty == 1 ? x.k(0) : tz == 1 ? x.udiv(c, x.k(tx)) : x.urem(x.udiv(c, x.k(tx)), x.k(ty));
+    return tz == 1 ? x.k(0) : x.udiv(c, x.k(tx * ty));
+}
+
+// Compute with exact lanes (write_compute_head and the register declarations): desktop groups of whole
+// desktop waves of 32, one console wave each, numbered from a counter in groupshared memory; then every
+// register's starting value.
+static void emit_prologue(IrTranslator& x) {
+    Translator& t = x.t;
+    const ShaderInfo& info = *t.info;
+    IrModule* m = x.m;
+    // User SGPRs from the root constants, the group's IDs after them, the rest 0.
+    for (u32 r = 0; r < 128; r++)
+        write_var(x, x.sgpr_var[r], r < info.user_sgprs ? ti_user_data(x, r) : x.k(0));
+    u32 at = info.user_sgprs;
+    for (u32 axis = 0; axis < 3; axis++)
+        if (info.group_id_mask & (1u << axis))
+            write_var(x, x.sgpr_var[at++ & 127], x.dx(DXOP_GroupId, IR_I32, x.k(axis)));
+
+    x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    u32 lds_bytes = program_lds_bytes(t);
+    if (lds_bytes)
+        x.lds = ir_array(m, IR_ARRAY_GROUPSHARED, lds_bytes / 4);
+    IrVal wave_index = x.k(0);
+    if (t.group_waves > 1 && thread_ids_read(t)) {
+        // Without room for the counter next to the program's LDS, its first dword holds it at the start:
+        // console LDS starts undefined.
+        bool borrow = lds_bytes + 4 > DESKTOP_MAX_LDS_BYTES;
+        IrArray counter = borrow ? x.lds : ir_array(m, IR_ARRAY_GROUPSHARED, 1);
+        IrVal gi = ir_dxop(m, DXOP_FlattenedThreadIdInGroup, IR_VOID, nullptr, 0);
+        ti_begin_guard(x, x.eq(gi, x.k(0)));
+        ir_store(m, counter, x.k(0), x.k(0));
+        ti_end_guard(x);
+        x.dx(DXOP_Barrier, IR_VOID, x.k(9));
+        IrVar first = ir_var(m, IR_I32);
+        write_var(x, first, x.k(0));
+        ti_begin_guard(x, ir_dxop(m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0));
+        write_var(x, first, ir_atomic(m, IR_ATOMIC_ADD, counter, x.k(0), x.k(1)));
+        ti_end_guard(x);
+        wave_index = x.dx(DXOP_WaveReadLaneFirst, IR_I32, ir_var_read(m, first));
+        if (borrow)
+            x.dx(DXOP_Barrier, IR_VOID, x.k(9));
+    }
+    x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * 32u)), x.lane);
+    x.thread[1] = x.add(x.thread[0], x.k(32));
+
+    // EXEC starts with the lanes that run: a group that doesn't fill its last console wave has its last
+    // lanes off.
+    bool partial = t.wave_threads % (t.lanes * 32u) != 0;
+    for (u32 h = 0; h < 2; h++) {
+        IrVal exec = x.k(0xFFFFFFFFu);
+        if (partial)
+            exec = x.mask_of(x.icmp(IR_ICMP_ULT, x.thread[t.lanes == 2 ? h : 0], x.k(t.wave_threads)));
+        write_var(x, x.sgpr_var[SRC_EXEC_LO + h], exec);
+    }
+    write_var(x, x.scc_var, x.kbool(false));
+    for (u32 r = 0; r < 256; r++)
+        for (u32 h = 0; h < t.lanes; h++)
+            write_var(x, x.vgpr_var[r][h], r < info.thread_id_count ? thread_id(x, r, h) : x.k(0));
+    for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
+        for (u32 lane = 0; lane < 64; lane++)
+            if (t.spill_lanes[slot] & (1ull << lane))
+                write_var(x, x.spill_var[slot][lane], x.k(0));
+    if (!x.stub_memory)
+        ti_memory_prologue(x);
+}
+
+// --- the module's description ------------------------------------------------------------------------
+
+static bool is_wave_op(u32 opcode) {
+    return (opcode >= DXOP_WaveIsFirstLane && opcode <= DXOP_QuadOp) || opcode == DXOP_WaveAllBitCount ||
+           opcode == DXOP_WavePrefixBitCount || opcode == DXOP_WaveMatch ||
+           opcode == DXOP_WaveMultiPrefixOp || opcode == DXOP_WaveMultiPrefixBitCount ||
+           opcode == DXOP_QuadVote;
+}
+
+// What module_flags needs to know about a handle value (a byte per value).
+enum : u8 {
+    HANDLE_FROM_HEAP = 1, // createHandleFromHeap, or annotated from one
+    HANDLE_UAV = 2,       // annotated as an unordered access view
+    HANDLE_TYPED = 4,     // annotated as a typed buffer or a texture
+};
+
+// Handles by value: what each annotateHandle says about its resource (two sweeps: block order needn't put
+// a handle's creation before its annotation). Null if out of memory.
+static u8* handle_kinds(const IrModule* m) {
+    u8* kinds = (u8*)calloc(ir_value_count(m) + 1, 1);
+    if (!kinds)
+        return nullptr;
+    for (u32 sweep = 0; sweep < 2; sweep++)
+        for (u32 b = 0; b < ir_block_count(m); b++) {
+            u32 n = ir_inst_count(m, b);
+            for (u32 i = 0; i < n; i++) {
+                IrInstView in = ir_inst(m, b, i);
+                if (in.opcode != IR_OP_DXOP)
+                    continue;
+                if (sweep == 0 && in.aux == DXOP_CreateHandleFromHeap) {
+                    kinds[in.value] = HANDLE_FROM_HEAP;
+                } else if (sweep == 1 && in.aux == DXOP_AnnotateHandle) {
+                    // args: opcode, handle, properties (see dxil_resource_property_words).
+                    u32 props[2] = {};
+                    ir_const_fields(m, in.args[2], props, 2);
+                    u32 kind = props[0] & 0xFF;
+                    u8 k = kinds[in.args[1]] & HANDLE_FROM_HEAP;
+                    if (props[0] & (1u << 12))
+                        k |= HANDLE_UAV;
+                    if ((kind >= DXIL_KIND_TEXTURE1D && kind <= DXIL_KIND_TYPED_BUFFER) ||
+                        kind == DXIL_KIND_TBUFFER)
+                        k |= HANDLE_TYPED;
+                    kinds[in.value] = k;
+                }
+            }
+        }
+    return kinds;
+}
+
+// The shader flags the module needs, from what it uses (the validator recomputes them, so they must be
+// exact), and whether it still reads user data after ir_optimize; false if out of memory. Families that
+// add operations needing other flags extend this.
+static bool module_flags(const IrModule* m, bool raw_buffers, u64* out, bool* reads_user_data) {
+    u64 flags = raw_buffers ? DXIL_FLAG_RAW_STRUCTURED_BUFFERS : 0;
+    *reads_user_data = false;
+    u8* kinds = handle_kinds(m);
+    if (!kinds)
+        return false;
+    for (u32 b = 0; b < ir_block_count(m); b++) {
+        u32 n = ir_inst_count(m, b);
+        for (u32 i = 0; i < n; i++) {
+            IrInstView in = ir_inst(m, b, i);
+            if (in.type == IR_I64)
+                flags |= DXIL_FLAG_INT64;
+            for (u32 a = 0; a < in.arg_count; a++)
+                if (ir_type(m, in.args[a]) == IR_I64)
+                    flags |= DXIL_FLAG_INT64;
+            if (in.opcode != IR_OP_DXOP)
+                continue;
+            // args[0] is the opcode; resource operations take their handle in args[1].
+            switch (in.aux) {
+            case DXOP_CBufferLoadLegacy:
+                *reads_user_data = true; // the only constant buffer
+                break;
+            case DXOP_RawBufferLoad:
+            case DXOP_RawBufferStore:
+                flags |= DXIL_FLAG_RAW_STRUCTURED_BUFFERS;
+                break;
+            case DXOP_CreateHandleFromHeap: {
+                u64 sampler = 0;
+                ir_const_value(m, in.args[2], &sampler);
+                flags |= sampler ? DXIL_FLAG_SAMPLER_HEAP : DXIL_FLAG_RESOURCE_HEAP;
+                break;
+            }
+            case DXOP_TextureLoad:
+            case DXOP_BufferLoad:
+                // Typed views of four components read through unordered access views.
+                if ((kinds[in.args[1]] & (HANDLE_UAV | HANDLE_TYPED)) == (HANDLE_UAV | HANDLE_TYPED))
+                    flags |= DXIL_FLAG_TYPED_UAV_LOAD_FORMATS;
+                break;
+            case DXOP_AtomicBinOp:
+            case DXOP_AtomicCompareExchange:
+                if (in.overload == IR_I64) {
+                    if (kinds[in.args[1]] & HANDLE_TYPED)
+                        flags |= DXIL_FLAG_ATOMIC64_TYPED;
+                    if (kinds[in.args[1]] & HANDLE_FROM_HEAP)
+                        flags |= DXIL_FLAG_ATOMIC64_HEAP;
+                }
+                break;
+            default:
+                if (is_wave_op(in.aux))
+                    flags |= DXIL_FLAG_WAVE_OPS;
+                break;
+            }
+        }
+    }
+    free(kinds);
+    *out = flags;
+    return true;
+}
+
+static u32 count_insts(const IrModule* m) {
+    u32 n = 0;
+    for (u32 b = 0; b < ir_block_count(m); b++)
+        n += ir_inst_count(m, b);
+    return n;
+}
+
+static bool describe(IrTranslator& x) {
+    const Translator& t = x.t;
+    IrShaderDesc& d = *x.desc;
+    u32 n = 0;
+    bool raw = x.uses_shadow || t.root_used != 0;
+    // The prologue reads every user SGPR: the buffer is declared only if a read survives ir_optimize.
+    bool reads_user_data = false;
+    u64 flags = 0;
+    if (!module_flags(x.m, raw, &flags, &reads_user_data))
+        return false;
+    if (reads_user_data && t.info->user_sgprs)
+        d.resources[n++] = user_data_resource(t);
+    if (x.uses_shadow) {
+        d.resources[n++] = shadow_resource();
+    }
+    for (u32 i = 0; i < t.info->parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++)
+        if (t.root_used & (1ull << i))
+            d.resources[n++] = root_resource(t, i);
+    for (u32 i = 0; i < SHADER_MAX_INLINE_SAMPLERS; i++)
+        if (x.inline_samplers_used & (1u << i))
+            d.resources[n++] = sampler_resource(i, (t.sampler_compare >> i) & 1);
+    DxilShaderDesc& s = d.desc;
+    s.kind = DXIL_SHADER_COMPUTE;
+    s.sm_minor = 6;
+    s.flags = flags;
+    s.numthreads[0] = t.group_waves * 32;
+    s.numthreads[1] = s.numthreads[2] = 1;
+    s.wave_size = 32;
+    s.resources = d.resources;
+    s.resource_count = n;
+    return true;
+}
+
+// --- driver ------------------------------------------------------------------------------------------
+
+// Prologue, blocks in reverse postorder, jumps. False on failure (t.failed or an allocation).
+static bool build(IrTranslator& x) {
+    Translator& t = x.t;
+    const Program& p = t.program;
+    IrModule* m = x.m;
+    u32* rpo = (u32*)malloc(sizeof(u32) * (p.block_count + 1));
+    x.block_ir = (IrBlock*)malloc(sizeof(IrBlock) * (p.block_count + 1));
+    x.edges_expected = (u32*)calloc(p.block_count + 1, sizeof(u32));
+    x.edges_emitted = (u32*)calloc(p.block_count + 1, sizeof(u32));
+    if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !analyze_scc(x)) {
+        free(rpo);
+        translator_fail(t, "out of memory");
+        return false;
+    }
+    u32 reached = 0;
+    const char* why = flow_block_order(t, rpo, &reached);
+    if (why) {
+        free(rpo);
+        translator_fail(t, "IR: control flow with %s", why);
+        return false;
+    }
+    t.uses_lds = program_uses_lds(t);
+    if (program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
+        free(rpo);
+        translator_fail(t, "%u bytes of LDS, more than a desktop group has", program_lds_bytes(t));
+        return false;
+    }
+
+    // Variables, then the blocks: the prologue first (the IR's entry), one per reached program block.
+    for (u32 r = 0; r < 128; r++)
+        x.sgpr_var[r] = ir_var(m, IR_I32);
+    x.scc_var = ir_var(m, IR_I1);
+    for (u32 r = 0; r < 256; r++)
+        for (u32 h = 0; h < t.lanes; h++)
+            x.vgpr_var[r][h] = ir_var(m, IR_I32);
+    for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
+        for (u32 lane = 0; lane < 64; lane++)
+            if (t.spill_lanes[slot] & (1ull << lane))
+                x.spill_var[slot][lane] = ir_var(m, IR_I32);
+    IrBlock prologue = ir_block(m);
+    for (u32 b = 0; b < p.block_count; b++)
+        x.block_ir[b] = IR_NO_BLOCK;
+    for (u32 i = 0; i < reached; i++)
+        x.block_ir[rpo[i]] = ir_block(m);
+    x.edges_expected[0] = 1; // from the prologue
+    for (u32 i = 0; i < reached; i++) {
+        const Block& blk = p.blocks[rpo[i]];
+        if (blk.next[0] >= 0)
+            x.edges_expected[blk.next[0]]++;
+        if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
+            x.edges_expected[blk.next[1]]++;
+    }
+
+    ir_set_block(m, prologue);
+    ir_seal(m, prologue);
+    emit_prologue(x);
+    ir_br(m, x.block_ir[0]);
+    edge_done(x, 0);
+    for (u32 i = 0; i < reached && !t.failed; i++) {
+        u32 b = rpo[i];
+        ir_set_block(m, x.block_ir[b]);
+        emit_block_body(x, b);
+        if (!t.failed)
+            emit_jump(x, b);
+    }
+    free(rpo);
+    if (t.failed)
+        return false;
+    // Blocks whose expected edges didn't all come (jumps on known conditions) are complete now.
+    for (IrBlock b = 0; b < ir_block_count(m); b++)
+        ir_seal(m, b);
+    return true;
+}
+
+static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
+                              IrModule* ir, IrShaderDesc* desc, TranslatedShader* out,
+                              const IrTranslateOptions& options, bool keep_exec_guards, bool* recheck) {
+    Text keep = out->hlsl;
+    memset(out, 0, sizeof(*out));
+    out->hlsl = keep;
+    out->hlsl.clear();
+    memset(desc, 0, sizeof(*desc));
+    ir_reset(ir);
+    *recheck = false;
+    IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
+    if (!x) {
+        snprintf(out->error, sizeof(out->error), "out of memory");
+        return false;
+    }
+    x->m = ir;
+    x->desc = desc;
+    x->exit_block = IR_NO_BLOCK;
+    x->guard_join = IR_NO_BLOCK;
+    x->wave_cache_block = IR_NO_BLOCK;
+    x->lds = ~0u;
+    x->stub_memory = options.stub_memory;
+    x->stub_sink = ~0u;
+    bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
+    if (ok && !x->t.exact) {
+        translator_fail(x->t, "IR: only compute programs are ported");
+        ok = false;
+    }
+    if (ok)
+        ok = build(*x) && !x->t.failed;
+    if (ok) {
+        desc->insts_built = count_insts(ir);
+        ir_optimize(ir);
+        if (ir_error(ir)) {
+            snprintf(out->error, sizeof(out->error), "IR: %s", ir_error(ir));
+            ok = false;
+        }
+    }
+    if (ok) {
+        desc->insts_final = count_insts(ir);
+        if (!describe(*x)) {
+            snprintf(out->error, sizeof(out->error), "out of memory");
+            ok = false;
+        }
+    }
+    *recheck = x->t.lane_check_failed;
+    translate_release(x->t);
+    free(x->block_ir);
+    free(x->edges_expected);
+    free(x->edges_emitted);
+    free(x->scc_live_after);
+    free(x);
+    return ok;
+}
+
+bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
+                         IrModule* ir, IrShaderDesc* desc, TranslatedShader* out,
+                         const IrTranslateOptions* options) {
+    IrTranslateOptions defaults = {};
+    const IrTranslateOptions& o = options ? *options : defaults;
+    if (info.stage != SHADER_COMPUTE) {
+        Text keep = out->hlsl;
+        memset(out, 0, sizeof(*out));
+        out->hlsl = keep;
+        out->hlsl.clear();
+        snprintf(out->error, sizeof(out->error), "IR: only compute programs are ported");
+        return false;
+    }
+    bool recheck = false;
+    bool ok = translate_ir_once(code, size, info, target, ir, desc, out, o, false, &recheck);
+    // The lane analysis is only an optimization: where emission disagrees with it, do without.
+    if (recheck)
+        ok = translate_ir_once(code, size, info, target, ir, desc, out, o, true, &recheck);
+    return ok;
+}

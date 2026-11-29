@@ -20,23 +20,7 @@ static const char* soffset(Translator& t, const RdnaInst& in, u32 i) {
 static const char* const k_load_fn[5] = {"", "Load", "Load2", "Load3", "Load4"};
 static const char* const k_store_fn[5] = {"", "Store", "Store2", "Store3", "Store4"};
 
-// Where the descriptor in registers [reg, reg + dwords) comes from. Translated code keeps only the heap
-// address of a descriptor loaded from the heap (in its first register), so a descriptor works as one
-// only if every dword was loaded from the same slot and left alone, except the dwords in `may_change`
-// (by bit), which the access at hand reads as values or not at all.
-enum DescriptorOrigin {
-    ORIGIN_HEAP,            // loaded from one slot of the heap `heap`, unchanged
-    ORIGIN_CONSTANT,        // every dword known at translation time
-    ORIGIN_PARTLY_CONSTANT, // some dwords known, others not
-    ORIGIN_MODIFIED,        // loaded from the heap, then changed
-    ORIGIN_MIXED,           // loaded from the heap on some paths only
-    ORIGIN_OTHER_HEAP,      // loaded from the other heap
-    ORIGIN_ASSEMBLED,       // dwords from different slots or tables
-    ORIGIN_UNKNOWN,         // nothing the translator can place
-};
-
-static DescriptorOrigin descriptor_origin(const Translator& t, u32 reg, u32 dwords, u32 heap,
-                                          u32 may_change = 0) {
+DescriptorOrigin descriptor_origin(const Translator& t, u32 reg, u32 dwords, u32 heap, u32 may_change) {
     u32 constants = 0, loaded = 0, value;
     for (u32 i = 0; i < dwords; i++) {
         constants += sgpr_constant(t.tags, reg + i, &value) ? 1 : 0;
@@ -81,11 +65,11 @@ static DescriptorOrigin descriptor_origin(const Translator& t, u32 reg, u32 dwor
 // bits) as a value where an index needs it, and make no use of the format and swizzle (dword 3); typed
 // accesses go through the desktop view's format, and indexed ones through its elements, which the
 // descriptor must then still describe.
-static u32 buffer_fields_unused(bool typed, bool indexed) {
+u32 buffer_fields_unused(bool typed, bool indexed) {
     return 1u << 2 | (typed && indexed ? 0u : 1u << 1) | (typed ? 0u : 1u << 3);
 }
 
-static const char* origin_text(DescriptorOrigin origin) {
+const char* origin_text(DescriptorOrigin origin) {
     switch (origin) {
     case ORIGIN_HEAP:
         return "from the heap";
@@ -108,15 +92,6 @@ static const char* origin_text(DescriptorOrigin origin) {
 
 // --- view kinds --------------------------------------------------------------------------------------
 
-// How an access views a descriptor from the heap on desktop: read-only (shader resource views and
-// constant buffers), read-write (unordered access views), or by the kind the shadow records for the
-// slot, which translated code branches on (uniformly: descriptors are in scalar registers).
-enum ViewAccess {
-    VIEW_READ_ONLY,
-    VIEW_READ_WRITE,
-    VIEW_BY_SHADOW,
-};
-
 // What the program does through the descriptor at `index` of the heap tag's table (SLOT_* flags).
 static u8 slot_use(const Translator& t, Tag tag, u16 index) {
     if (index == NO_DESCRIPTOR || !heap_loaded(tag) || (tag_payload(tag) & 1) != HEAP_RESOURCES)
@@ -128,7 +103,7 @@ static u8 slot_use(const Translator& t, Tag tag, u16 index) {
 }
 
 // What the program does through the descriptor in `reg` elsewhere, if it is at a known place.
-static u8 slot_flags(const Translator& t, const TagState& s, u32 reg) {
+u8 slot_flags(const Translator& t, const TagState& s, u32 reg) {
     return slot_use(t, s.sgpr[reg & 127], s.descriptor[reg & 127]);
 }
 
@@ -136,8 +111,7 @@ static u8 slot_flags(const Translator& t, const TagState& s, u32 reg) {
 // takes an unordered access view and sampling a shader resource view (which a program doing both
 // through one slot can't have on desktop); reads follow what the program does through the slot
 // elsewhere, or else what the slot holds.
-static bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool samples,
-                        ViewAccess* out) {
+bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool samples, ViewAccess* out) {
     u8 flags = slot_flags(t, t.tags, reg);
     if ((writes || (flags & SLOT_WRITTEN)) && (samples || (flags & SLOT_SAMPLED))) {
         translator_fail(t, "%s at 0x%x through a descriptor the program both writes and samples through",
@@ -231,7 +205,7 @@ void find_slot_uses(Translator& t) {
 // array of the code's dwords from the base to the end of the buffer: what the descriptor's size allows,
 // at most the rest of the code. Reads past the end read 0 like out-of-range buffer reads do: the array
 // has one more element, zero, and every read clamps its index to it (g_pc_<i>_end).
-static s32 register_pc_pool(Translator& t, u32 rsrc_reg) {
+s32 register_pc_pool(Translator& t, u32 rsrc_reg) {
     u32 base_off = 0;
     if (!sgpr_constant(t.tags, rsrc_reg, &base_off))
         return -1;
@@ -273,6 +247,25 @@ static void write_loaded(Translator& t, const RdnaInst& in, u32 dwords, const ch
 
 // --- scalar memory -----------------------------------------------------------------------------------
 
+void note_table_reach(Translator& t, const RdnaInst& in) {
+    u32 base = in.src[0].reg;
+    Tag lo = sgpr_tag(t, base);
+    u32 parameter = heap_parameter(lo);
+    if (parameter == HEAP_NO_TABLE || parameter >= SHADER_MAX_ROOT_PARAMETERS)
+        return;
+    u32 slot = (tag_payload(lo) & 1) == HEAP_SAMPLERS ? 16 : 32;
+    u32 at = t.tags.descriptor[base & 127];
+    bool constant = in.src[1].kind == OPND_SPECIAL && in.src[1].reg == SRC_NULL;
+    u16& reach = t.out->table_reach[parameter];
+    if (at != NO_DESCRIPTOR && constant && in.mem.offset >= 0) {
+        u32 end = (at * slot + (u32)in.mem.offset + 4 * in.dst[0].count + slot - 1) / slot;
+        if (reach != TABLE_REACH_UNKNOWN && end > reach)
+            reach = (u16)(end < TABLE_REACH_UNKNOWN ? end : TABLE_REACH_UNKNOWN);
+    } else {
+        reach = TABLE_REACH_UNKNOWN;
+    }
+}
+
 static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
     if (in.op == OP_S_DCACHE_INV || in.op == OP_S_GL1_INV)
         return true;
@@ -293,22 +286,7 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
         return false;
     }
     if (!buffer && tag_kind(lo) == TAG_HEAP) {
-        // How far into its table the program reads: console tables are plain memory, and programs may
-        // read past the ranges their root signature declares.
-        u32 parameter = heap_parameter(lo);
-        if (parameter != HEAP_NO_TABLE && parameter < SHADER_MAX_ROOT_PARAMETERS) {
-            u32 slot = (tag_payload(lo) & 1) == HEAP_SAMPLERS ? 16 : 32;
-            u32 at = t.tags.descriptor[base & 127];
-            bool constant = in.src[1].kind == OPND_SPECIAL && in.src[1].reg == SRC_NULL;
-            u16& reach = t.out->table_reach[parameter];
-            if (at != NO_DESCRIPTOR && constant && in.mem.offset >= 0) {
-                u32 end = (at * slot + (u32)in.mem.offset + 4 * dwords + slot - 1) / slot;
-                if (reach != TABLE_REACH_UNKNOWN && end > reach)
-                    reach = (u16)(end < TABLE_REACH_UNKNOWN ? end : TABLE_REACH_UNKNOWN);
-            } else {
-                reach = TABLE_REACH_UNKNOWN;
-            }
-        }
+        note_table_reach(t, in);
         // Descriptors: each destination dword holds its own heap byte address.
         emit(t, "{ uint a_ = %s;", offset);
         t.depth++;
@@ -384,18 +362,18 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
 
 // --- buffers -----------------------------------------------------------------------------------------
 
-static u32 buffer_dwords(const RdnaInst& in) {
+u32 buffer_dwords(const RdnaInst& in) {
     return in.dst[0].count - (in.mem.tfe ? 1 : 0);
 }
 
 // Formatted accesses with two 16-bit components per register.
-static bool is_d16_format(RdnaOp op) {
+bool is_d16_format(RdnaOp op) {
     return (op >= OP_BUFFER_LOAD_FORMAT_D16_X && op <= OP_BUFFER_STORE_FORMAT_D16_XYZW) ||
            (op >= OP_TBUFFER_LOAD_FORMAT_D16_X && op <= OP_TBUFFER_STORE_FORMAT_D16_XYZW);
 }
 
 // (The 16-bit format opcodes come after the others of their encoding, not next to them.)
-static bool is_store(RdnaOp op) {
+bool is_store(RdnaOp op) {
     return (op >= OP_BUFFER_STORE_FORMAT_X && op <= OP_BUFFER_STORE_FORMAT_XYZW) ||
            (op >= OP_BUFFER_STORE_BYTE && op <= OP_BUFFER_STORE_DWORDX3) ||
            (op >= OP_BUFFER_STORE_FORMAT_D16_X && op <= OP_BUFFER_STORE_FORMAT_D16_XYZW) ||
@@ -403,34 +381,18 @@ static bool is_store(RdnaOp op) {
            (op >= OP_TBUFFER_STORE_FORMAT_D16_X && op <= OP_TBUFFER_STORE_FORMAT_D16_XYZW);
 }
 
-static bool is_format_access(RdnaOp op) {
+bool is_format_access(RdnaOp op) {
     return op <= OP_BUFFER_STORE_FORMAT_XYZW || is_d16_format(op) ||
            (op >= OP_TBUFFER_LOAD_FORMAT_X && op <= OP_TBUFFER_STORE_FORMAT_XYZW);
 }
 
-static bool is_buffer_atomic(RdnaOp op) {
+bool is_buffer_atomic(RdnaOp op) {
     return op >= OP_BUFFER_ATOMIC_SWAP && op <= OP_BUFFER_ATOMIC_DEC;
 }
 
-static bool is_image_atomic(RdnaOp op) {
+bool is_image_atomic(RdnaOp op) {
     return op >= OP_IMAGE_ATOMIC_SWAP && op <= OP_IMAGE_ATOMIC_DEC;
 }
-
-enum MtbufNum : u8 {
-    MTBUF_UNORM,
-    MTBUF_SNORM,
-    MTBUF_USCALED,
-    MTBUF_SSCALED,
-    MTBUF_UINT,
-    MTBUF_SINT,
-    MTBUF_FLOAT,
-};
-
-struct MtbufFmt {
-    u8 channels;
-    u8 bits[4];
-    MtbufNum num;
-};
 
 static bool mtbuf_set(MtbufFmt* out, u8 channels, u8 b0, u8 b1, u8 b2, u8 b3, MtbufNum num) {
     out->channels = channels;
@@ -445,7 +407,7 @@ static bool mtbuf_set(MtbufFmt* out, u8 channels, u8 b0, u8 b1, u8 b2, u8 b3, Mt
 // RDNA 2 (gfx10) unified buffer formats (LLVM UfmtSymbolicGFX10). Format names list the fields from the
 // most significant bits down; bits[] lists the channels from bit 0 (10_11_11 is R11G11B10, 2_10_10_10 is
 // R10G10B10A2).
-static bool mtbuf_format_info(u32 fmt_id, MtbufFmt* out) {
+bool mtbuf_format_info(u32 fmt_id, MtbufFmt* out) {
     static const MtbufNum k_6[6] = {MTBUF_UNORM,   MTBUF_SNORM, MTBUF_USCALED,
                                     MTBUF_SSCALED, MTBUF_UINT,  MTBUF_SINT};
     static const MtbufNum k_7[7] = {MTBUF_UNORM, MTBUF_SNORM, MTBUF_USCALED, MTBUF_SSCALED,
@@ -1172,7 +1134,7 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
 // Samplers built from constants: the descriptor's fields in D3D12 terms, for a sampling instruction
 // that compares (an _c one) or not: the descriptor's comparison function applies only to those. False
 // (with the reason) for what a desktop static sampler can't express.
-static bool decode_sampler(const u32 w[4], bool compare, InlineSampler* out, const char** why) {
+bool decode_sampler(const u32 w[4], bool compare, InlineSampler* out, const char** why) {
     static const u8 k_address[8] = {1, 2, 3, 5, 4, 5, 4, 5}; // wrap, mirror, clamp, mirror once, border
     memset(out, 0, sizeof(*out));
     for (u32 a = 0; a < 3; a++)
@@ -1235,7 +1197,7 @@ static bool decode_sampler(const u32 w[4], bool compare, InlineSampler* out, con
 
 // The program's inline sampler for a descriptor, added on first use; -1 (failed) if impossible. A
 // descriptor used both with and without comparison makes two samplers (their filters differ).
-static s32 add_inline_sampler(Translator& t, const InlineSampler& s, bool compare) {
+s32 add_inline_sampler(Translator& t, const InlineSampler& s, bool compare) {
     TranslatedShader& out = *t.out;
     u32 i = 0;
     while (i < out.sampler_count && memcmp(&out.samplers[i], &s, sizeof(s)) != 0)
@@ -1252,7 +1214,7 @@ static s32 add_inline_sampler(Translator& t, const InlineSampler& s, bool compar
     return (s32)i;
 }
 
-static s32 inline_sampler(Translator& t, const RdnaInst& in, const u32 words[4], bool compare) {
+s32 inline_sampler(Translator& t, const RdnaInst& in, const u32 words[4], bool compare) {
     InlineSampler s;
     const char* why = nullptr;
     if (!decode_sampler(words, compare, &s, &why)) {
@@ -1287,11 +1249,7 @@ static bool emit_sampler(Translator& t, const RdnaInst& in, bool compare) {
     return false;
 }
 
-struct ImageForm {
-    bool sample, gather, load, store, mip, lod, bias, lod_zero, compare, grad, clamp, offset;
-};
-
-static ImageForm image_form(RdnaOp op) {
+ImageForm image_form(RdnaOp op) {
     ImageForm f = {};
     const char* name = rdna_op_name(op);
     if (op >= OP_IMAGE_SAMPLE && op <= OP_IMAGE_SAMPLE_C_LZ_O)
@@ -1340,8 +1298,6 @@ static const char* const k_rw_texture_types[8] = {"RWTexture1D",
                                                   "RWTexture2DArray",
                                                   "",
                                                   ""};
-static const u8 k_dim_coords[8] = {1, 2, 3, 3, 2, 3, 2, 3};
-static const u8 k_dim_grads[8] = {1, 2, 3, 2, 1, 2, 2, 2};
 
 // Image address registers. With 16-bit addresses, components after the first `unpacked` share
 // registers two by two (low half first); the unpacked ones keep a whole register each, and the bias
@@ -1432,7 +1388,7 @@ static bool emit_image_size(Translator& t, const RdnaInst& in, bool read_write) 
 // Implicit LOD needs derivatives. Compute groups whose shape desktop can't take them in (1D groups not a
 // multiple of 4 threads, other groups with odd X or Y) have lone lanes in their quads on console too:
 // zero derivatives, so the LOD is the bias alone.
-static bool implicit_lod_usable(const Translator& t) {
+bool implicit_lod_usable(const Translator& t) {
     if (t.info->stage != SHADER_COMPUTE)
         return true;
     const u16* n = t.info->threads;
@@ -2415,7 +2371,7 @@ static bool emit_global(Translator& t, const RdnaInst& in) {
 
 // Stores and atomics write their data registers as translated code holds them: a loaded descriptor
 // dword's heap address would reach memory in place of the dword. None seen; fail where one would.
-static bool check_stored_registers(Translator& t, const RdnaInst& in, const RdnaOperand& o) {
+bool check_stored_registers(Translator& t, const RdnaInst& in, const RdnaOperand& o) {
     if (o.kind != OPND_VGPR)
         return true;
     for (u32 i = 0; i < (o.count ? o.count : 1u); i++) {
@@ -2427,7 +2383,7 @@ static bool check_stored_registers(Translator& t, const RdnaInst& in, const Rdna
     return true;
 }
 
-static bool stores_data(const RdnaInst& in) {
+bool stores_data(const RdnaInst& in) {
     if (in.enc == ENC_MUBUF || in.enc == ENC_MTBUF)
         return is_store(in.op) || is_buffer_atomic(in.op);
     if (in.enc == ENC_MIMG)
