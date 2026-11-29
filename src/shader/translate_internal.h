@@ -262,6 +262,12 @@ enum OperandType : u8 {
 };
 
 void translator_fail(Translator& t, const char* format, ...);
+// Everything before emission, shared by the HLSL and IR front ends: decodes the program, builds its blocks,
+// picks the wave size and lanes, runs the tag, liveness and lane analyses and find_slot_uses. False with
+// out->error set. translate_release frees what it allocated (also after a failure).
+bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
+                       const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards);
+void translate_release(Translator& t);
 void detect_wave_size(Translator& t);
 void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 inst_idx = ~0u);
 // Whether an instruction copies register values as they are, so that its results keep their sources'
@@ -317,6 +323,11 @@ void emit_block(Translator& t, u32 b);
 const char* branch_condition(Translator& t, const RdnaInst& in, bool negate);
 // The program's blocks as structured control flow (or the dispatcher). translate_flow.cpp
 void emit_control_flow(Translator& t);
+// For front ends that keep the block graph as it is (the IR, which needs only a reducible graph): the
+// blocks reached from the first one in reverse postorder (`rpo`, room for block_count entries; `*count`
+// of them). Returns why the graph can't be kept (a loop with several entries, a loop with no way out, out
+// of memory), or nullptr. translate_flow.cpp
+const char* flow_block_order(const Translator& t, u32* rpo, u32* count);
 // Join conversions on the edge to block `next` (see translate_flow.cpp); with `emitting` false, only
 // whether there are any.
 bool emit_join_conversions(Translator& t, s32 next, bool emitting);
@@ -363,6 +374,22 @@ const char* lane_mask_of(Translator& t, const char* bits);
 bool sgpr_is_mask(Translator& t, u32 reg);
 // The mask dword a per-lane instruction's lane mask result goes to (0 for one lane per thread).
 u32 lane_mask_part(const Translator& t);
+
+bool is_scalar_register(const RdnaOperand& o); // SGPRs and special registers below 128 but null
+// Exact lanes: instructions emitted once for the console wave. Scalar ones, and vector ones reaching
+// across lanes in ways one half at a time can't (they name both halves themselves).
+bool whole_wave(const Translator& t, const RdnaInst& in);
+bool is_valu(const RdnaInst& in);
+// Operands vector instructions read as lane masks (the lane's bit): selects and carries in.
+bool mask_position(const RdnaInst& in, u32 i);
+bool writes_sgpr(const RdnaInst& in, u32 reg); // whether a destination covers scalar register `reg`
+
+// Desktop groups get 32 KiB of LDS, console ones up to 64 KiB.
+#define DESKTOP_MAX_LDS_BYTES 32768
+
+// The LDS the program's group allocates (all of it where the pipeline doesn't say), or 0 without LDS
+// accesses (t.uses_lds).
+u32 program_lds_bytes(const Translator& t);
 
 bool emit_alu(Translator& t, const RdnaInst& in);    // translate_alu.cpp
 bool emit_memory(Translator& t, const RdnaInst& in); // translate_memory.cpp

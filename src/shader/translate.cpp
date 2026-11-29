@@ -1800,7 +1800,7 @@ void translator_fail(Translator& t, const char* format, ...) {
     va_end(args);
 }
 
-static void release(Translator& t) {
+void translate_release(Translator& t) {
     free(t.program.insts);
     free(t.program.blocks);
     free(t.program.block_of);
@@ -1871,15 +1871,8 @@ static bool choose_lanes(Translator& t) {
     return true;
 }
 
-// One translation; with `keep_exec_guards`, every vector write keeps its EXEC guard. Sets `*recheck` if
-// emission found an instruction the lane analysis modelled wrongly.
-static bool translate_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
-                           TranslatedShader* out, bool keep_exec_guards, bool* recheck) {
-    Text keep = out->hlsl;
-    memset(out, 0, sizeof(*out));
-    out->hlsl = keep;
-    out->hlsl.clear();
-    Translator t = {};
+bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
+                       const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards) {
     t.info = &info;
     t.target = &target;
     t.out = out;
@@ -1894,12 +1887,25 @@ static bool translate_once(const void* code, u32 size, const ShaderInfo& info, c
     }
     if (ok)
         find_slot_uses(t);
+    return ok;
+}
+
+// One translation; with `keep_exec_guards`, every vector write keeps its EXEC guard. Sets `*recheck` if
+// emission found an instruction the lane analysis modelled wrongly.
+static bool translate_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
+                           TranslatedShader* out, bool keep_exec_guards, bool* recheck) {
+    Text keep = out->hlsl;
+    memset(out, 0, sizeof(*out));
+    out->hlsl = keep;
+    out->hlsl.clear();
+    Translator t = {};
+    bool ok = translate_prepare(t, code, size, info, target, out, keep_exec_guards);
     if (ok) {
         emit_program(t);
         ok = !t.failed && !t.body.failed && !out->hlsl.failed;
     }
     *recheck = t.lane_check_failed;
-    release(t);
+    translate_release(t);
     return ok;
 }
 
