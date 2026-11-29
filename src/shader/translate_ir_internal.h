@@ -1,0 +1,290 @@
+// The IR front end's internals (see translate_ir.h): the translation context and the API instruction
+// emitters build on. The emitters mirror the HLSL ones (translate_alu.cpp, translate_memory.cpp, ...) op
+// for op: same decisions, same failures, same results; only the vocabulary differs.
+//
+// How the model maps onto the IR (see translate.h for the model itself):
+//
+// - Registers are IR variables (ir_var/ir_var_read/ir_var_write), which the IR builder turns into SSA
+//   values as blocks are filled: every SGPR, EXEC (s126/s127) and VCC included, is an i32 variable, SCC
+//   an i1 variable, every VGPR one i32 variable per half (one for wave32 programs), every spill lane in
+//   use one. The prologue block writes all of them (user data, system values, the rest 0), so reads never
+//   see undef. Read registers with ti_sgpr / ti_vgpr (as held) or through the operand readers below.
+// - Masks are i32 broadcast masks as in the HLSL (all ones or zero per lane); ti_exec_cond compares
+//   EXEC with 0, which folds to the condition while EXEC is a known select. Mask bits are ballots.
+// - Vector writes go through ti_write_vgpr: a select of the new value under EXEC (and the lane analysis'
+//   whole writes), so the code has no branches on EXEC. Values that may not be computed in lanes outside
+//   EXEC (side effects, faulting reads, derivatives) go inside ti_begin_guard / ti_end_guard, a real
+//   branch, where writes are plain.
+// - Blocks are the program's blocks 1:1 (plus edge blocks where joins convert registers, and a prologue
+//   block first). Branch conditions are wave-uniform as in the HLSL. Emitters only add blocks through
+//   the guard API.
+// - Wave operations (ballots, WaveAnyTrue, WaveReadLaneAt, ...) are side effects to the IR: never merged,
+//   never removed. Emitters compute them only where their value is used: ti_mask_bits/ti_wave_any reuse
+//   one ballot per mask value and block, and SCC results are only built where SCC is read before being
+//   written again (ti_scc_needed).
+// - Resources: the user data constant buffer (b0 space100, read as cbufferLoadLegacy rows), the
+//   descriptor shadow (t0 space101), root descriptors (raw views t/u<register> space100), inline
+//   samplers (s<i> space103) and the descriptor heaps (createHandleFromHeap). Handles are made where they
+//   are used (ir_optimize merges them along the dominator tree); the helpers record which root-bound
+//   resources the program declares.
+//
+// Adding an instruction family: write `bool ti_emit_<family>(IrTranslator& x, const RdnaInst& in)` in a
+// translate_ir_<family>.cpp mirroring the HLSL emitter, using the operand readers, ti_write_vgpr /
+// ti_write_sgpr and the resource helpers, and dispatch to it from ti_emit_instruction (translate_ir.cpp).
+// Fail with translator_fail(x.t, ...) exactly where the HLSL emitter fails, and with a reason where the
+// IR front end doesn't port something yet.
+
+#pragma once
+
+#include <string.h>
+
+#include "shader/dxil_ops.h"
+#include "shader/translate_internal.h"
+#include "shader/translate_ir.h"
+
+#define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
+#define TI_MAX_WAVE_CACHE 16
+
+// What the wave operation cache remembers (see ti_mask_bits).
+enum TiWaveOp : u8 {
+    TI_WAVE_BALLOT, // the first dword of WaveActiveBallot(key != 0)
+    TI_WAVE_ANY,    // WaveAnyTrue(key), key an i1
+};
+
+struct TiWaveEntry {
+    TiWaveOp op;
+    IrVal key;
+    IrVal value;
+};
+
+struct IrTranslator {
+    // The analyses and the emission state shared with the HLSL emitter: tags before the instruction being
+    // emitted (t.tags), the half (t.half), whether it is a per-lane instruction (t.in_lane_op), the lane
+    // analysis' verdict (t.write_all_lanes, t.lane_written, t.lane_check_failed), t.exec_bits, t.copying,
+    // t.dpp_active / t.dpp_has_mask, t.root_used, t.uses_lds. Failures go through translator_fail(x.t).
+    Translator t;
+    IrModule* m;
+    IrShaderDesc* desc;
+
+    // Register variables.
+    IrVar sgpr_var[128];
+    IrVar scc_var;
+    IrVar vgpr_var[256][2]; // [register][half]; half 1 only with two lanes per thread
+    IrVar spill_var[SHADER_MAX_SPILL_VGPRS][64];
+
+    // Blocks: the IR block of each program block (IR_NO_BLOCK where unreached), the program's end as a
+    // jump target (made when needed), and how many edges into each block are expected and emitted (a block
+    // is sealed when all are).
+    IrBlock* block_ir;
+    u32* edges_expected;
+    u32* edges_emitted;
+    IrBlock exit_block;
+
+    // Values the prologue computes once (they dominate every block).
+    IrVal lane;      // WaveGetLaneIndex
+    IrVal thread[2]; // the console flat thread index of each half's lane
+    IrArray lds;     // groupshared memory, program_lds_bytes / 4 dwords; ~0u without LDS
+
+    // SCC liveness (see ti_scc_needed): per instruction, whether SCC is read after it before it is written.
+    u8* scc_live_after;
+    bool scc_live; // for the instruction being emitted
+
+    // The instruction being emitted.
+    u8 hoisted_reg[TI_MAX_HOISTED];     // masks read as data by a per-lane instruction: their bits, computed
+    IrVal hoisted_bits[TI_MAX_HOISTED]; // before the halves (see ti_sgpr_data)
+    u32 hoisted_count;
+    IrVal dpp_value;  // DPP: source operand 0 as read across lanes (t.dpp_active)
+    IrVal dpp_enable; // DPP: the i1 lane enable (t.dpp_has_mask)
+
+    // Wave operations already computed in the current block.
+    IrBlock wave_cache_block;
+    u32 wave_cache_count;
+    TiWaveEntry wave_cache[TI_MAX_WAVE_CACHE];
+
+    // Guards (ti_begin_guard): the block after the guarded one, while inside.
+    IrBlock guard_join;
+
+    bool stub_memory;  // IrTranslateOptions::stub_memory
+    IrArray stub_sink; // its stand-in memory, ~0u until used
+
+    // Root-bound resources the program uses (root descriptors are t.root_used; user data is declared where
+    // a read of it survives ir_optimize).
+    bool uses_shadow;
+    u32 inline_samplers_used; // by index
+
+    // --- value helpers -------------------------------------------------------------------------------
+    // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)
+    // values; shifts mask their amount to the width as HLSL shifts do (a constant amount folds).
+
+    IrVal k(u32 v) { return ir_const_i32(m, v); }
+    IrVal k64(u64 v) { return ir_const_i64(m, v); }
+    IrVal kf(f32 v) {
+        u32 bits;
+        memcpy(&bits, &v, 4);
+        return ir_const_f32(m, bits);
+    }
+    IrVal kbool(bool v) { return ir_const_bool(m, v); }
+
+    IrVal add(IrVal a, IrVal b) { return ir_binop(m, IR_ADD, a, b); }
+    IrVal sub(IrVal a, IrVal b) { return ir_binop(m, IR_SUB, a, b); }
+    IrVal mul(IrVal a, IrVal b) { return ir_binop(m, IR_MUL, a, b); }
+    IrVal udiv(IrVal a, IrVal b) { return ir_binop(m, IR_UDIV, a, b); }
+    IrVal urem(IrVal a, IrVal b) { return ir_binop(m, IR_UREM, a, b); }
+    IrVal band(IrVal a, IrVal b) { return ir_binop(m, IR_AND, a, b); }
+    IrVal bor(IrVal a, IrVal b) { return ir_binop(m, IR_OR, a, b); }
+    IrVal bxor(IrVal a, IrVal b) { return ir_binop(m, IR_XOR, a, b); }
+    IrVal bnot(IrVal a) {
+        return ir_binop(m, IR_XOR, a, ir_type(m, a) == IR_I64 ? k64(~0ull) : k(0xFFFFFFFFu));
+    }
+    IrVal shift_amount(IrVal a, IrVal n) {
+        bool wide = ir_type(m, a) == IR_I64;
+        if (wide && ir_type(m, n) != IR_I64)
+            n = zext(n, IR_I64);
+        return band(n, wide ? k64(63) : k(31));
+    }
+    IrVal shl(IrVal a, IrVal n) { return ir_binop(m, IR_SHL, a, shift_amount(a, n)); }
+    IrVal lshr(IrVal a, IrVal n) { return ir_binop(m, IR_LSHR, a, shift_amount(a, n)); }
+    IrVal ashr(IrVal a, IrVal n) { return ir_binop(m, IR_ASHR, a, shift_amount(a, n)); }
+    // By a number (IrVal is a u32 too: these have their own names so that a number is never taken for a
+    // value).
+    IrVal shli(IrVal a, u32 n) { return shl(a, k(n)); }
+    IrVal lshri(IrVal a, u32 n) { return lshr(a, k(n)); }
+    IrVal ashri(IrVal a, u32 n) { return ashr(a, k(n)); }
+
+    IrVal icmp(IrPred p, IrVal a, IrVal b) { return ir_icmp(m, p, a, b); }
+    IrVal eq(IrVal a, IrVal b) { return ir_icmp(m, IR_ICMP_EQ, a, b); }
+    IrVal ne(IrVal a, IrVal b) { return ir_icmp(m, IR_ICMP_NE, a, b); }
+    IrVal fcmp(IrPred p, IrVal a, IrVal b) { return ir_fcmp(m, p, a, b); }
+    // Conditions (i1): the IR folds negation into compares and selects.
+    IrVal lnot(IrVal c) { return ir_icmp(m, IR_ICMP_EQ, c, kbool(false)); }
+    IrVal land(IrVal a, IrVal b) { return ir_binop(m, IR_AND, a, b); }
+    IrVal lor(IrVal a, IrVal b) { return ir_binop(m, IR_OR, a, b); }
+    IrVal sel(IrVal c, IrVal a, IrVal b) { return ir_select(m, c, a, b); }
+    IrVal mask_of(IrVal c) { return sel(c, k(0xFFFFFFFFu), k(0)); } // a condition as a broadcast mask
+    IrVal nonzero(IrVal v) { return ne(v, ir_type(m, v) == IR_I64 ? k64(0) : k(0)); }
+
+    IrVal zext(IrVal v, IrType to) { return ir_cast(m, IR_ZEXT, to, v); }
+    IrVal sext(IrVal v, IrType to) { return ir_cast(m, IR_SEXT, to, v); }
+    IrVal trunc(IrVal v) { return ir_cast(m, IR_TRUNC, IR_I32, v); } // i64 to i32
+    IrVal bool32(IrVal c) { return zext(c, IR_I32); }                // false/true as 0/1
+    IrVal as_f(IrVal v) { return ir_cast(m, IR_BITCAST, IR_F32, v); }
+    IrVal as_u(IrVal v) { return ir_cast(m, IR_BITCAST, IR_I32, v); }
+    // 64-bit values from and to dword pairs.
+    IrVal wide(IrVal lo, IrVal hi) {
+        return bor(zext(lo, IR_I64), ir_binop(m, IR_SHL, zext(hi, IR_I64), k64(32)));
+    }
+    IrVal hi32(IrVal v) { return trunc(ir_binop(m, IR_LSHR, v, k64(32))); }
+
+    IrVal fadd(IrVal a, IrVal b) { return ir_binop(m, IR_FADD, a, b); }
+    IrVal fsub(IrVal a, IrVal b) { return ir_binop(m, IR_FSUB, a, b); }
+    IrVal fmul(IrVal a, IrVal b) { return ir_binop(m, IR_FMUL, a, b); }
+    IrVal fdiv(IrVal a, IrVal b) { return ir_binop(m, IR_FDIV, a, b); }
+    IrVal fneg(IrVal a) { return fsub(kf(-0.0f), a); } // LLVM 3.7 negates as -0.0 - x (as DXC does)
+
+    IrVal dx(DxilOpcode op, IrType overload, IrVal a) { return ir_dxop(m, op, overload, &a, 1); }
+    IrVal dx(DxilOpcode op, IrType overload, IrVal a, IrVal b) {
+        IrVal args[2] = {a, b};
+        return ir_dxop(m, op, overload, args, 2);
+    }
+    IrVal dx(DxilOpcode op, IrType overload, IrVal a, IrVal b, IrVal c) {
+        IrVal args[3] = {a, b, c};
+        return ir_dxop(m, op, overload, args, 3);
+    }
+    // HLSL intrinsics as DXC lowers them.
+    IrVal fmin(IrVal a, IrVal b) { return dx(DXOP_FMin, IR_F32, a, b); }
+    IrVal fmax(IrVal a, IrVal b) { return dx(DXOP_FMax, IR_F32, a, b); }
+    IrVal fmad(IrVal a, IrVal b, IrVal c) { return dx(DXOP_FMad, IR_F32, a, b, c); } // HLSL mad()
+    IrVal fabs(IrVal a) { return dx(DXOP_FAbs, IR_F32, a); }
+    IrVal saturate(IrVal a) { return dx(DXOP_Saturate, IR_F32, a); }
+    IrVal funary(DxilOpcode op, IrVal a) { return dx(op, IR_F32, a); } // Frc, Round_*, Exp, Log, Sqrt, ...
+    IrVal imin(IrVal a, IrVal b) { return dx(DXOP_IMin, ir_type(m, a), a, b); }
+    IrVal imax(IrVal a, IrVal b) { return dx(DXOP_IMax, ir_type(m, a), a, b); }
+    IrVal umin(IrVal a, IrVal b) { return dx(DXOP_UMin, ir_type(m, a), a, b); }
+    IrVal umax(IrVal a, IrVal b) { return dx(DXOP_UMax, ir_type(m, a), a, b); }
+    IrVal f32tof16(IrVal f) { return dx(DXOP_LegacyF32ToF16, IR_VOID, f); }       // i32, high half clear
+    IrVal f16tof32(IrVal bits) { return dx(DXOP_LegacyF16ToF32, IR_VOID, bits); } // the low half's value
+};
+
+// --- driver (translate_ir.cpp) -----------------------------------------------------------------------
+
+// One instruction (both halves are the caller's business: see emit_lanes). Dispatches by encoding.
+bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
+
+// --- operands (translate_ir.cpp) ---------------------------------------------------------------------
+
+// The IR counterparts of src_u32, mask_operand and friends (translate_internal.h): same arguments, same
+// decisions, values instead of text. Values are i32 unless said otherwise.
+
+IrVal ti_sgpr(IrTranslator& x, u32 reg); // as held (a mask stays a mask)
+IrVal ti_vgpr(IrTranslator& x, u32 reg); // the half being emitted
+IrVal ti_vgpr_half(IrTranslator& x, u32 reg, u32 half);
+IrVal ti_spill(IrTranslator& x, u32 slot, u32 lane); // a spill lane's variable
+// A register read as a value (register_data): loaded descriptor dwords read the descriptor shadow.
+IrVal ti_register_data(IrTranslator& x, Tag tag, IrVal raw, bool vector);
+IrVal ti_sgpr_data(IrTranslator& x, u32 reg); // masks read as their bits
+IrVal ti_vgpr_data(IrTranslator& x, u32 reg);
+IrVal ti_src_u32(IrTranslator& x, const RdnaInst& in, u32 i, OperandType type = TYPE_32, u32 part = 0);
+IrVal ti_src_f32(IrTranslator& x, const RdnaInst& in, u32 i); // f32, with abs/neg
+IrVal ti_raw_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part);
+IrVal ti_mask_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part);
+// A float result (f32) with the instruction's output modifier and clamp, as i32 bits.
+IrVal ti_float_result(IrTranslator& x, const RdnaInst& in, IrVal value);
+// The EXEC test (i1) of the half being emitted.
+IrVal ti_exec_cond(IrTranslator& x);
+
+// --- masks (translate_ir.cpp) ------------------------------------------------------------------------
+
+IrVal ti_mask_bits(IrTranslator& x, IrVal mask); // a broadcast mask as its 32 bits (a ballot)
+IrVal ti_wave_any(IrTranslator& x, IrVal cond);  // WaveAnyTrue of an i1
+IrVal ti_lane_mask(IrTranslator& x, IrVal bits); // bits as a broadcast mask (this lane's bit); folds
+IrVal ti_mask_nonzero(IrTranslator& x, u32 reg); // i1: any lane of the mask (pair) set, in scalar code
+bool ti_sgpr_is_mask(IrTranslator& x, u32 reg);  // sgpr_is_mask
+
+// --- writes (translate_ir.cpp) -----------------------------------------------------------------------
+
+// A vector destination (write_vgpr): EXEC-selected, or whole where the lane analysis allows, honoring
+// SDWA destination selects and DPP lane enables; plain inside a guard.
+void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value);
+// A scalar destination dword (write_sgpr); writes to null are dropped, data written to EXEC under
+// t.exec_bits becomes the mask form.
+void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal value);
+// Whether SCC is read before it is written again after the instruction being emitted. Wave operations
+// for an SCC result must only be built when it is (they are never removed).
+bool ti_scc_needed(const IrTranslator& x);
+void ti_set_scc(IrTranslator& x, IrVal cond); // an i1; dropped where SCC is dead
+IrVal ti_scc(IrTranslator& x);                // i1
+
+// --- guards (translate_ir.cpp) -----------------------------------------------------------------------
+
+// A region only the lanes where `cond` holds run: side effects, and values that may not be computed in the
+// other lanes. Vector writes inside are plain (the join keeps the old values elsewhere). Not nested. The
+// current block changes: emitters keep no block of their own across a guard.
+
+void ti_begin_guard(IrTranslator& x, IrVal cond);
+void ti_end_guard(IrTranslator& x);
+
+// --- resources (translate_ir.cpp) --------------------------------------------------------------------
+
+// User data dword `slot` (the user SGPR image's dword, b0 space100).
+IrVal ti_user_data(IrTranslator& x, u32 slot);
+// The descriptor shadow's dword at console heap byte address `address` (shadow_at is applied here).
+IrVal ti_shadow_dword(IrTranslator& x, IrVal address);
+// The descriptor shadow at shadow byte offset `offset` (no shadow_at): for the kind dword of a record.
+IrVal ti_shadow_raw(IrTranslator& x, IrVal offset);
+// The raw view of root descriptor parameter `parameter` (a ByteAddressBuffer, or an RW one for root
+// UAVs); records the use.
+IrVal ti_root_handle(IrTranslator& x, u32 parameter);
+// A view in the resource heap at slot `index` with the shape `shape` (its class, kind and formats; the
+// binding fields are unused), or a sampler in the sampler heap.
+IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform);
+IrVal ti_heap_sampler(IrTranslator& x, IrVal index, bool comparison, bool nonuniform);
+// Inline sampler `index` (s<index> space103); records the use.
+IrVal ti_inline_sampler(IrTranslator& x, u32 index, bool comparison);
+// rawBufferLoad.i32 of `mask` components (bit per dword) at byte `offset`: a ResRet.i32, read with
+// ir_extract (one load, then its components).
+IrVal ti_raw_load(IrTranslator& x, IrVal handle, IrVal offset, u32 mask);
+
+// --- instruction families ----------------------------------------------------------------------------
+
+bool ti_emit_alu(IrTranslator& x, const RdnaInst& in);    // translate_ir_alu.cpp
+bool ti_emit_memory(IrTranslator& x, const RdnaInst& in); // translate_ir_memory.cpp
