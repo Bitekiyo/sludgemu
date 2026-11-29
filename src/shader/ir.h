@@ -34,6 +34,7 @@ typedef u32 IrArray; // an i32 array: groupshared memory or a function-local arr
 enum IrType : u8 {
     IR_VOID,
     IR_I1,
+    IR_I8, // only as dx.op parameters (column indices, write masks); see ir_const_i8
     IR_I16,
     IR_I32,
     IR_I64,
@@ -54,31 +55,86 @@ enum IrType : u8 {
     IR_FOURI32,     // %dx.types.fouri32 {i32 x4} (ballots)
     IR_SPLITDOUBLE, // %dx.types.splitdouble {i32, i32}
     IR_SAMPLEPOS,   // %dx.types.SamplePos {f32, f32}
+    IR_I32C,        // %dx.types.i32c {i32, i1} (UAddc/USubb: carry and borrow)
+    IR_TWOI32, // %dx.types.twoi32 {i32, i32} (IMul/UMul/UDiv: high and low words, quotient and remainder)
     IR_TYPE_COUNT,
 };
 
 enum IrBinOp : u8 {
-    IR_ADD, IR_SUB, IR_MUL, IR_UDIV, IR_SDIV, IR_UREM, IR_SREM,
-    IR_SHL, IR_LSHR, IR_ASHR, IR_AND, IR_OR, IR_XOR,
-    IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV, IR_FREM,
+    IR_ADD,
+    IR_SUB,
+    IR_MUL,
+    IR_UDIV,
+    IR_SDIV,
+    IR_UREM,
+    IR_SREM,
+    IR_SHL,
+    IR_LSHR,
+    IR_ASHR,
+    IR_AND,
+    IR_OR,
+    IR_XOR,
+    IR_FADD,
+    IR_FSUB,
+    IR_FMUL,
+    IR_FDIV,
+    IR_FREM,
 };
 
 enum IrCastOp : u8 {
-    IR_TRUNC, IR_ZEXT, IR_SEXT, IR_FPTOUI, IR_FPTOSI, IR_UITOFP, IR_SITOFP, IR_FPTRUNC, IR_FPEXT, IR_BITCAST,
+    IR_TRUNC,
+    IR_ZEXT,
+    IR_SEXT,
+    IR_FPTOUI,
+    IR_FPTOSI,
+    IR_UITOFP,
+    IR_SITOFP,
+    IR_FPTRUNC,
+    IR_FPEXT,
+    IR_BITCAST,
 };
 
 // LLVM's predicate numbering (FCMP 0-15, ICMP 32-41), as bitcode records take them.
 enum IrPred : u8 {
-    IR_FCMP_FALSE = 0, IR_FCMP_OEQ, IR_FCMP_OGT, IR_FCMP_OGE, IR_FCMP_OLT, IR_FCMP_OLE, IR_FCMP_ONE,
-    IR_FCMP_ORD, IR_FCMP_UNO, IR_FCMP_UEQ, IR_FCMP_UGT, IR_FCMP_UGE, IR_FCMP_ULT, IR_FCMP_ULE,
-    IR_FCMP_UNE, IR_FCMP_TRUE,
-    IR_ICMP_EQ = 32, IR_ICMP_NE, IR_ICMP_UGT, IR_ICMP_UGE, IR_ICMP_ULT, IR_ICMP_ULE, IR_ICMP_SGT,
-    IR_ICMP_SGE, IR_ICMP_SLT, IR_ICMP_SLE,
+    IR_FCMP_FALSE = 0,
+    IR_FCMP_OEQ,
+    IR_FCMP_OGT,
+    IR_FCMP_OGE,
+    IR_FCMP_OLT,
+    IR_FCMP_OLE,
+    IR_FCMP_ONE,
+    IR_FCMP_ORD,
+    IR_FCMP_UNO,
+    IR_FCMP_UEQ,
+    IR_FCMP_UGT,
+    IR_FCMP_UGE,
+    IR_FCMP_ULT,
+    IR_FCMP_ULE,
+    IR_FCMP_UNE,
+    IR_FCMP_TRUE,
+    IR_ICMP_EQ = 32,
+    IR_ICMP_NE,
+    IR_ICMP_UGT,
+    IR_ICMP_UGE,
+    IR_ICMP_ULT,
+    IR_ICMP_ULE,
+    IR_ICMP_SGT,
+    IR_ICMP_SGE,
+    IR_ICMP_SLT,
+    IR_ICMP_SLE,
 };
 
 enum IrAtomicOp : u8 {
-    IR_ATOMIC_XCHG, IR_ATOMIC_ADD, IR_ATOMIC_SUB, IR_ATOMIC_AND, IR_ATOMIC_OR, IR_ATOMIC_XOR,
-    IR_ATOMIC_SMAX, IR_ATOMIC_SMIN, IR_ATOMIC_UMAX, IR_ATOMIC_UMIN,
+    IR_ATOMIC_XCHG,
+    IR_ATOMIC_ADD,
+    IR_ATOMIC_SUB,
+    IR_ATOMIC_AND,
+    IR_ATOMIC_OR,
+    IR_ATOMIC_XOR,
+    IR_ATOMIC_SMAX,
+    IR_ATOMIC_SMIN,
+    IR_ATOMIC_UMAX,
+    IR_ATOMIC_UMIN,
 };
 
 enum IrArrayKind : u8 {
@@ -107,6 +163,7 @@ void ir_reset(IrModule* m);
 // --- constants and types ----------------------------------------------------------------------------------
 
 IrVal ir_const_bool(IrModule* m, bool v);
+IrVal ir_const_i8(IrModule* m, u8 v);
 IrVal ir_const_i16(IrModule* m, u16 v);
 IrVal ir_const_i32(IrModule* m, u32 v);
 IrVal ir_const_i64(IrModule* m, u64 v);
@@ -133,7 +190,8 @@ void ir_seal(IrModule* m, IrBlock b);
 
 void ir_br(IrModule* m, IrBlock target);
 void ir_cbr(IrModule* m, IrVal cond, IrBlock if_true, IrBlock if_false);
-void ir_switch(IrModule* m, IrVal value, IrBlock fallback, const u32* cases, const IrBlock* targets, u32 count);
+void ir_switch(IrModule* m, IrVal value, IrBlock fallback, const u32* cases, const IrBlock* targets,
+               u32 count);
 void ir_ret(IrModule* m);
 
 // --- variables (SSA construction) ------------------------------------------------------------------------
@@ -156,14 +214,16 @@ IrVal ir_extract(IrModule* m, IrVal aggregate, u32 index);
 
 // A call of dx.op `opcode` (DXIL's numbering) with `overload` (the type the op is overloaded on, IR_VOID
 // for ops without one). The opcode constant is added as the first argument by the builder; `args` are
-// the rest. The result type comes from the op table.
+// the rest. The result type comes from the op table. Convenience for the front end: IR_VOID also selects
+// the only overload of ops that have exactly one (threadId is i32), and integer constant arguments are
+// converted to the parameter's type (an i32 constant passed for an i8 column index becomes i8).
 IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count);
 
 // Arrays of i32, addressed by element index (an i32 value).
 IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements);
 IrVal ir_load(IrModule* m, IrArray array, IrVal index);
 void ir_store(IrModule* m, IrArray array, IrVal index, IrVal value);
-IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal value); // the old value
+IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal value);  // the old value
 IrVal ir_cmpxchg(IrModule* m, IrArray array, IrVal index, IrVal compare, IrVal value); // the old value
 
 // --- passes ---------------------------------------------------------------------------------------------
@@ -180,12 +240,28 @@ void ir_dump(const IrModule* m, Text* out);
 // --- reading the module (for the DXIL backend) ------------------------------------------------------------
 //
 // After ir_optimize, blocks and instructions are read in order; values are numbered densely so the
-// writer can map them to bitcode value ids.
+// writer can map them to bitcode value ids: constants and undefs first, then instruction results in
+// block order (phis first in each block). Before ir_optimize the operands may still name values that
+// were replaced (trivial phis), so only ir_verify and ir_dump should look at an unoptimized module.
+// ir_optimize also ends building: the module is final until ir_reset.
 
 enum IrOpcode : u8 {
-    IR_OP_BINOP, IR_OP_ICMP, IR_OP_FCMP, IR_OP_SELECT, IR_OP_CAST, IR_OP_EXTRACT, IR_OP_PHI, IR_OP_DXOP,
-    IR_OP_LOAD, IR_OP_STORE, IR_OP_ATOMIC, IR_OP_CMPXCHG,
-    IR_OP_BR, IR_OP_CBR, IR_OP_SWITCH, IR_OP_RET,
+    IR_OP_BINOP,
+    IR_OP_ICMP,
+    IR_OP_FCMP,
+    IR_OP_SELECT,
+    IR_OP_CAST,
+    IR_OP_EXTRACT,
+    IR_OP_PHI,
+    IR_OP_DXOP,
+    IR_OP_LOAD,
+    IR_OP_STORE,
+    IR_OP_ATOMIC,
+    IR_OP_CMPXCHG,
+    IR_OP_BR,
+    IR_OP_CBR,
+    IR_OP_SWITCH,
+    IR_OP_RET,
 };
 
 enum IrValueKind : u8 {
@@ -195,7 +271,7 @@ enum IrValueKind : u8 {
 };
 
 struct IrInstView {
-    IrVal value;     // the instruction's own value (IR_NONE for void instructions)
+    IrVal value; // the instruction's own value (IR_NONE for void instructions)
     IrOpcode opcode;
     IrType type;     // result type
     u8 sub;          // IrBinOp / IrPred / IrCastOp / IrAtomicOp
