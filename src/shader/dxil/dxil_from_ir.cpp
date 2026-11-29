@@ -41,6 +41,7 @@ struct GepCacheEntry {
 struct DxilLowering {
     DxilModule* module;
     bool precise;
+    bool mesh_or_amplification; // the program's stage: derivatives there need a flag
     // Per program, kept for the next one.
     DxilArray<DxilValue> values; // IrVal -> DxilValue; DXIL_NO_VALUE until written
     DxilArray<DxilValue> arrays; // IrArray -> its pointer (global or alloca); DXIL_NO_VALUE if unused
@@ -270,8 +271,52 @@ static bool is_wave_op(u32 opcode) {
            (opcode >= DXOP_WaveMatch && opcode <= DXOP_WaveMultiPrefixBitCount) || opcode == DXOP_QuadVote;
 }
 
+// Ops that take implicit derivatives (DXC's OP::IsDxilOpGradient): mesh and amplification shaders that
+// use them need their own feature flag.
+static bool is_gradient_op(u32 opcode) {
+    switch (opcode) {
+    case DXOP_Sample:
+    case DXOP_SampleBias:
+    case DXOP_SampleCmp:
+    case DXOP_SampleCmpBias:
+    case DXOP_CalculateLOD:
+    case DXOP_DerivCoarseX:
+    case DXOP_DerivCoarseY:
+    case DXOP_DerivFineX:
+    case DXOP_DerivFineY:
+    case DXOP_WriteSamplerFeedback:
+    case DXOP_WriteSamplerFeedbackBias:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The first of the three texel offset arguments (the opcode is argument 0) of the sampling and load ops
+// whose offsets must be immediate unless the module declares advanced texture ops; 0 for other ops.
+// Gathers are not among them: their offsets were always programmable.
+static u32 texel_offset_arg(u32 opcode) {
+    switch (opcode) {
+    case DXOP_Sample:
+    case DXOP_SampleBias:
+    case DXOP_SampleLevel:
+    case DXOP_SampleGrad:
+    case DXOP_SampleCmp:
+    case DXOP_SampleCmpLevelZero:
+    case DXOP_SampleCmpLevel:
+    case DXOP_SampleCmpGrad:
+    case DXOP_SampleCmpBias:
+        return 7; // handle, sampler, 4 coordinates
+    case DXOP_TextureLoad:
+        return 6; // handle, mip or sample, 3 coordinates
+    default:
+        return 0;
+    }
+}
+
 // What an instruction implies, as the validator collects it (DxilShaderFlags.cpp): the types of its
-// result and operands, double conversions and divisions, and op-specific features.
+// result and operands, double conversions and divisions, and op-specific features. Each op-specific
+// rule was checked against dxil.dll's "Flags must match usage" (tests/dxil_from_ir_test.cpp).
 static void collect_flags(DxilLowering* l, const IrModule* ir, const IrInstView& in) {
     u64 f = type_flags(in.type);
     for (u32 a = 0; a < in.arg_count; a++)
@@ -286,6 +331,13 @@ static void collect_flags(DxilLowering* l, const IrModule* ir, const IrInstView&
     if (in.opcode == IR_OP_DXOP) {
         if (is_wave_op(in.aux))
             f |= DXIL_FLAG_WAVE_OPS;
+        if (l->mesh_or_amplification && is_gradient_op(in.aux))
+            f |= DXIL_FLAG_DERIVATIVES_IN_MESH;
+        // Offsets from registers (an instruction result; constants and undef count as immediate).
+        u32 offsets = texel_offset_arg(in.aux);
+        for (u32 k = offsets; offsets && k < offsets + 3 && k < in.arg_count; k++)
+            if (ir_value_kind(ir, in.args[k]) == IR_VALUE_INST)
+                f |= DXIL_FLAG_ADVANCED_TEXTURE_OPS;
         switch (in.aux) {
         case DXOP_CreateHandleFromHeap: {
             u64 sampler = 0;
@@ -302,6 +354,31 @@ static void collect_flags(DxilLowering* l, const IrModule* ir, const IrInstView&
             break;
         case DXOP_InnerCoverage:
             f |= DXIL_FLAG_INNER_COVERAGE;
+            break;
+        case DXOP_Msad:
+            f |= DXIL_FLAG_SHADER_EXTENSIONS_11_1;
+            break;
+        case DXOP_CheckAccessFullyMapped:
+            f |= DXIL_FLAG_TILED_RESOURCES;
+            break;
+        case DXOP_SampleCmpLevel:
+        case DXOP_TextureGatherRaw:
+            f |= DXIL_FLAG_ADVANCED_TEXTURE_OPS;
+            break;
+        case DXOP_TextureStoreSample:
+            f |= DXIL_FLAG_ADVANCED_TEXTURE_OPS | DXIL_FLAG_WRITEABLE_MSAA;
+            break;
+        case DXOP_SampleCmpGrad:
+        case DXOP_SampleCmpBias:
+            f |= DXIL_FLAG_SAMPLECMP_GRADIENT_BIAS;
+            break;
+        case DXOP_StartVertexLocation:
+        case DXOP_StartInstanceLocation:
+            f |= DXIL_FLAG_EXTENDED_COMMAND_INFO;
+            break;
+        case DXOP_AllocateRayQuery:
+        case DXOP_GeometryIndex:
+            f |= DXIL_FLAG_RAYTRACING_1_1;
             break;
         default:
             break;
@@ -641,6 +718,7 @@ bool dxil_from_ir(DxilLowering* l, const IrModule* ir, const DxilShaderDesc& des
     else if (!blocks)
         fail(l, "the IR has no blocks");
 
+    l->mesh_or_amplification = desc.kind == DXIL_SHADER_MESH || desc.kind == DXIL_SHADER_AMPLIFICATION;
     DxilValue entry = DXIL_NO_VALUE;
     if (!l->error[0] && resize_zeroed(l->values, ir_value_count(ir))) {
         entry = dxil_function_define(m, desc.entry_name ? desc.entry_name : "main");

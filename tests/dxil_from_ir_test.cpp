@@ -8,6 +8,8 @@
 //   - a heap texture sampled with a static sampler, plus a root SRV;
 //   - a mesh shader with a pixel shader, drawn and read back;
 //   - a program of several thousand instructions, for the lowering time.
+//   - one small program per op that implies a shader flag (msad, residency checks, advanced texture
+//     ops, register texel offsets, derivatives in mesh shaders, ...), checked by the validator.
 // Also: deterministic output, refusal of unoptimized modules and of ops the writer cannot declare.
 // GPU parts are skipped without a shader model 6.6 device; validation without dxil.dll.
 
@@ -604,6 +606,228 @@ static void test_large(Gpu* g, IDxcValidator* validator) {
     code.release();
 }
 
+// --- flags implied by single ops
+// --------------------------------------------------------------------------------
+//
+// One small compute (or mesh) program per op-specific rule, validated only: dxil.dll recomputes the
+// flags from the module and rejects any difference ("Flags must match usage").
+
+enum OpFlagCase : u32 {
+    OF_MSAD,
+    OF_CHECK_ACCESS,
+    OF_SAMPLE_CMP_LEVEL,
+    OF_SAMPLE_CMP_GRAD,
+    OF_GATHER_RAW,
+    OF_STORE_SAMPLE,
+    OF_RAY_QUERY,
+    OF_SAMPLE_OFFSET, // register texel offsets...
+    OF_SAMPLE_LEVEL_OFFSET,
+    OF_SAMPLE_GRAD_OFFSET,
+    OF_SAMPLE_CMP_LZ_OFFSET,
+    OF_LOAD_OFFSET,
+    OF_GATHER_OFFSET, // ...which gathers always allowed
+    OF_MESH_DERIVATIVE,
+    OF_MESH_SAMPLE,
+    OF_MESH_LOD,
+    OF_COUNT
+};
+
+struct OpFlagTest {
+    const char* name;
+    u64 implied; // beyond the heap flags the texture cases need
+};
+
+static const OpFlagTest k_op_flag_tests[OF_COUNT] = {
+    {"msad", DXIL_FLAG_SHADER_EXTENSIONS_11_1},
+    {"checkAccessFullyMapped", DXIL_FLAG_TILED_RESOURCES},
+    {"sampleCmpLevel", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"sampleCmpGrad", DXIL_FLAG_SAMPLECMP_GRADIENT_BIAS},
+    {"textureGatherRaw", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"textureStoreSample", DXIL_FLAG_ADVANCED_TEXTURE_OPS | DXIL_FLAG_WRITEABLE_MSAA},
+    {"allocateRayQuery", DXIL_FLAG_RAYTRACING_1_1},
+    {"sample with register offset", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"sampleLevel with register offset", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"sampleGrad with register offset", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"sampleCmpLevelZero with register offset", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"textureLoad with register offset", DXIL_FLAG_ADVANCED_TEXTURE_OPS},
+    {"textureGather with register offset", 0},
+    {"derivative in a mesh shader", DXIL_FLAG_DERIVATIVES_IN_MESH},
+    {"sample in a mesh shader", DXIL_FLAG_DERIVATIVES_IN_MESH},
+    {"calculateLOD in a mesh shader", DXIL_FLAG_DERIVATIVES_IN_MESH},
+};
+
+static DxilResource heap_texture(DxilResourceClass resource_class, DxilResourceKind kind,
+                                 DxilComponentType component_type) {
+    DxilResource r = {};
+    r.resource_class = resource_class;
+    r.kind = kind;
+    r.component_type = component_type;
+    r.component_count = 4;
+    if (kind == DXIL_KIND_TEXTURE2DMS)
+        r.sample_count = 4;
+    return r;
+}
+
+// An i32 the program stores: what op `c` computes in compute shader cases.
+static IrVal op_flag_value(OpFlagCase c, IrVal tid) {
+    IrModule* m = g_ir;
+    IrVal fz = f32c(0.0f), half = f32c(0.5f), fundef = ir_undef(m, IR_F32), iundef = ir_undef(m, IR_I32);
+    IrVal reg = binop(IR_AND, tid, c32(3)); // an offset from a register
+    DxilResource smp = {};
+    smp.resource_class = DXIL_CLASS_SAMPLER;
+    smp.kind = DXIL_KIND_SAMPLER;
+    smp.comparison = c == OF_SAMPLE_CMP_LEVEL || c == OF_SAMPLE_CMP_GRAD || c == OF_SAMPLE_CMP_LZ_OFFSET;
+    IrVal t = heap_handle(c32(1), heap_texture(DXIL_CLASS_SRV, DXIL_KIND_TEXTURE2D,
+                                               c == OF_GATHER_RAW ? DXIL_COMP_U32 : DXIL_COMP_F32));
+    IrVal s = heap_handle(c32(0), smp);
+    IrVal r = IR_NONE;
+    switch (c) {
+    case OF_MSAD: {
+        IrVal a[3] = {tid, c32(0x01020304), c32(5)};
+        return op(DXOP_Msad, IR_I32, a, 3);
+    }
+    case OF_CHECK_ACCESS: {
+        IrVal a[5] = {binding_handle(raw_uav_u0()), c32(0), iundef, c32(1), c32(4)};
+        IrVal status = ir_extract(m, op(DXOP_RawBufferLoad, IR_I32, a, 5), 4);
+        return ir_cast(m, IR_ZEXT, IR_I32, op(DXOP_CheckAccessFullyMapped, IR_I32, &status, 1));
+    }
+    case OF_RAY_QUERY: {
+        IrVal flags = c32(0);
+        return op(DXOP_AllocateRayQuery, IR_VOID, &flags, 1);
+    }
+    case OF_STORE_SAMPLE: {
+        IrVal ms = heap_handle(c32(2), heap_texture(DXIL_CLASS_UAV, DXIL_KIND_TEXTURE2DMS, DXIL_COMP_F32));
+        IrVal a[10] = {ms, c32(0), c32(0), iundef, fz, fz, fz, fz, ir_const_i8(m, 15), c32(0)};
+        op(DXOP_TextureStoreSample, IR_F32, a, 10);
+        return tid;
+    }
+    case OF_GATHER_RAW: {
+        IrVal a[8] = {t, s, half, half, fundef, fundef, c32(0), c32(0)};
+        return ir_extract(m, op(DXOP_TextureGatherRaw, IR_I32, a, 8), 0);
+    }
+    case OF_SAMPLE_CMP_LEVEL: {
+        IrVal a[11] = {t, s, half, half, fundef, fundef, c32(0), c32(0), iundef, half, fz};
+        r = op(DXOP_SampleCmpLevel, IR_F32, a, 11);
+        break;
+    }
+    case OF_SAMPLE_CMP_GRAD: {
+        IrVal a[17] = {t,    s,  half, half,   fundef, fundef, c32(0), c32(0), iundef,
+                       half, fz, fz,   fundef, fz,     fz,     fundef, fundef};
+        r = op(DXOP_SampleCmpGrad, IR_F32, a, 17);
+        break;
+    }
+    case OF_SAMPLE_OFFSET: {
+        IrVal a[10] = {t, s, half, half, fundef, fundef, reg, c32(0), iundef, fundef};
+        r = op(DXOP_Sample, IR_F32, a, 10);
+        break;
+    }
+    case OF_SAMPLE_LEVEL_OFFSET: {
+        IrVal a[10] = {t, s, half, half, fundef, fundef, c32(0), reg, iundef, fz};
+        r = op(DXOP_SampleLevel, IR_F32, a, 10);
+        break;
+    }
+    case OF_SAMPLE_GRAD_OFFSET: {
+        IrVal a[16] = {t,      s,  half, half,   fundef, fundef, reg,    c32(0),
+                       iundef, fz, fz,   fundef, fz,     fz,     fundef, fundef};
+        r = op(DXOP_SampleGrad, IR_F32, a, 16);
+        break;
+    }
+    case OF_SAMPLE_CMP_LZ_OFFSET: {
+        IrVal a[10] = {t, s, half, half, fundef, fundef, reg, c32(0), iundef, half};
+        r = op(DXOP_SampleCmpLevelZero, IR_F32, a, 10);
+        break;
+    }
+    case OF_LOAD_OFFSET: {
+        IrVal a[8] = {t, c32(0), c32(1), c32(1), iundef, reg, c32(0), iundef};
+        r = op(DXOP_TextureLoad, IR_F32, a, 8);
+        break;
+    }
+    case OF_GATHER_OFFSET: {
+        IrVal a[9] = {t, s, half, half, fundef, fundef, reg, c32(0), c32(0)};
+        r = op(DXOP_TextureGather, IR_F32, a, 9);
+        break;
+    }
+    default:
+        return tid;
+    }
+    return ir_cast(m, IR_FPTOUI, IR_I32, ir_extract(m, r, 0));
+}
+
+// A mesh shader writing one vertex whose x comes from a derivative-taking op.
+static void build_op_flag_mesh(OpFlagCase c) {
+    IrModule* m = g_ir;
+    IrVal counts[2] = {c32(1), c32(0)};
+    op(DXOP_SetMeshOutputCounts, IR_VOID, counts, 2);
+    IrVal x = ir_cast(m, IR_UITOFP, IR_F32, flat_thread_id());
+    if (c == OF_MESH_DERIVATIVE) {
+        x = op(DXOP_DerivCoarseX, IR_F32, &x, 1);
+    } else {
+        DxilResource smp = {};
+        smp.resource_class = DXIL_CLASS_SAMPLER;
+        smp.kind = DXIL_KIND_SAMPLER;
+        IrVal t = heap_handle(c32(1), heap_texture(DXIL_CLASS_SRV, DXIL_KIND_TEXTURE2D, DXIL_COMP_F32));
+        IrVal s = heap_handle(c32(0), smp);
+        IrVal fundef = ir_undef(m, IR_F32), iundef = ir_undef(m, IR_I32);
+        if (c == OF_MESH_SAMPLE) {
+            IrVal a[10] = {t, s, x, x, fundef, fundef, c32(0), c32(0), iundef, fundef};
+            x = ir_extract(m, op(DXOP_Sample, IR_F32, a, 10), 0);
+        } else {
+            IrVal a[6] = {t, s, x, x, fundef, ir_const_bool(m, true)};
+            x = op(DXOP_CalculateLOD, IR_F32, a, 6);
+        }
+    }
+    IrVal comps[4] = {x, f32c(0.0f), f32c(0.0f), f32c(1.0f)};
+    for (u32 k = 0; k < 4; k++) {
+        IrVal args[5] = {c32(0), c32(0), c32(k), comps[k], c32(0)};
+        op(DXOP_StoreVertexOutput, IR_F32, args, 5);
+    }
+}
+
+static u32 test_implied_op_flags(IDxcValidator* validator) {
+    u32 validated = 0;
+    DxilResource uav = raw_uav_u0();
+    const u64 heap_flags = DXIL_FLAG_RESOURCE_HEAP | DXIL_FLAG_SAMPLER_HEAP;
+    for (u32 c = 0; c < OF_COUNT; c++) {
+        const OpFlagTest& test = k_op_flag_tests[c];
+        bool mesh = c >= OF_MESH_DERIVATIVE;
+        begin();
+        DxilShaderDesc d;
+        if (mesh) {
+            build_op_flag_mesh((OpFlagCase)c);
+            d = {};
+            d.kind = DXIL_SHADER_MESH;
+            d.numthreads[0] = 32;
+            d.numthreads[1] = d.numthreads[2] = 1;
+            d.outputs = {k_ms_vertices, ARRAY_COUNT(k_ms_vertices)};
+            d.primitives = {k_ms_primitives, ARRAY_COUNT(k_ms_primitives)};
+            d.max_vertices = 3;
+            d.max_primitives = 1;
+            d.mesh_topology = 2;
+        } else {
+            IrVal tid = thread_id_x();
+            IrVal value = op_flag_value((OpFlagCase)c, tid);
+            store_dword(binding_handle(uav), binop(IR_SHL, tid, c32(2)), value);
+            d = compute_desc(DXIL_FLAG_RAW_STRUCTURED_BUFFERS, &uav, 1);
+        }
+        ir_ret(g_ir);
+        d.sm_minor = 8; // the newest ops among the cases
+        DxilBytes out[2];
+        if (lower(test.name, d, out)) {
+            u64 implied = dxil_lowering_stats(g_lowering).implied_flags & ~heap_flags;
+            if (implied != test.implied)
+                printf("FAIL dxil from ir: %s implies flags 0x%llx, expected 0x%llx\n", test.name,
+                       (unsigned long long)implied, (unsigned long long)test.implied);
+            CHECK(implied == test.implied);
+            bool valid = validator && dxil_validate(validator, test.name, out[0]);
+            CHECK(valid || !validator);
+            validated += valid;
+        }
+        out[0].release();
+        out[1].release();
+    }
+    return validated;
+}
+
 // --- refusals
 // ---------------------------------------------------------------------------------------------------
 
@@ -779,12 +1003,13 @@ void test_dxil_from_ir() {
     }
 
     test_large(gpu ? &g : nullptr, validator);
+    u32 flag_cases = test_implied_op_flags(validator);
     test_refusals();
     gpu_release(g);
     if (validator)
         validator->Release();
-    printf("dxil from ir: %u shaders validated, %u compute runs, %u mesh draws\n", validated, runs,
-           pipelines);
+    printf("dxil from ir: %u shaders validated (+%u single-op flag cases), %u compute runs, %u mesh draws\n",
+           validated, flag_cases, runs, pipelines);
     for (u32 s = 0; s < S_COUNT; s++)
         for (u32 h = 0; h < 2; h++)
             code[s][h].release();

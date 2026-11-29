@@ -11,9 +11,10 @@
 // the only forward references the writer needs.
 //
 // Shader flags the instructions imply (64-bit integers, doubles, native 16-bit types, wave ops, heap
-// indexing) are added to the description's flags: the validator recomputes them from the module and
-// rejects any difference, and only the lowering sees every instruction. Flags that follow from the
-// description itself (resources, signatures) stay the front end's.
+// indexing, msad, residency checks, advanced texture ops incl. register texel offsets, derivatives in
+// mesh and amplification shaders, ray queries, ...) are added to the description's flags: the validator
+// recomputes them from the module and rejects any difference, and only the lowering sees every instruction.
+// Flags that follow from the description itself (resources, signatures) stay the front end's.
 //
 // One DxilLowering per worker: it keeps its module and pools between programs, so lowering allocates
 // nothing per instruction once warm. Not thread safe.
