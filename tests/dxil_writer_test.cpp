@@ -232,6 +232,276 @@ static bool build_ps(DxilHashMode hash, DxilBytes* out) {
     return ok;
 }
 
+// --- control flow, memory and the rest of the instruction set ----------------------------------------------
+//
+// Program C (64 threads, waves of 32, constants c[0] = FLOW_X, c[1] = FLOW_Y):
+//     first = WaveReadLaneFirst(tid)                 (entry, all lanes active)
+//     lds[tid] = tid * x; barrier
+//     old = atomic add lds[tid ^ 1], 1; barrier      (each slot gets one add: old = (tid ^ 1) * x)
+//     swapped = cmpxchg lds[tid], tid * x + 1, 5      (= tid * x + 1)
+//     sum = 0 + 1 + ... + (tid & 3)                   (do-while loop: phis on a self-loop)
+//     pick = switch (tid & 3) {0: 10, 1: 20, default: 30} (phi over three predecessors)
+//     high = tid > 31 ? 1000 : 0                      (select)
+//     out[tid] = old + swapped + sum + pick + high + first + y
+// The value `twice` is defined in a block written after the block that uses it (a forward reference
+// outside phis; the defining block dominates the use).
+#define FLOW_X 7
+#define FLOW_Y 100
+
+static u32 flow_expected(u32 tid) {
+    u32 n = tid & 3;
+    u32 pick = n == 0 ? 10 : n == 1 ? 20 : 30;
+    return (tid ^ 1) * FLOW_X + tid * FLOW_X + 1 + n * (n + 1) / 2 + pick + (tid > 31 ? 1000 : 0) + (tid & ~31u) +
+           FLOW_Y + 2 * tid;
+}
+
+static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilType lds_type = dxil_type_array(m, b.i32, THREADS);
+    DxilValue lds = dxil_global(m, "lds", lds_type, DXIL_AS_GROUPSHARED, 4, DXIL_NO_VALUE, false);
+    DxilValue main = dxil_function_define(m, "main");
+    DxilBlock use = dxil_block(m); // written before `def` but dominated by it
+    DxilBlock def = dxil_block(m);
+    DxilBlock loop = dxil_block(m);
+    DxilBlock dispatch = dxil_block(m);
+    DxilBlock case0 = dxil_block(m), case1 = dxil_block(m), other = dxil_block(m), merge = dxil_block(m);
+
+    DxilResource uav = raw_uav_u0();
+    DxilResource cb = {};
+    cb.resource_class = DXIL_CLASS_CBV;
+    cb.kind = DXIL_KIND_CBUFFER;
+    cb.space = 100;
+    cb.count = 1;
+    cb.size = 32;
+    DxilResource resources[2] = {uav, cb};
+
+    // Entry: handles, ids, constants, the wave op, groupshared stores and atomics.
+    DxilValue out_handle = raw_uav_handle(b, uav, false);
+    DxilValue cb_handle;
+    {
+        DxilType params[4] = {b.i32, dxil_type_named(m, DXIL_TYPE_RESBIND), b.i32, b.i1};
+        DxilValue create = declare(b, "dx.op.createHandleFromBinding", READNONE, b.handle, params, 4);
+        DxilValue args[3] = {dxil_resource_bind(m, cb), c32(b, 0), dxil_const_i1(m, false)};
+        DxilValue h = op(b, create, OP_CREATE_HANDLE_FROM_BINDING, args, 3);
+        DxilType aparams[3] = {b.i32, b.handle, dxil_type_named(m, DXIL_TYPE_RESPROPS)};
+        DxilValue annotate = declare(b, "dx.op.annotateHandle", READNONE, b.handle, aparams, 3);
+        DxilValue aargs[2] = {h, dxil_resource_properties(m, cb)};
+        cb_handle = op(b, annotate, OP_ANNOTATE_HANDLE, aargs, 2);
+    }
+    DxilValue tid = thread_id_x(b);
+    DxilValue gi;
+    {
+        DxilType params[1] = {b.i32};
+        DxilValue fn = declare(b, "dx.op.flattenedThreadIdInGroup.i32", READNONE, b.i32, params, 1);
+        gi = op(b, fn, OP_FLAT_THREAD_ID_IN_GROUP, nullptr, 0);
+    }
+    DxilValue first;
+    {
+        DxilType params[2] = {b.i32, b.i32};
+        DxilValue fn = declare(b, "dx.op.waveReadLaneFirst.i32", WRITES, b.i32, params, 2);
+        first = op(b, fn, OP_WAVE_READ_LANE_FIRST, &tid, 1);
+    }
+    DxilValue row;
+    {
+        DxilType params[3] = {b.i32, b.handle, b.i32};
+        DxilValue fn = declare(b, "dx.op.cbufferLoadLegacy.i32", READONLY, dxil_type_named(m, DXIL_TYPE_CBUFRET_I32),
+                               params, 3);
+        DxilValue args[2] = {cb_handle, c32(b, 0)};
+        row = op(b, fn, OP_CBUFFER_LOAD_LEGACY, args, 2);
+    }
+    DxilValue x = dxil_extract(m, row, 0);
+    DxilValue y = dxil_extract(m, row, 1);
+    DxilValue barrier_fn;
+    {
+        DxilType params[2] = {b.i32, b.i32};
+        barrier_fn = declare(b, "dx.op.barrier", DXIL_ATTR_NOUNWIND | DXIL_ATTR_NODUPLICATE, b.v, params, 2);
+    }
+    DxilValue sync_lds = c32(b, 9); // sync the group + groupshared fence
+    DxilValue zero = c32(b, 0);
+    DxilValue at_gi[2] = {zero, gi};
+    DxilValue slot = dxil_gep(m, lds, at_gi, 2, false);
+    DxilValue tx = dxil_binop(m, DXIL_MUL, tid, x);
+    dxil_store(m, slot, tx, 4);
+    op(b, barrier_fn, OP_BARRIER, &sync_lds, 1);
+    DxilValue at_partner[2] = {zero, dxil_binop(m, DXIL_XOR, gi, c32(b, 1))};
+    DxilValue partner = dxil_gep(m, lds, at_partner, 2, true);
+    DxilValue old = dxil_atomic(m, DXIL_ATOMIC_ADD, partner, c32(b, 1));
+    op(b, barrier_fn, OP_BARRIER, &sync_lds, 1);
+    DxilValue swapped = dxil_cmpxchg(m, slot, dxil_binop(m, DXIL_ADD, tx, c32(b, 1)), c32(b, 5));
+    dxil_br(m, def);
+
+    // `def` (placed after `use`): twice = tid * 2.
+    dxil_set_block(m, def);
+    DxilValue twice = dxil_binop(m, DXIL_SHL, tid, c32(b, 1));
+    dxil_br(m, use);
+
+    // `use`: reads `twice` from a later block.
+    dxil_set_block(m, use);
+    DxilValue partial = dxil_binop(m, DXIL_ADD, dxil_binop(m, DXIL_ADD, old, swapped), twice);
+    DxilValue n1 = dxil_binop(m, DXIL_ADD, dxil_binop(m, DXIL_AND, tid, c32(b, 3)), c32(b, 1));
+    dxil_br(m, loop);
+
+    // Loop: i and sum are phis over the entry edge and the back edge.
+    dxil_set_block(m, loop);
+    DxilValue i = dxil_phi(m, b.i32, 2);
+    DxilValue sum = dxil_phi(m, b.i32, 2);
+    DxilValue sum_next = dxil_binop(m, DXIL_ADD, sum, i);
+    DxilValue i_next = dxil_binop(m, DXIL_ADD, i, c32(b, 1), DXIL_FLAG_NUW | DXIL_FLAG_NSW);
+    dxil_phi_incoming(m, i, 0, zero, use);
+    dxil_phi_incoming(m, i, 1, i_next, loop);
+    dxil_phi_incoming(m, sum, 0, zero, use);
+    dxil_phi_incoming(m, sum, 1, sum_next, loop);
+    dxil_cbr(m, dxil_cmp(m, DXIL_ICMP_ULT, i_next, n1), loop, dispatch);
+
+    // Switch on tid & 3.
+    dxil_set_block(m, dispatch);
+    DxilValue cases[2] = {c32(b, 0), c32(b, 1)};
+    DxilBlock targets[2] = {case0, case1};
+    dxil_switch(m, dxil_binop(m, DXIL_AND, tid, c32(b, 3)), other, cases, targets, 2);
+    dxil_set_block(m, case0);
+    dxil_br(m, merge);
+    dxil_set_block(m, case1);
+    dxil_br(m, merge);
+    dxil_set_block(m, other);
+    dxil_br(m, merge);
+
+    dxil_set_block(m, merge);
+    DxilValue pick = dxil_phi(m, b.i32, 3);
+    dxil_phi_incoming(m, pick, 0, c32(b, 10), case0);
+    dxil_phi_incoming(m, pick, 1, c32(b, 20), case1);
+    dxil_phi_incoming(m, pick, 2, c32(b, 30), other);
+    DxilValue high = dxil_select(m, dxil_cmp(m, DXIL_ICMP_UGT, tid, c32(b, 31)), c32(b, 1000), zero);
+    DxilValue total = partial;
+    DxilValue terms[5] = {sum_next, pick, high, first, y};
+    for (u32 t = 0; t < 5; t++)
+        total = dxil_binop(m, DXIL_ADD, total, terms[t]);
+    store_dword(b, out_handle, dxil_binop(m, DXIL_SHL, tid, c32(b, 2)), total);
+    dxil_ret(m);
+
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_COMPUTE;
+    d.sm_minor = 6;
+    d.flags = DXIL_FLAG_RAW_STRUCTURED_BUFFERS | DXIL_FLAG_WAVE_OPS;
+    d.numthreads[0] = THREADS;
+    d.numthreads[1] = d.numthreads[2] = 1;
+    d.wave_size = 32;
+    d.resources = resources;
+    d.resource_count = 2;
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the flow shader: %s\n", error);
+    dxil_module_destroy(m);
+    return ok;
+}
+
+// --- mesh + pixel ---------------------------------------------------------------------------------------------
+//
+// A mesh shader (32 threads) that outputs one triangle: threads 0-2 write a vertex position, thread 0
+// the indices and a per-primitive value (PSG1). The pixel shader reads SV_Position.
+
+enum : u32 {
+    OP_SET_MESH_OUTPUT_COUNTS = 168,
+    OP_EMIT_INDICES = 169,
+    OP_STORE_VERTEX_OUTPUT = 171,
+    OP_STORE_PRIMITIVE_OUTPUT = 172,
+};
+
+static const DxilSigElement k_ms_vertices[] = {
+    {"SV_Position", 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 1, 4, 0, 0, 0},
+};
+static const DxilSigElement k_ms_primitives[] = {
+    {"PRIMITIVE_TAG", 0, DXIL_SEM_ARBITRARY, DXIL_COMP_U32, DXIL_INTERP_CONSTANT, 1, 1, 0, 0, 0},
+};
+static const DxilSigElement k_mesh_ps_inputs[] = {
+    {"SV_Position", 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 1, 4, 0, 0, 0},
+};
+
+static bool build_ms(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilValue main = dxil_function_define(m, "main");
+    DxilBlock vertex = dxil_block(m), after_vertex = dxil_block(m), primitive = dxil_block(m), done = dxil_block(m);
+    DxilType counts_params[3] = {b.i32, b.i32, b.i32};
+    DxilValue set_counts = declare(b, "dx.op.setMeshOutputCounts", WRITES, b.v, counts_params, 3);
+    DxilType index_params[5] = {b.i32, b.i32, b.i32, b.i32, b.i32};
+    DxilValue emit_indices = declare(b, "dx.op.emitIndices", WRITES, b.v, index_params, 5);
+    DxilType vparams[6] = {b.i32, b.i32, b.i32, b.i8, b.f32, b.i32};
+    DxilValue store_vertex = declare(b, "dx.op.storeVertexOutput.f32", WRITES, b.v, vparams, 6);
+    DxilType pparams[6] = {b.i32, b.i32, b.i32, b.i8, b.i32, b.i32};
+    DxilValue store_primitive = declare(b, "dx.op.storePrimitiveOutput.i32", WRITES, b.v, pparams, 6);
+    DxilType tparams[1] = {b.i32};
+    DxilValue flat_id = declare(b, "dx.op.flattenedThreadIdInGroup.i32", READNONE, b.i32, tparams, 1);
+
+    DxilValue counts[2] = {c32(b, 3), c32(b, 1)};
+    op(b, set_counts, OP_SET_MESH_OUTPUT_COUNTS, counts, 2);
+    DxilValue tid = op(b, flat_id, OP_FLAT_THREAD_ID_IN_GROUP, nullptr, 0);
+    dxil_cbr(m, dxil_cmp(m, DXIL_ICMP_ULT, tid, c32(b, 3)), vertex, after_vertex);
+
+    // Vertex tid at (tid - 1, tid == 1 ? 1 : -1, 0, 1).
+    dxil_set_block(m, vertex);
+    DxilValue fx = dxil_binop(m, DXIL_SUB, dxil_cast(m, DXIL_UITOFP, b.f32, tid), dxil_const_f32(m, 1.0f), DXIL_FAST);
+    DxilValue fy = dxil_select(m, dxil_cmp(m, DXIL_ICMP_EQ, tid, c32(b, 1)), dxil_const_f32(m, 1.0f),
+                               dxil_const_f32(m, -1.0f));
+    DxilValue comps[4] = {fx, fy, dxil_const_f32(m, 0.0f), dxil_const_f32(m, 1.0f)};
+    for (u32 c = 0; c < 4; c++) {
+        DxilValue args[5] = {c32(b, 0), c32(b, 0), dxil_const_i8(m, (u8)c), comps[c], tid};
+        op(b, store_vertex, OP_STORE_VERTEX_OUTPUT, args, 5);
+    }
+    dxil_br(m, after_vertex);
+
+    dxil_set_block(m, after_vertex);
+    dxil_cbr(m, dxil_cmp(m, DXIL_ICMP_EQ, tid, c32(b, 0)), primitive, done);
+
+    dxil_set_block(m, primitive);
+    DxilValue indices[4] = {c32(b, 0), c32(b, 0), c32(b, 1), c32(b, 2)};
+    op(b, emit_indices, OP_EMIT_INDICES, indices, 4);
+    DxilValue pargs[5] = {c32(b, 0), c32(b, 0), dxil_const_i8(m, 0), c32(b, 0xC0FFEE), c32(b, 0)};
+    op(b, store_primitive, OP_STORE_PRIMITIVE_OUTPUT, pargs, 5);
+    dxil_br(m, done);
+
+    dxil_set_block(m, done);
+    dxil_ret(m);
+
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_MESH;
+    d.sm_minor = 6;
+    d.numthreads[0] = 32;
+    d.numthreads[1] = d.numthreads[2] = 1;
+    d.outputs = {k_ms_vertices, ARRAY_COUNT(k_ms_vertices)};
+    d.primitives = {k_ms_primitives, ARRAY_COUNT(k_ms_primitives)};
+    d.max_vertices = 3;
+    d.max_primitives = 1;
+    d.mesh_topology = 2;
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the mesh shader: %s\n", error);
+    dxil_module_destroy(m);
+    return ok;
+}
+
+// PS for the mesh shader: SV_Target = SV_Position.
+static bool build_mesh_ps(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilValue main = dxil_function_define(b.m, "main");
+    for (u32 c = 0; c < 4; c++)
+        store_output(b, 0, c, load_input(b, b.f32, 0, c));
+    dxil_ret(b.m);
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_PIXEL;
+    d.sm_minor = 6;
+    d.inputs = {k_mesh_ps_inputs, ARRAY_COUNT(k_mesh_ps_inputs)};
+    d.outputs = {k_ps_outputs, ARRAY_COUNT(k_ps_outputs)};
+    char error[256] = "";
+    bool ok = dxil_build_shader(b.m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the mesh pixel shader: %s\n", error);
+    dxil_module_destroy(b.m);
+    return ok;
+}
+
 // --- dxil.dll ------------------------------------------------------------------------------------------------
 
 // A blob over memory we own, for the validator.
@@ -330,6 +600,8 @@ struct Gpu {
     ID3D12Resource* readback;
     ID3D12DescriptorHeap* heap; // slot 0: raw UAV of `output`
     bool bypass;                // the runtime accepts the BYPASS digest
+    bool wave32;                // compute can run waves of 32 lanes ([WaveSize(32)])
+    bool mesh;                  // mesh shaders are supported
 };
 
 static void release(IUnknown* object) {
@@ -372,6 +644,12 @@ static bool gpu_init(Gpu& g, const char** why) {
     g.bypass = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED, &bypass,
                                                        sizeof(bypass))) &&
                bypass.Supported;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
+    g.wave32 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
+               o1.WaveOps && o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
+    g.mesh = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))) &&
+             o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     g.output = make_buffer(g.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -560,6 +838,60 @@ static void dump(const char* name, const DxilBytes& code) {
     }
 }
 
+// A mesh + pixel pipeline through a pipeline state stream.
+static bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps) {
+    ID3D12Device2* device2 = nullptr;
+    if (FAILED(g.device->QueryInterface(IID_PPV_ARGS(&device2))))
+        return false;
+    ID3D12RootSignature* root = make_root(g, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    // Subobjects are pointer-aligned: the type, then the payload.
+    struct alignas(void*) RootSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        ID3D12RootSignature* root;
+    };
+    struct alignas(void*) ShaderSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        D3D12_SHADER_BYTECODE code;
+    };
+    struct alignas(void*) TargetsSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        D3D12_RT_FORMAT_ARRAY formats;
+    };
+    struct alignas(void*) RasterSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        D3D12_RASTERIZER_DESC desc;
+    };
+    struct Stream {
+        RootSub root;
+        ShaderSub ms;
+        ShaderSub ps;
+        TargetsSub targets;
+        RasterSub raster;
+    } stream = {};
+    stream.root.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+    stream.root.root = root;
+    stream.ms.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+    stream.ms.code = {ms.data, ms.size};
+    stream.ps.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+    stream.ps.code = {ps.data, ps.size};
+    stream.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+    stream.targets.formats.NumRenderTargets = 1;
+    stream.targets.formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    stream.raster.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
+    stream.raster.desc.FillMode = D3D12_FILL_MODE_SOLID;
+    stream.raster.desc.CullMode = D3D12_CULL_MODE_NONE;
+    stream.raster.desc.DepthClipEnable = TRUE;
+    D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(stream), &stream};
+    ID3D12PipelineState* pso = nullptr;
+    HRESULT hr = root ? device2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso)) : E_FAIL;
+    if (FAILED(hr))
+        printf("FAIL dxil writer: mesh pipeline creation failed (0x%08lx)\n", (unsigned long)hr);
+    release(pso);
+    release(root);
+    release(device2);
+    return SUCCEEDED(hr);
+}
+
 static void check_store_output(const char* what, const u32* out) {
     u32 wrong = 0;
     for (u32 i = 0; i < THREADS; i++)
@@ -588,14 +920,19 @@ void test_dxil_writer() {
     }
 
     // Build every shader with both digests.
-    DxilBytes store_root[2], store_heap[2], vs[2], ps[2];
+    enum : u32 { S_STORE_ROOT, S_STORE_HEAP, S_VS, S_PS, S_FLOW, S_MS, S_MESH_PS, S_COUNT };
+    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs", "ps", "flow", "ms", "mesh_ps"};
+    DxilBytes code[S_COUNT][2];
     bool built = true;
     for (u32 h = 0; h < 2; h++) {
         DxilHashMode hash = h ? DXIL_HASH_RETAIL : DXIL_HASH_BYPASS;
-        built &= build_store_cs(false, hash, &store_root[h]);
-        built &= build_store_cs(true, hash, &store_heap[h]);
-        built &= build_vs(hash, &vs[h]);
-        built &= build_ps(hash, &ps[h]);
+        built &= build_store_cs(false, hash, &code[S_STORE_ROOT][h]);
+        built &= build_store_cs(true, hash, &code[S_STORE_HEAP][h]);
+        built &= build_vs(hash, &code[S_VS][h]);
+        built &= build_ps(hash, &code[S_PS][h]);
+        built &= build_flow_cs(hash, &code[S_FLOW][h]);
+        built &= build_ms(hash, &code[S_MS][h]);
+        built &= build_mesh_ps(hash, &code[S_MESH_PS][h]);
     }
     CHECK(built);
 
@@ -604,18 +941,15 @@ void test_dxil_writer() {
     DxcCreateInstanceProc create_validator = dxc_entry(L"dxil.dll");
     IDxcValidator* validator = nullptr;
     if (built && create_validator && SUCCEEDED(create_validator(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
-        DxilBytes* all[4] = {store_root, store_heap, vs, ps};
-        const char* names[4] = {"root UAV compute", "heap compute", "vertex shader", "pixel shader"};
-        static const char* const k_files[4] = {"store_root", "store_heap", "vs", "ps"};
-        for (u32 s = 0; s < 4; s++) {
-            dump(k_files[s], all[s][0]);
-            bool valid = validate(validator, names[s], all[s][0]);
+        for (u32 s = 0; s < S_COUNT; s++) {
+            dump(k_names[s], code[s][0]);
+            bool valid = validate(validator, k_names[s], code[s][0]);
             CHECK(valid);
             g_validated += valid;
             DxilBytes signed_copy;
-            signed_copy.append(all[s][1].data, all[s][1].size);
-            if (validate(validator, names[s], signed_copy, true))
-                CHECK(memcmp(signed_copy.data + 4, all[s][1].data + 4, 16) == 0);
+            signed_copy.append(code[s][1].data, code[s][1].size);
+            if (validate(validator, k_names[s], signed_copy, true))
+                CHECK(memcmp(signed_copy.data + 4, code[s][1].data + 4, 16) == 0);
             signed_copy.release();
         }
         validator->Release();
@@ -636,20 +970,44 @@ void test_dxil_writer() {
             const char* hash = h ? "retail hash" : "BYPASS";
             char what[64];
             snprintf(what, sizeof(what), "root UAV compute (%s)", hash);
-            bool ran = run_compute(g, what, store_root[h], BIND_ROOT_UAV, nullptr, out);
+            bool ran = run_compute(g, what, code[S_STORE_ROOT][h], BIND_ROOT_UAV, nullptr, out);
             CHECK(ran);
             if (ran)
                 check_store_output(what, out);
             g_runs += ran;
+
             snprintf(what, sizeof(what), "heap compute (%s)", hash);
-            ran = run_compute(g, what, store_heap[h], BIND_HEAP, nullptr, out);
+            ran = run_compute(g, what, code[S_STORE_HEAP][h], BIND_HEAP, nullptr, out);
             CHECK(ran);
             if (ran)
                 check_store_output(what, out);
             g_runs += ran;
-            bool linked = make_graphics_pipeline(g, vs[h], ps[h]);
+
+            if (g.wave32) {
+                snprintf(what, sizeof(what), "flow compute (%s)", hash);
+                u32 constants[8] = {FLOW_X, FLOW_Y};
+                ran = run_compute(g, what, code[S_FLOW][h], BIND_ROOT_UAV_AND_CONSTANTS, constants, out);
+                CHECK(ran);
+                u32 wrong = 0;
+                for (u32 t = 0; ran && t < THREADS; t++)
+                    if (out[t] != flow_expected(t) && wrong++ < 4)
+                        printf("FAIL dxil writer: %s: out[%u] = %u, expected %u\n", what, t, out[t], flow_expected(t));
+                CHECK(wrong == 0);
+                g_runs += ran;
+            } else if (h == 1) {
+                printf("skip dxil writer flow compute: no waves of 32 lanes\n");
+            }
+
+            bool linked = make_graphics_pipeline(g, code[S_VS][h], code[S_PS][h]);
             CHECK(linked);
             g_pipelines += linked;
+            if (g.mesh) {
+                linked = make_mesh_pipeline(g, code[S_MS][h], code[S_MESH_PS][h]);
+                CHECK(linked);
+                g_pipelines += linked;
+            } else if (h == 1) {
+                printf("skip dxil writer mesh pipeline: no mesh shaders\n");
+            }
         }
     } else if (built) {
         printf("skip dxil writer GPU runs: %s\n", why);
@@ -657,10 +1015,7 @@ void test_dxil_writer() {
     gpu_release(g);
     printf("dxil writer: %u shaders validated, %u compute runs, %u graphics pipelines\n", g_validated, g_runs,
            g_pipelines);
-    for (u32 h = 0; h < 2; h++) {
-        store_root[h].release();
-        store_heap[h].release();
-        vs[h].release();
-        ps[h].release();
-    }
+    for (u32 s = 0; s < S_COUNT; s++)
+        for (u32 h = 0; h < 2; h++)
+            code[s][h].release();
 }
