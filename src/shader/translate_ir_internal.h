@@ -283,6 +283,9 @@ IrVal ti_inline_sampler(IrTranslator& x, u32 index, bool comparison);
 // rawBufferLoad.i32 of `mask` components (bit per dword) at byte `offset`: a ResRet.i32, read with
 // ir_extract (one load, then its components).
 IrVal ti_raw_load(IrTranslator& x, IrVal handle, IrVal offset, u32 mask);
+// rawBufferStore.i32 of values[i] for each bit i of `mask` (the others are not read) at byte `offset`. A
+// side effect: under a guard where EXEC applies.
+void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal values[4], u32 mask);
 
 // --- instruction families ----------------------------------------------------------------------------
 

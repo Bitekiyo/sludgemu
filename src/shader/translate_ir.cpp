@@ -443,6 +443,15 @@ IrVal ti_raw_load(IrTranslator& x, IrVal handle, IrVal offset, u32 mask) {
     return ir_dxop(x.m, DXOP_RawBufferLoad, IR_I32, args, 5);
 }
 
+void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal values[4], u32 mask) {
+    IrVal undef = ir_undef(x.m, IR_I32);
+    IrVal args[9] = {handle, offset, undef, undef, undef, undef, undef, x.k(mask), x.k(4)};
+    for (u32 i = 0; i < 4; i++)
+        if (mask & (1u << i))
+            args[3 + i] = values[i];
+    ir_dxop(x.m, DXOP_RawBufferStore, IR_I32, args, 9);
+}
+
 IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
     x.uses_shadow = true;
     return ir_extract(x.m, ti_raw_load(x, binding_handle(x, shadow_resource()), offset, 1), 0);
