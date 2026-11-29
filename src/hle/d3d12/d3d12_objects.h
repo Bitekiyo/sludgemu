@@ -549,6 +549,13 @@ struct ConsoleQueryHeap {
 // A command signature: the layout of indirect arguments. Console layouts can include arguments
 // desktop D3D12 has no equivalent for (descriptor tables, pipeline states, padding), so the
 // description is kept and turned into desktop commands when indirect work is translated.
+enum IndirectWork : u8 {
+    INDIRECT_NONE, // no desktop equivalent: skipped
+    INDIRECT_DRAW,
+    INDIRECT_DISPATCH,
+    INDIRECT_DISPATCH_MESH,
+};
+
 struct ConsoleCommandSignature {
     ConsoleObjectHeader header;
 
@@ -556,6 +563,10 @@ struct ConsoleCommandSignature {
     u32 argument_count;
     D3D12_INDIRECT_ARGUMENT_DESC* arguments;
     void* root_signature; // console root signature (referenced), or nullptr
+    // Signatures of one draw, dispatch or mesh dispatch, whose records desktop D3D12 reads as they are:
+    // the desktop signature (else nullptr) and the work it does.
+    ID3D12CommandSignature* desktop;
+    IndirectWork work;
 };
 
 void console_query_heap_init();

@@ -17,10 +17,22 @@ static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess acce
 
 // --- draws and dispatches ----------------------------------------------------------------------------
 
+// Rows of SHADER_MESH_GROUP_ROW groups a split mesh dispatch launches at a time: desktop dispatches take
+// at most 2^22 groups.
+#define MESH_SPLIT_ROWS 64
+
 // The desktop pipeline and user data for a draw or dispatch, waiting for the pipeline to be made if
-// it is not yet. Draws are skipped when it can't be made, or isn't made within the wait budget.
-static bool prepare(ConsoleCommandList* self, bool graphics) {
+// it is not yet. Draws are skipped when it can't be made, or isn't made within the wait budget, and
+// when the work doesn't fit the pipeline (`mesh`: a mesh dispatch, which needs a mesh pipeline; draws
+// need a vertex pipeline).
+static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) {
     ListState& s = self->state;
+    if (graphics && s.pipeline && s.pipeline->mesh != mesh) {
+        LOG_W_ONCE("d3d12", "%s with a %s pipeline skipped", mesh ? "DispatchMesh" : "a draw",
+                   mesh ? "vertex" : "mesh");
+        self->skipped_draws++;
+        return false;
+    }
     ID3D12RootSignature* signature = nullptr;
     PipelineOutputs outputs = s.outputs;
     outputs.rect_list = s.topology == CONSOLE_TOPOLOGY_RECT_LIST;
@@ -99,13 +111,67 @@ static void WINAPI list_dispatch_x(ConsoleCommandList* self, UINT x, UINT y, UIN
     list_dispatch(self, x, y, z);
 }
 
-// Mesh shaders aren't translated yet: mesh draws are skipped.
-static void WINAPI list_dispatch_mesh(ConsoleCommandList*, UINT, UINT, UINT) {
-    LOG_W_ONCE("d3d12", "DispatchMesh is not translated yet; skipped");
+// Console mesh dispatches are a row of groups, as long as titles like; desktop ones take at most 65535
+// groups along each axis and 2^22 in all. Longer rows go as dispatches of whole rows of 65535 groups
+// (up to 64 rows at a time) and one of the rest, each telling the translated program where its groups
+// start in user data slot 0 (see SHADER_MESH_GROUP_ROW). Unsplit dispatches find 0 there: the user data
+// flush writes it, and splits put it back.
+static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, UINT z) {
+    if (y != 1 || z != 1) {
+        LOG_W_ONCE("d3d12",
+                   "DispatchMesh of %u x %u x %u groups (console mesh dispatches are one row) skipped", x, y,
+                   z);
+        return;
+    }
+    if (!x || !prepare(self, true, true))
+        return;
+    ID3D12GraphicsCommandList8* l = self->desktop;
+    if (x <= SHADER_MESH_GROUP_ROW) {
+        l->DispatchMesh(x, 1, 1);
+        return;
+    }
+    u32 rows = x / SHADER_MESH_GROUP_ROW;
+    u32 rest = x % SHADER_MESH_GROUP_ROW;
+    u32 base = 0;
+    while (rows) {
+        u32 n = rows < MESH_SPLIT_ROWS ? rows : MESH_SPLIT_ROWS;
+        l->SetGraphicsRoot32BitConstant(0, base, 0);
+        l->DispatchMesh(SHADER_MESH_GROUP_ROW, n, 1);
+        base += n * SHADER_MESH_GROUP_ROW;
+        rows -= n;
+    }
+    if (rest) {
+        l->SetGraphicsRoot32BitConstant(0, base, 0);
+        l->DispatchMesh(rest, 1, 1);
+    }
+    l->SetGraphicsRoot32BitConstant(0, 0, 0);
 }
 
-static void WINAPI list_execute_indirect(ConsoleCommandList*, void*, UINT, void*, UINT64, void*, UINT64) {
-    LOG_W_ONCE("d3d12", "ExecuteIndirect is not translated yet; skipped");
+// Indirect work whose signature desktop D3D12 runs as it is (see ConsoleCommandSignature): the records
+// lie in title memory as desktop reads them. Others are skipped. Desktop limits apply to what GPU work
+// writes there (mesh dispatches of more than 65535 groups don't split).
+static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signature, UINT max_count,
+                                         void* arguments, UINT64 arguments_offset, void* count_buffer,
+                                         UINT64 count_offset) {
+    ConsoleCommandSignature* sig = (ConsoleCommandSignature*)signature;
+    if (!sig || !sig->desktop) {
+        LOG_W_ONCE("d3d12", "ExecuteIndirect with a signature desktop D3D12 has no equivalent for skipped");
+        return;
+    }
+    if (!max_count)
+        return;
+    u64 base = 0, count_base = 0;
+    ID3D12Resource* args = list_resource(arguments, &base, GPU_READ);
+    ID3D12Resource* count = count_buffer ? list_resource(count_buffer, &count_base, GPU_READ) : nullptr;
+    if (!args || (count_buffer && !count)) {
+        LOG_W_ONCE("d3d12", "ExecuteIndirect with arguments outside GPU-visible memory skipped");
+        return;
+    }
+    bool graphics = sig->work != INDIRECT_DISPATCH;
+    if (!prepare(self, graphics, sig->work == INDIRECT_DISPATCH_MESH))
+        return;
+    self->desktop->ExecuteIndirect(sig->desktop, max_count, args, base + arguments_offset, count,
+                                   count ? count_base + count_offset : 0);
 }
 
 // --- copies ------------------------------------------------------------------------------------------

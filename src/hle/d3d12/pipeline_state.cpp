@@ -55,6 +55,7 @@ static void* const* g_pipeline_state_table = nullptr;
 static ID3D12Device* g_device = nullptr;
 
 static void unlist_pipeline(ConsolePipelineState* pso);
+static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
 
 static void pipeline_state_destroy(void* object) {
     ConsolePipelineState* pso = (ConsolePipelineState*)object;
@@ -129,6 +130,8 @@ void console_pipeline_state_init() {
     g_device = gpu_device(); // opens the shader cache, which holds the variants drawn before
     load_known_variants();
 }
+    if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&g_device2))))
+        g_device2 = nullptr;
 
 static ConsolePipelineState* new_pipeline_state(bool compute, void* root_signature, const void* packet,
                                                 usize packet_size) {
@@ -372,7 +375,8 @@ static void request_mesh_programs(ConsolePipelineState* pso, const ConsoleSerial
     if (root_end != CONSOLE_MESH_FIRST_USER_SGPR + g.gs_user_sgprs)
         LOG_W_ONCE(
             "d3d12",
-            "a mesh pipeline's root data ends at s%u, but its user SGPRs at s%u: draws with it are skipped",
+            "a mesh pipeline's root data ends at s%u, but its user SGPRs at s%u: its mesh shader isn't "
+            "translated",
             root_end, CONSOLE_MESH_FIRST_USER_SGPR + g.gs_user_sgprs);
     info.mesh_root_end = (u8)root_end;
     info.user_sgpr_first = CONSOLE_MESH_FIRST_USER_SGPR;
@@ -933,6 +937,60 @@ static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, con
 
 static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature) {
     const ShaderBinary& cs = pso->programs[0]->binary;
+// A pipeline state stream subobject: its type, then its description, the next one pointer aligned.
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void*) StreamPart {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+    T value;
+    StreamPart() : type(Type), value() {}
+};
+
+// Mesh pipelines take no input layout or topology type: the mesh shader says what it outputs.
+struct MeshPipelineStream {
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> signature;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sample_mask;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depth_stencil;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+};
+
+static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const PipelineOutputs& o,
+                                        ID3D12RootSignature* signature) {
+    const PipelineFixedState& f = pso->fixed;
+    const ShaderBinary& ms = pso->programs[0]->binary;
+    const ShaderBinary* ps = pso->programs[1] ? &pso->programs[1]->binary : nullptr;
+    MeshPipelineStream d;
+    d.signature.value = signature;
+    d.ms.value = {ms.dxil, ms.dxil_size};
+    if (ps)
+        d.ps.value = {ps->dxil, ps->dxil_size};
+    d.blend.value = f.blend;
+    d.sample_mask.value = o.sample_mask_override ? o.sample_mask : f.sample_mask;
+    d.rasterizer.value = f.rasterizer;
+    d.depth_stencil.value = f.depth_stencil;
+    if (o.depth_format == DXGI_FORMAT_UNKNOWN) {
+        d.depth_stencil.value.DepthEnable = FALSE;
+        d.depth_stencil.value.StencilEnable = FALSE;
+    }
+    d.targets.value.NumRenderTargets = o.render_target_count;
+    for (u32 i = 0; i < 8; i++)
+        d.targets.value.RTFormats[i] = (DXGI_FORMAT)o.render_target_formats[i];
+    d.depth_format.value = (DXGI_FORMAT)o.depth_format;
+    d.samples.value.Count = o.sample_count ? o.sample_count : 1;
+    D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(d), &d};
+    ID3D12PipelineState* desktop = nullptr;
+    HRESULT hr = g_device2 ? g_device2->CreatePipelineState(&stream, IID_PPV_ARGS(&desktop)) : E_NOINTERFACE;
+    if (FAILED(hr))
+        LOG_W("d3d12", "creating a translated mesh pipeline failed (0x%08lx): ms %016llx ps %016llx",
+              (unsigned long)hr, (unsigned long long)pso->programs[0]->key,
+              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+    return desktop;
+}
+
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
@@ -954,6 +1012,8 @@ static PipelineOutputs variant_key(const ConsolePipelineState* pso, const Pipeli
         key = *outputs;
     const ShaderProgram* ps = pso->programs[1];
     if (!pso->fixed.depth_stencil.DepthEnable && !pso->fixed.depth_stencil.StencilEnable &&
+    if (pso->mesh)
+        key.rect_list = 0; // the mesh shader decides what it draws
         !(ps && ps->binary.ps_writes_depth))
         key.depth_format = DXGI_FORMAT_UNKNOWN;
     return key;
@@ -1010,13 +1070,16 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v) {
         if (p && p->binary.sampler_count)
             sets[set_count++] = {p->binary.samplers, p->binary.sampler_count,
                                  pso->compute ? D3D12_SHADER_VISIBILITY_ALL
-                                 : i == 0     ? D3D12_SHADER_VISIBILITY_VERTEX
-                                              : D3D12_SHADER_VISIBILITY_PIXEL};
+                                 : i == 1     ? D3D12_SHADER_VISIBILITY_PIXEL
+                                 : pso->mesh  ? D3D12_SHADER_VISIBILITY_MESH
+                                              : D3D12_SHADER_VISIBILITY_VERTEX};
     }
     ID3D12RootSignature* signature = console_root_signature_desktop(pso->root_signature, sets, set_count);
     ID3D12PipelineState* desktop = nullptr;
     if (signature)
-        desktop = pso->compute ? create_compute(pso, signature) : create_graphics(pso, v->outputs, signature);
+        desktop = pso->compute ? create_compute(pso, signature)
+                  : pso->mesh  ? create_mesh(pso, v->outputs, signature)
+                               : create_graphics(pso, v->outputs, signature);
     finish_variant(v, desktop, signature);
 }
 
