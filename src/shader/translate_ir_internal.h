@@ -257,8 +257,11 @@ IrVal ti_scc(IrTranslator& x);                // i1
 // --- guards (translate_ir.cpp) -----------------------------------------------------------------------
 
 // A region only the lanes where `cond` holds run: side effects, and values that may not be computed in the
-// other lanes. Vector writes inside are plain (the join keeps the old values elsewhere). Not nested. The
-// current block changes: emitters keep no block of their own across a guard.
+// other lanes. Vector writes inside are plain (the join keeps the old values elsewhere), so the `cond` of a
+// guard around them must include the EXEC test (ti_exec_cond) of the half being emitted. Masks can't be read as bits nor tested
+// for any lane inside (only the guarded lanes would take part: ti_mask_bits and ti_wave_any fail there);
+// read them before the guard. Not nested. The current block changes: emitters keep no block of their own
+// across a guard.
 
 void ti_begin_guard(IrTranslator& x, IrVal cond);
 void ti_end_guard(IrTranslator& x);

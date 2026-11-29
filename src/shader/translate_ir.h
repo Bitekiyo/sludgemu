@@ -30,8 +30,9 @@ struct IrShaderDesc {
 
 // Development options (shader_tool's coverage reports, tests).
 struct IrTranslateOptions {
-    // Memory instructions write zeros to their destinations instead of failing translation, so that the
-    // rest of a program is translated as far as it goes. The result is not a working program.
+    // Memory instructions keep their sources alive and give their destinations unknown values instead of
+    // failing translation, so that the rest of a program is translated as far as it goes. The result is
+    // not a working program.
     bool stub_memory;
 };
 
