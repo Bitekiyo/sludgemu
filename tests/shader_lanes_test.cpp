@@ -866,10 +866,9 @@ static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RE
     list->ResourceBarrier(1, &rb);
 }
 
-// The IR front end on the same program (memory instructions stubbed: they are not ported yet): it must
-// translate to a module ir_verify accepts, except programs whose graphs the HLSL dispatches because they
-// can't be kept (irreducible, a loop with no way out), which it refuses. Until the IR runs on the GPU this
-// checks structure only. False if it failed (reported).
+// The IR front end on the same program: it must translate to a module ir_verify accepts, except programs
+// whose graphs the HLSL dispatches because they can't be kept (irreducible, a loop with no way out), which
+// it refuses. Until the IR runs on the GPU this checks structure only. False if it failed (reported).
 static IrModule* g_ir;
 static u32 g_ir_programs;
 
@@ -880,7 +879,6 @@ static bool check_ir_front_end(const u32* code, u32 size, const ShaderInfo& info
     TranslatedShader t = {};
     IrShaderDesc desc;
     IrTranslateOptions options = {};
-    options.stub_memory = true;
     bool dispatched = strstr(hlsl, "blocks dispatched: a loop with several entries") != nullptr ||
                       strstr(hlsl, "blocks dispatched: a loop with no way out") != nullptr;
     bool ok = shader_translate_ir(code, size, info, target, g_ir, &desc, &t, &options);

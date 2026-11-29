@@ -1,6 +1,8 @@
 // The IR front end (shader/translate_ir.h) on small console compute programs (assembled from the RDNA 2
 // source in the comments): what the module looks like after ir_optimize where the model promises folding
-// (vector writes under a full EXEC are plain, SCC results nobody reads cost no wave operation), the shader
+// (vector writes under a full EXEC are plain, SCC results nobody reads cost no wave operation) and where
+// memory accesses promise their shape (one load per access, one branch on a descriptor's view kind for a
+// run of reads, guards only around side effects and faulting reads where lanes may be off), the shader
 // description, and the failures that send a program to the HLSL path. Whether the modules compute the
 // right thing is for the GPU tests once they are lowered to DXIL; shader_lanes_test checks every program
 // it runs through the front end for structure.
@@ -28,6 +30,25 @@ static ShaderInfo wave64_info() {
     info.threads[1] = info.threads[2] = 1;
     info.thread_id_count = 1;
     info.wave_size = 64;
+    return info;
+}
+
+// One console wave of `wave` lanes; user data s[0:1] a root UAV, s2 a resource table, s3 a sampler table.
+static ShaderInfo memory_info(u8 wave) {
+    ShaderInfo info = wave64_info();
+    info.user_sgprs = 4;
+    info.parameter_count = 3;
+    info.parameters[1].kind = USER_DATA_RESOURCE_TABLE;
+    info.parameters[1].sgpr = 2;
+    info.parameters[1].dwords = 1;
+    info.parameters[1].range_count = 1;
+    info.parameters[1].ranges[0] = {RANGE_SRV, 0, ~0u};
+    info.parameters[2].kind = USER_DATA_SAMPLER_TABLE;
+    info.parameters[2].sgpr = 3;
+    info.parameters[2].dwords = 1;
+    info.threads[0] = wave;
+    info.wave_size = wave;
+    info.lds_bytes = 256;
     return info;
 }
 
@@ -65,11 +86,134 @@ static const u32 k_live_scc[] = {
     STORE_V4,   END,
 };
 
-static bool translate(IrModule* ir, const u32* code, u32 size, bool stub_memory, IrShaderDesc* desc,
-                      TranslatedShader* out, Text* dump) {
+// Two scalar reads through a buffer descriptor from the table that nothing writes or samples through: the
+// shadow's kind for the slot decides the view, one branch on it for both reads.
+static const u32 k_scalar_run[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf4280508, 0xfa000000, // s_buffer_load_dwordx4 s[20:23], s[16:19], 0x0
+    0xf4200608, 0xfa000010, // s_buffer_load_dword s24, s[16:19], 0x10
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0x7e020214,             // v_mov_b32_e32 v1, s20
+    0x4a020218,             // v_add_nc_u32_e32 v1, s24, v1
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
+// Reads through one descriptor with a store between them: two branches on the kind, which is read once.
+static const u32 k_scalar_split[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf4200508, 0xfa000000, // s_buffer_load_dword s20, s[16:19], 0x0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0x7e020214,             // v_mov_b32_e32 v1, s20
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    0xf4200548, 0xfa000004, // s_buffer_load_dword s21, s[16:19], 0x4
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0x7e020215,             // v_mov_b32_e32 v1, s21
+    0xe0701004, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen offset:4
+    END,
+};
+
+// A root buffer read of four dwords: one load, its components extracted; every lane runs (no guard).
+static const u32 k_root_load[] = {
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xe0381000, 0x80000402, // buffer_load_dwordx4 v[4:7], v2, s[0:3], 0 offen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x4a080f04,             // v_add_nc_u32_e32 v4, v4, v7
+    0xe0701000, 0x80000402, // buffer_store_dword v4, v2, s[0:3], 0 offen
+    END,
+};
+
+// Sampling through slot 0 with the sampler table's slot 0; slot 1 written, so read through its read-write
+// view (a typed read-write texture load).
+static const u32 k_images[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xbe8e0303,             // s_mov_b32 s14, s3
+    0xbe8f0380,             // s_mov_b32 s15, 0
+    0xf40c0406, 0xfa000000, // s_load_dwordx8 s[16:23], s[12:13], 0x0
+    0xf40c0606, 0xfa000020, // s_load_dwordx8 s[24:31], s[12:13], 0x20
+    0xf4080807, 0xfa000000, // s_load_dwordx4 s[32:35], s[14:15], 0x0
+    0x7e020d00,             // v_cvt_f32_u32_e32 v1, v0
+    0x7e040301,             // v_mov_b32_e32 v2, v1
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf09c0f08, 0x01040401, // image_sample_lz v[4:7], v[1:2], s[16:23], s[32:35] dmask:0xf dim:2D
+    0x7e020280,             // v_mov_b32_e32 v1, 0
+    0xf0001f08, 0x00060800, // image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:2D unorm
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x06081104,             // v_add_f32_e32 v4, v4, v8
+    0xf0201f08, 0x00060400, // image_store v[4:7], v[0:1], s[24:31] dmask:0xf dim:2D unorm
+    END,
+};
+
+static const u32 k_lds[] = {
+    0x34020082,             // v_lshlrev_b32_e32 v1, 2, v0
+    0xd8340000, 0x00000001, // ds_write_b32 v1, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xbf8a0000,             // s_barrier
+    0xd8800004, 0x02000001, // ds_add_rtn_u32 v2, v1, v0 offset:4
+    0xd8dc0100, 0x04000001, // ds_read2_b32 v[4:5], v1 offset1:1
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0x4a080b04,             // v_add_nc_u32_e32 v4, v4, v5
+    0x4a080504,             // v_add_nc_u32_e32 v4, v4, v2
+    0xe0701000, 0x80000401, // buffer_store_dword v4, v1, s[0:3], 0 offen
+    END,
+};
+
+// An increment no atomic does: a compare-exchange loop from the loaded value.
+static const u32 k_atomic_inc[] = {
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0x7e020287,             // v_mov_b32_e32 v1, 7
+    0xe0f05000, 0x80000102, // buffer_atomic_inc v1, v2, s[0:3], 0 offen glc
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701100, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen offset:256
+    END,
+};
+
+// Two lanes per thread: a vector read through a descriptor the shadow decides, both halves under one branch.
+static const u32 k_halves_by_kind[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0301000, 0x80040102, // buffer_load_dword v1, v2, s[16:19], 0 offen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
+// Refused as the HLSL refuses it.
+static const u32 k_signed_lds_atomic[] = {
+    0x34020082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xd8140000,
+    0x00000001, // ds_min_i32 v1, v0
+    END,
+};
+
+// A root read under a partial EXEC: guarded (root views aren't bounds-checked), the old value elsewhere.
+static const u32 k_guarded_root_load[] = {
+    0xbefe03ff, 0x000003ff, // s_mov_b32 exec_lo, 0x3ff
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xe0301000, 0x80000102, // buffer_load_dword v1, v2, s[0:3], 0 offen
+    0xbefe03c1,             // s_mov_b32 exec_lo, -1
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
+static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
+                           IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
     IrTranslateOptions options = {};
     options.stub_memory = stub_memory;
-    bool ok = shader_translate_ir(code, size, wave64_info(), {32, 32}, ir, desc, out, &options);
+    bool ok = shader_translate_ir(code, size, info, {32, 32}, ir, desc, out, &options);
     if (!ok)
         return false;
     char error[256];
@@ -80,6 +224,82 @@ static bool translate(IrModule* ir, const u32* code, u32 size, bool stub_memory,
     dump->clear();
     ir_dump(ir, dump);
     return true;
+}
+
+static bool translate(IrModule* ir, const u32* code, u32 size, bool stub_memory, IrShaderDesc* desc,
+                      TranslatedShader* out, Text* dump) {
+    return translate_with(ir, code, size, wave64_info(), stub_memory, desc, out, dump);
+}
+
+static u32 count(const Text& text, const char* what) {
+    u32 n = 0;
+    for (const char* p = text.data ? strstr(text.data, what) : nullptr; p; p = strstr(p + 1, what))
+        n++;
+    return n;
+}
+
+static bool declares(const IrShaderDesc& desc, DxilResourceClass resource_class, u32 space) {
+    for (u32 i = 0; i < desc.desc.resource_count; i++)
+        if (desc.desc.resources[i].resource_class == resource_class && desc.desc.resources[i].space == space)
+            return true;
+    return false;
+}
+
+static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
+    ShaderInfo wave32 = memory_info(32);
+
+    // One branch on the kind for the run; both arms annotate one heap handle; the kind is read once and each
+    // arm reads each access once.
+    CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "br i1") == 1);
+    CHECK(count(dump, "createHandleFromHeap") == 1);
+    CHECK(count(dump, "rawBufferLoad") == 5);
+    // Raw read-write views: the root UAV and the read-write arm.
+    CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 2);
+    CHECK((desc.desc.flags & DXIL_FLAG_RESOURCE_HEAP) != 0);
+    CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE) &&
+          declares(desc, DXIL_CLASS_UAV, 100));
+    CHECK(out.table_reach[1] == 1);
+    CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "br i1") == 2 && count(dump, "rawBufferLoad") == 5);
+
+    // A root read of four dwords: one load with all four components, no guard under the full EXEC.
+    CHECK(translate_with(ir, k_root_load, sizeof(k_root_load), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "i8 15, i32 4") == 1);
+    CHECK(count(dump, "br i1") == 0);
+
+    CHECK(translate_with(ir, k_images, sizeof(k_images), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "textureLoad") == 1 &&
+          count(dump, "textureStore") == 1);
+    CHECK(count(dump, "ResourceProperties { i32 4098, i32 1033 }") >= 1); // read-write 2D float4 texture
+    CHECK(count(dump, "br i1") == 0);
+    u64 image_flags = DXIL_FLAG_TYPED_UAV_LOAD_FORMATS | DXIL_FLAG_SAMPLER_HEAP | DXIL_FLAG_RESOURCE_HEAP;
+    CHECK((desc.desc.flags & image_flags) == image_flags);
+
+    CHECK(translate_with(ir, k_lds, sizeof(k_lds), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "groupshared") == 1 && count(dump, "atomicrmw add") == 1);
+    CHECK(count(dump, "barrier") == 1 && count(dump, "load i32") >= 2);
+
+    CHECK(translate_with(ir, k_atomic_inc, sizeof(k_atomic_inc), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "atomicCompareExchange") == 1 && count(dump, "phi") >= 1);
+
+    // Both halves of a wave64 read under one branch on the descriptor's kind.
+    CHECK(translate_with(ir, k_halves_by_kind, sizeof(k_halves_by_kind), memory_info(64), false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "br i1") == 1 && count(dump, "createHandleFromHeap") == 1);
+    CHECK(count(dump, "rawBufferLoad") == 5);
+
+    CHECK(translate_with(ir, k_guarded_root_load, sizeof(k_guarded_root_load), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "br i1") == 1 && count(dump, "phi") >= 1);
+
+    // What the HLSL refuses fails here with the same reason.
+    TranslatedShader hlsl = {};
+    CHECK(!translate_with(ir, k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, false, &desc, &out,
+                          &dump));
+    CHECK(!shader_translate(k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, {32, 32}, &hlsl));
+    CHECK(strcmp(out.error, hlsl.error) == 0 && strstr(out.error, "signed LDS atomics") != nullptr);
+    hlsl.hlsl.release();
 }
 
 void test_shader_translate_ir() {
@@ -106,9 +326,12 @@ void test_shader_translate_ir() {
     CHECK(strstr(dump.data, "waveAnyTrue") != nullptr);
     CHECK((desc.desc.flags & DXIL_FLAG_WAVE_OPS) != 0);
 
-    // Memory instructions aren't ported: the program takes the HLSL path, and says why.
-    CHECK(!translate(ir, k_full_exec, sizeof(k_full_exec), false, &desc, &out, &dump));
-    CHECK(strstr(out.error, "buffer_store_dword") != nullptr);
+    // The same programs with their memory instructions: the store to the root UAV under the full EXEC.
+    CHECK(translate(ir, k_full_exec, sizeof(k_full_exec), false, &desc, &out, &dump));
+    CHECK(strstr(dump.data, "rawBufferStore") != nullptr && strstr(dump.data, "br i1") == nullptr);
+    CHECK(declares(desc, DXIL_CLASS_UAV, 100));
+    test_memory(ir, desc, out, dump);
+
     // Only compute programs so far.
     ShaderInfo info = wave64_info();
     info.stage = SHADER_PIXEL;
