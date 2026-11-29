@@ -475,7 +475,10 @@ static bool emit_interpolation(Translator& t, const RdnaInst& in) {
                 return false;
             }
         }
-        if (in.omod || in.op_sel) {
+        // The first step's f32 result is folded into the second: its modifiers would be lost. The second
+        // step's apply to its f16 result (below); its op_sel bits 0-2 name the attribute and f32
+        // sources, which have no halves to select (the attribute's half is in the attribute field).
+        if (in.op != OP_V_INTERP_P2_F16 && (in.omod || in.op_sel)) {
             translator_fail(t, "%s with an output modifier or op_sel at 0x%x", rdna_op_name(in.op),
                             in.offset);
             return false;
@@ -504,13 +507,20 @@ static bool emit_interpolation(Translator& t, const RdnaInst& in) {
         return true;
     char chan = "xyzw"[in.attr_chan & 3];
     if (half) {
-        // The result goes to the low half; the high half is kept.
+        // The output modifier, then the clamp, before rounding to 16 bits. The result goes to the low
+        // half, or the high half with op_sel bit 3; the other half is kept.
+        static const char* const k_omod[4] = {"", " * 2.0f", " * 4.0f", " * 0.5f"};
         const char* v =
             fmt(t, "attr%u_%s_half(%c, %u)", slot, k_mode_names[mode], chan, in.attr_high ? 16u : 0u);
+        if (in.omod)
+            v = fmt(t, "(%s%s)", v, k_omod[in.omod & 3]);
         if (in.clamp)
             v = fmt(t, "saturate(%s)", v);
         const char* d = vgpr(t, in.dst[0].reg);
-        write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffff0000u) | f32tof16(%s))", d, v));
+        if (in.op_sel & 8)
+            write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffffu) | (f32tof16(%s) << 16))", d, v));
+        else
+            write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffff0000u) | f32tof16(%s))", d, v));
         return true;
     }
     // Read through a per-mode name the declarations define (see write_attribute_declarations).
