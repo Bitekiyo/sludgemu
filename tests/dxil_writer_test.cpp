@@ -248,11 +248,13 @@ static bool build_ps(DxilHashMode hash, DxilBytes* out) {
 #define FLOW_X 7
 #define FLOW_Y 100
 
+static const u32 k_flow_table[4] = {3, 1, 4, 1};
+
 static u32 flow_expected(u32 tid) {
     u32 n = tid & 3;
     u32 pick = n == 0 ? 10 : n == 1 ? 20 : 30;
     return (tid ^ 1) * FLOW_X + tid * FLOW_X + 1 + n * (n + 1) / 2 + pick + (tid > 31 ? 1000 : 0) + (tid & ~31u) +
-           FLOW_Y + 2 * tid;
+           FLOW_Y + 2 * tid + 9 * tid + k_flow_table[tid & 3];
 }
 
 static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
@@ -260,6 +262,12 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     DxilModule* m = b.m;
     DxilType lds_type = dxil_type_array(m, b.i32, THREADS);
     DxilValue lds = dxil_global(m, "lds", lds_type, DXIL_AS_GROUPSHARED, 4, DXIL_NO_VALUE, false);
+    DxilType quad = dxil_type_array(m, b.i32, 4);
+    DxilValue table_values[4];
+    for (u32 k = 0; k < 4; k++)
+        table_values[k] = dxil_const_i32(m, k_flow_table[k]);
+    DxilValue table = dxil_global(m, "table", quad, DXIL_AS_DEFAULT, 4, dxil_const_aggregate(m, quad, table_values, 4),
+                                  true);
     DxilValue main = dxil_function_define(m, "main");
     DxilBlock use = dxil_block(m); // written before `def` but dominated by it
     DxilBlock def = dxil_block(m);
@@ -329,6 +337,21 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     DxilValue old = dxil_atomic(m, DXIL_ATOMIC_ADD, partner, c32(b, 1));
     op(b, barrier_fn, OP_BARRIER, &sync_lds, 1);
     DxilValue swapped = dxil_cmpxchg(m, slot, dxil_binop(m, DXIL_ADD, tx, c32(b, 1)), c32(b, 5));
+    // A local array (alloca), the constant table, i64 and float arithmetic, a negative constant:
+    // extra = 5 * tid + table[tid & 3] + tid + 2 * tid + tid.
+    DxilValue at_lane[2] = {zero, dxil_binop(m, DXIL_AND, tid, c32(b, 3))};
+    DxilValue local = dxil_alloca(m, quad, 4);
+    DxilValue element = dxil_gep(m, local, at_lane, 2, true);
+    dxil_store(m, element, dxil_binop(m, DXIL_MUL, tid, c32(b, 5)), 4);
+    DxilValue stored = dxil_load(m, element, 4);
+    DxilValue looked_up = dxil_load(m, dxil_gep(m, table, at_lane, 2, true), 4);
+    DxilType i64 = dxil_type_int(m, 64);
+    DxilValue wide = dxil_binop(m, DXIL_MUL, dxil_cast(m, DXIL_ZEXT, i64, tid), dxil_const_i64(m, 0x100000001ull));
+    DxilValue high_half = dxil_cast(m, DXIL_TRUNC, b.i32, dxil_binop(m, DXIL_LSHR, wide, dxil_const_i64(m, 32)));
+    DxilValue doubled = dxil_cast(m, DXIL_FPTOUI, b.i32,
+                                  dxil_binop(m, DXIL_MUL, dxil_cast(m, DXIL_UITOFP, b.f32, tid), dxil_const_f32(m, 2.0f),
+                                             DXIL_FAST));
+    DxilValue same = dxil_binop(m, DXIL_ADD, dxil_binop(m, DXIL_ADD, tid, c32(b, 0xFFFFFFFBu)), c32(b, 5));
     dxil_br(m, def);
 
     // `def` (placed after `use`): twice = tid * 2.
@@ -373,8 +396,8 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     dxil_phi_incoming(m, pick, 2, c32(b, 30), other);
     DxilValue high = dxil_select(m, dxil_cmp(m, DXIL_ICMP_UGT, tid, c32(b, 31)), c32(b, 1000), zero);
     DxilValue total = partial;
-    DxilValue terms[5] = {sum_next, pick, high, first, y};
-    for (u32 t = 0; t < 5; t++)
+    DxilValue terms[10] = {sum_next, pick, high, first, y, stored, looked_up, high_half, doubled, same};
+    for (u32 t = 0; t < 10; t++)
         total = dxil_binop(m, DXIL_ADD, total, terms[t]);
     store_dword(b, out_handle, dxil_binop(m, DXIL_SHL, tid, c32(b, 2)), total);
     dxil_ret(m);
@@ -382,7 +405,7 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     DxilShaderDesc d = {};
     d.kind = DXIL_SHADER_COMPUTE;
     d.sm_minor = 6;
-    d.flags = DXIL_FLAG_RAW_STRUCTURED_BUFFERS | DXIL_FLAG_WAVE_OPS;
+    d.flags = DXIL_FLAG_RAW_STRUCTURED_BUFFERS | DXIL_FLAG_WAVE_OPS | DXIL_FLAG_INT64;
     d.numthreads[0] = THREADS;
     d.numthreads[1] = d.numthreads[2] = 1;
     d.wave_size = 32;
