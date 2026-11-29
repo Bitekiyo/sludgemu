@@ -42,8 +42,12 @@ template <typename T> struct Array {
     }
 
     void push(const T& v) {
-        if (count == capacity)
+        if (count == capacity) {
+            T copy = v; // `v` may live in this array, which reserve() moves
             reserve(count + 1);
+            data[count++] = copy;
+            return;
+        }
         data[count++] = v;
     }
 
