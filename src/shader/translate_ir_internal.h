@@ -27,6 +27,10 @@
 //   samplers (s<i> space103) and the descriptor heaps (createHandleFromHeap). Handles are made where they
 //   are used (ir_optimize merges them along the dominator tree); the helpers record which root-bound
 //   resources the program declares.
+// - Memory accesses (translate_ir_memory.cpp) are one dx.op call each, its components extracted. Reads
+//   through a descriptor whose desktop view the shadow's kind decides branch on the kind; the block driver
+//   puts a run of them through one descriptor under one branch (ti_emit_view_region), each arm emitting
+//   the run with its view forced (view_forced), the registers they write meeting at the join.
 //
 // Adding an instruction family: write `bool ti_emit_<family>(IrTranslator& x, const RdnaInst& in)` in a
 // translate_ir_<family>.cpp mirroring the HLSL emitter, using the operand readers, ti_write_vgpr /
@@ -44,6 +48,7 @@
 
 #define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
 #define TI_MAX_WAVE_CACHE 16
+#define TI_MAX_KIND_CACHE 16 // descriptors whose view kind one program block tests
 
 // What the wave operation cache remembers (see ti_mask_bits).
 enum TiWaveOp : u8 {
@@ -106,6 +111,21 @@ struct IrTranslator {
 
     bool stub_memory;  // IrTranslateOptions::stub_memory
     IrArray stub_sink; // its stand-in memory, ~0u until used
+
+    // A run of reads whose view the descriptor shadow's kind decides (ti_emit_view_region): emitted once
+    // per arm of one branch on the kind, each arm with its view forced; the tags before the run.
+    bool view_forced;
+    bool view_read_write;
+    TagState region_tags;
+    // The kind conditions of the regions in one program block (kind_cache_block: that block + 1), by
+    // descriptor value: tested once per value (see region_kind_is_uav).
+    u32 kind_cache_block;
+    u32 kind_cache_count;
+    IrVal kind_cache_descriptor[TI_MAX_KIND_CACHE];
+    IrVal kind_cache_cond[TI_MAX_KIND_CACHE];
+    // Constant data in the code read at run-time offsets: a local array per pool (t.pc_pools), ~0u where
+    // every read is at a known offset.
+    IrArray pc_array[SHADER_MAX_PC_POOLS];
 
     // Root-bound resources the program uses (root descriptors are t.root_used; user data is declared where
     // a read of it survives ir_optimize).
@@ -209,6 +229,9 @@ struct IrTranslator {
 
 // One instruction (both halves are the caller's business: see emit_lanes). Dispatches by encoding.
 bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
+// Program instruction `i` with all the bookkeeping around it (lane analysis, halves, tags after it), as
+// a block emits it.
+void ti_emit_one(IrTranslator& x, u32 i);
 
 // --- operands (translate_ir.cpp) ---------------------------------------------------------------------
 
@@ -274,6 +297,11 @@ IrVal ti_user_data(IrTranslator& x, u32 slot);
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address);
 // The descriptor shadow at shadow byte offset `offset` (no shadow_at): for the kind dword of a record.
 IrVal ti_shadow_raw(IrTranslator& x, IrVal offset);
+// shadow_at: the shadow byte offset of the dword at console heap byte address `address`.
+IrVal ti_shadow_at(IrTranslator& x, IrVal address);
+// The shadow's dwords from console heap byte address `address` on (mask: a bit per dword, which must stay
+// in one slot's descriptor): a ResRet.i32, as ti_raw_load.
+IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask);
 // The raw view of root descriptor parameter `parameter` (a ByteAddressBuffer, or an RW one for root
 // UAVs); records the use.
 IrVal ti_root_handle(IrTranslator& x, u32 parameter);
@@ -294,3 +322,11 @@ void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal value
 
 bool ti_emit_alu(IrTranslator& x, const RdnaInst& in);    // translate_ir_alu.cpp
 bool ti_emit_memory(IrTranslator& x, const RdnaInst& in); // translate_ir_memory.cpp
+// Reads through a heap descriptor whose view the shadow's kind decides (VIEW_BY_SHADOW) branch on the
+// kind. Where program instruction `first` is one, this emits it and the reads through the same descriptor
+// right after it (up to `block_end`) under one such branch, each arm reading through its view, and sets
+// *next past them; false (nothing emitted) for any other instruction. translate_ir_memory.cpp
+bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
+// What the memory instructions need from the prologue (called at its end): the constant data in the code
+// that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
+void ti_memory_prologue(IrTranslator& x);

@@ -465,17 +465,25 @@ void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal value
     ir_dxop(x.m, DXOP_RawBufferStore, IR_I32, args, 9);
 }
 
+IrVal ti_shadow_at(IrTranslator& x, IrVal address) {
+    // The dword at heap byte address a comes after the kinds of the a / 32 slots before it (shadow_at).
+    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36,
+                  "the shifts below assume 32-byte descriptors and a dword of kind after each");
+    return x.add(address, x.shli(x.lshri(address, 5u), 2u));
+}
+
 IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
     x.uses_shadow = true;
     return ir_extract(x.m, ti_raw_load(x, binding_handle(x, shadow_resource()), offset, 1), 0);
 }
 
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
-    // The dword at heap byte address a comes after the kinds of the a / 32 slots before it (shadow_at).
-    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36,
-                  "the shifts below assume 32-byte descriptors and a dword of kind after each");
-    IrVal at = x.add(address, x.shli(x.lshri(address, 5u), 2u));
-    return ti_shadow_raw(x, at);
+    return ti_shadow_raw(x, ti_shadow_at(x, address));
+}
+
+IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask) {
+    x.uses_shadow = true;
+    return ti_raw_load(x, binding_handle(x, shadow_resource()), ti_shadow_at(x, address), mask);
 }
 
 IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
@@ -723,31 +731,38 @@ static void emit_lanes(IrTranslator& x, const RdnaInst& in) {
     x.hoisted_count = 0;
 }
 
+void ti_emit_one(IrTranslator& x, u32 i) {
+    Translator& t = x.t;
+    const RdnaInst& in = t.program.insts[i];
+    t.inst_offset = in.offset;
+    t.copying = copies_tags(t, t.tags, in, i);
+    t.write_all_lanes = t.lane_write[i] != 0;
+    t.lane_written = 0;
+    x.scc_live = x.scc_live_after[i] != 0;
+    if (whole_wave(t, in))
+        ti_emit_instruction(x, in);
+    else
+        emit_lanes(x, in);
+    t.write_all_lanes = false;
+    if (x.guard_join != IR_NO_BLOCK) {
+        translator_fail(t, "IR: %s at 0x%x left a guard open", rdna_op_name(in.op), in.offset);
+        return;
+    }
+    if (!lane_write_complete(t, in, t.lane_written))
+        t.lane_check_failed = true;
+    tags_transfer(t, t.tags, in, i);
+}
+
 // A block's instructions (emit_block); t.tags ends as the state where it ends.
 static void emit_block_body(IrTranslator& x, u32 b) {
     Translator& t = x.t;
     const Block& blk = t.program.blocks[b];
     t.tags = t.block_entry[b];
-    for (u32 i = blk.first; i < blk.end && !t.failed; i++) {
-        const RdnaInst& in = t.program.insts[i];
-        t.inst_offset = in.offset;
-        t.copying = copies_tags(t, t.tags, in, i);
-        t.write_all_lanes = t.lane_write[i] != 0;
-        t.lane_written = 0;
-        x.scc_live = x.scc_live_after[i] != 0;
-        if (whole_wave(t, in))
-            ti_emit_instruction(x, in);
-        else
-            emit_lanes(x, in);
-        if (x.guard_join != IR_NO_BLOCK) {
-            translator_fail(t, "IR: %s at 0x%x left a guard open", rdna_op_name(in.op), in.offset);
-            break;
-        }
-        if (!lane_write_complete(t, in, t.lane_written))
-            t.lane_check_failed = true;
-        tags_transfer(t, t.tags, in, i);
+    for (u32 i = blk.first; i < blk.end && !t.failed;) {
+        // Reads whose view a descriptor's kind decides go in runs under one branch on it.
+        if (!ti_emit_view_region(x, i, blk.end, &i))
+            ti_emit_one(x, i++);
     }
-    t.write_all_lanes = false;
 }
 
 // --- control flow ------------------------------------------------------------------------------------
@@ -992,6 +1007,8 @@ static void emit_prologue(IrTranslator& x) {
         for (u32 lane = 0; lane < 64; lane++)
             if (t.spill_lanes[slot] & (1ull << lane))
                 write_var(x, x.spill_var[slot][lane], x.k(0));
+    if (!x.stub_memory)
+        ti_memory_prologue(x);
 }
 
 // --- the module's description ------------------------------------------------------------------------
@@ -1003,12 +1020,55 @@ static bool is_wave_op(u32 opcode) {
            opcode == DXOP_QuadVote;
 }
 
+// What module_flags needs to know about a handle value (a byte per value).
+enum : u8 {
+    HANDLE_FROM_HEAP = 1, // createHandleFromHeap, or annotated from one
+    HANDLE_UAV = 2,       // annotated as an unordered access view
+    HANDLE_TYPED = 4,     // annotated as a typed buffer or a texture
+};
+
+// Handles by value: what each annotateHandle says about its resource (two sweeps: block order needn't put
+// a handle's creation before its annotation). Null if out of memory.
+static u8* handle_kinds(const IrModule* m) {
+    u8* kinds = (u8*)calloc(ir_value_count(m) + 1, 1);
+    if (!kinds)
+        return nullptr;
+    for (u32 sweep = 0; sweep < 2; sweep++)
+        for (u32 b = 0; b < ir_block_count(m); b++) {
+            u32 n = ir_inst_count(m, b);
+            for (u32 i = 0; i < n; i++) {
+                IrInstView in = ir_inst(m, b, i);
+                if (in.opcode != IR_OP_DXOP)
+                    continue;
+                if (sweep == 0 && in.aux == DXOP_CreateHandleFromHeap) {
+                    kinds[in.value] = HANDLE_FROM_HEAP;
+                } else if (sweep == 1 && in.aux == DXOP_AnnotateHandle) {
+                    // args: opcode, handle, properties (see dxil_resource_property_words).
+                    u32 props[2] = {};
+                    ir_const_fields(m, in.args[2], props, 2);
+                    u32 kind = props[0] & 0xFF;
+                    u8 k = kinds[in.args[1]] & HANDLE_FROM_HEAP;
+                    if (props[0] & (1u << 12))
+                        k |= HANDLE_UAV;
+                    if ((kind >= DXIL_KIND_TEXTURE1D && kind <= DXIL_KIND_TYPED_BUFFER) ||
+                        kind == DXIL_KIND_TBUFFER)
+                        k |= HANDLE_TYPED;
+                    kinds[in.value] = k;
+                }
+            }
+        }
+    return kinds;
+}
+
 // The shader flags the module needs, from what it uses (the validator recomputes them, so they must be
-// exact), and whether it still reads user data after ir_optimize. Families that add operations needing
-// other flags extend this.
-static u64 module_flags(const IrModule* m, bool raw_buffers, bool* reads_user_data) {
+// exact), and whether it still reads user data after ir_optimize; false if out of memory. Families that
+// add operations needing other flags extend this.
+static bool module_flags(const IrModule* m, bool raw_buffers, u64* out, bool* reads_user_data) {
     u64 flags = raw_buffers ? DXIL_FLAG_RAW_STRUCTURED_BUFFERS : 0;
     *reads_user_data = false;
+    u8* kinds = handle_kinds(m);
+    if (!kinds)
+        return false;
     for (u32 b = 0; b < ir_block_count(m); b++) {
         u32 n = ir_inst_count(m, b);
         for (u32 i = 0; i < n; i++) {
@@ -1020,20 +1080,46 @@ static u64 module_flags(const IrModule* m, bool raw_buffers, bool* reads_user_da
                     flags |= DXIL_FLAG_INT64;
             if (in.opcode != IR_OP_DXOP)
                 continue;
-            if (is_wave_op(in.aux))
-                flags |= DXIL_FLAG_WAVE_OPS;
-            else if (in.aux == DXOP_CBufferLoadLegacy)
+            // args[0] is the opcode; resource operations take their handle in args[1].
+            switch (in.aux) {
+            case DXOP_CBufferLoadLegacy:
                 *reads_user_data = true; // the only constant buffer
-            else if (in.aux == DXOP_RawBufferLoad || in.aux == DXOP_RawBufferStore)
+                break;
+            case DXOP_RawBufferLoad:
+            case DXOP_RawBufferStore:
                 flags |= DXIL_FLAG_RAW_STRUCTURED_BUFFERS;
-            else if (in.aux == DXOP_CreateHandleFromHeap) {
+                break;
+            case DXOP_CreateHandleFromHeap: {
                 u64 sampler = 0;
-                ir_const_value(m, in.args[2], &sampler); // args[0] is the opcode
+                ir_const_value(m, in.args[2], &sampler);
                 flags |= sampler ? DXIL_FLAG_SAMPLER_HEAP : DXIL_FLAG_RESOURCE_HEAP;
+                break;
+            }
+            case DXOP_TextureLoad:
+            case DXOP_BufferLoad:
+                // Typed views of four components read through unordered access views.
+                if ((kinds[in.args[1]] & (HANDLE_UAV | HANDLE_TYPED)) == (HANDLE_UAV | HANDLE_TYPED))
+                    flags |= DXIL_FLAG_TYPED_UAV_LOAD_FORMATS;
+                break;
+            case DXOP_AtomicBinOp:
+            case DXOP_AtomicCompareExchange:
+                if (in.overload == IR_I64) {
+                    if (kinds[in.args[1]] & HANDLE_TYPED)
+                        flags |= DXIL_FLAG_ATOMIC64_TYPED;
+                    if (kinds[in.args[1]] & HANDLE_FROM_HEAP)
+                        flags |= DXIL_FLAG_ATOMIC64_HEAP;
+                }
+                break;
+            default:
+                if (is_wave_op(in.aux))
+                    flags |= DXIL_FLAG_WAVE_OPS;
+                break;
             }
         }
     }
-    return flags;
+    free(kinds);
+    *out = flags;
+    return true;
 }
 
 static u32 count_insts(const IrModule* m) {
@@ -1043,14 +1129,16 @@ static u32 count_insts(const IrModule* m) {
     return n;
 }
 
-static void describe(IrTranslator& x) {
+static bool describe(IrTranslator& x) {
     const Translator& t = x.t;
     IrShaderDesc& d = *x.desc;
     u32 n = 0;
     bool raw = x.uses_shadow || t.root_used != 0;
     // The prologue reads every user SGPR: the buffer is declared only if a read survives ir_optimize.
     bool reads_user_data = false;
-    u64 flags = module_flags(x.m, raw, &reads_user_data);
+    u64 flags = 0;
+    if (!module_flags(x.m, raw, &flags, &reads_user_data))
+        return false;
     if (reads_user_data && t.info->user_sgprs)
         d.resources[n++] = user_data_resource(t);
     if (x.uses_shadow) {
@@ -1071,6 +1159,7 @@ static void describe(IrTranslator& x) {
     s.wave_size = 32;
     s.resources = d.resources;
     s.resource_count = n;
+    return true;
 }
 
 // --- driver ------------------------------------------------------------------------------------------
@@ -1189,7 +1278,10 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     }
     if (ok) {
         desc->insts_final = count_insts(ir);
-        describe(*x);
+        if (!describe(*x)) {
+            snprintf(out->error, sizeof(out->error), "out of memory");
+            ok = false;
+        }
     }
     *recheck = x->t.lane_check_failed;
     translate_release(x->t);
