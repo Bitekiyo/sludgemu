@@ -1,7 +1,9 @@
 // Console shader translation to the IR: the DS instructions that work across the lanes of a wave rather
 // than on the group's memory: ds_bpermute_b32 (a lane read through the LDS crossbar) and ds_append /
 // ds_consume (one counter update for the whole wave). Mirrors their cases in translate_memory.cpp
-// (emit_lds, emit_bpermute): same decisions, same failures, same results. The other lane instructions
+// (emit_lds, emit_bpermute): same decisions, same failures, same results, but for ds_bpermute_b32 with two
+// lanes per thread where the lanes of one desktop half name both console halves: the HLSL picks the half
+// inside WaveReadLaneAt, in the source lane, and reads the wrong one there. The other lane instructions
 // (readlane, writelane, readfirstlane, permlane, DPP, mbcnt, masks as data) are ALU instructions and live
 // in translate_ir_alu.cpp.
 
@@ -50,16 +52,20 @@ static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
         return true;
     }
     // Two console lanes per thread (a whole-wave instruction): each half's address names one of 64 lanes,
-    // whose half picks the register and EXEC dword read. Both halves are read before either is written.
+    // whose half picks the register and EXEC dword read. The pick is the reading lane's: a select inside
+    // the read would run in the source lane, with the source lane's address. So both halves are read at
+    // the named desktop lane and the reader picks (the EXEC reads fold under a known EXEC). Both halves
+    // are read before either is written.
     IrVal results[2];
     for (u32 h = 0; h < 2; h++) {
         IrVal i = x.band(x.lshri(x.add(ti_vgpr_half(x, addr, h), x.k(offset)), 2u), x.k(63));
         IrVal upper = x.nonzero(x.band(i, x.k(32)));
         IrVal lane = x.band(i, x.k(31));
-        IrVal r = ti_read_lane(x, x.sel(upper, ti_vgpr_half(x, data, 1), ti_vgpr_half(x, data, 0)), lane);
-        IrVal exec = x.sel(upper, ti_sgpr(x, SRC_EXEC_HI), ti_sgpr(x, SRC_EXEC_LO));
-        IrVal e = x.nonzero(ti_read_lane(x, exec, lane));
-        results[h] = x.sel(e, r, x.k(0));
+        IrVal r = x.sel(upper, ti_read_lane(x, ti_vgpr_half(x, data, 1), lane),
+                        ti_read_lane(x, ti_vgpr_half(x, data, 0), lane));
+        IrVal exec = x.sel(upper, ti_read_lane(x, ti_sgpr(x, SRC_EXEC_HI), lane),
+                           ti_read_lane(x, ti_sgpr(x, SRC_EXEC_LO), lane));
+        results[h] = x.sel(x.nonzero(exec), r, x.k(0));
     }
     write_half(x, dst, 0, results[0]);
     write_half(x, dst, 1, results[1]);
