@@ -19,6 +19,15 @@ set(SLUDGE_SHADER_SOURCES
     shader/console_pipeline.cpp
     shader/console_container.h
     shader/console_container.cpp
+    shader/dxil/dxil_buffer.h
+    shader/dxil/dxil_bitstream.h
+    shader/dxil/dxil_bitstream.cpp
+    shader/dxil/dxil_module.h
+    shader/dxil/dxil_module.cpp
+    shader/dxil/dxil_shader.h
+    shader/dxil/dxil_shader.cpp
+    shader/dxil/dxil_container.h
+    shader/dxil/dxil_container.cpp
 )
 add_library(sludge_shader STATIC ${SLUDGE_SHADER_SOURCES})
 target_include_directories(sludge_shader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

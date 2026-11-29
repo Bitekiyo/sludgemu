@@ -15,6 +15,7 @@ add_executable(sludgemu_tests
     submission_test.cpp
     command_args_test.cpp
     shared_tiles_test.cpp
+    dxil_writer_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp

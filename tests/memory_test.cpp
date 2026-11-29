@@ -837,6 +837,7 @@ void test_shader_schedule();
 void test_submission();
 void test_command_args();
 void test_shared_tiles();
+void test_dxil_writer();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -873,6 +874,7 @@ int main() {
     test_shader_schedule();
     test_submission();
     test_command_args();
+    test_dxil_writer();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }
