@@ -1043,10 +1043,10 @@ static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
         e = is_float ? x.fcmp(IR_FCMP_ORD, a, b) : x.kbool(true);
     else if (!strcmp(c, "u")) // a != a || b != b
         e = is_float ? x.fcmp(IR_FCMP_UNO, a, b) : x.kbool(false);
-    else if (c[0] == 'n' && strcmp(c, "ne") != 0)
-        e = compare(x, kind, c + 1, a, b) ? x.lnot(compare(x, kind, c + 1, a, b)) : IR_NONE;
-    else
+    else if (c[0] != 'n' || !strcmp(c, "ne"))
         e = compare(x, kind, c, a, b);
+    else if ((e = compare(x, kind, c + 1, a, b)) != IR_NONE) // nge, ngt, nle, nlt, neq
+        e = x.lnot(e);
     if (!e) {
         translator_fail(x.t, "unsupported %s", name);
         return false;
