@@ -28,6 +28,10 @@ set(SLUDGE_SHADER_SOURCES
     shader/dxil/dxil_shader.cpp
     shader/dxil/dxil_container.h
     shader/dxil/dxil_container.cpp
+    shader/ir.h
+    shader/dxil_ops.h
+    shader/dxil_ops.inc
+    shader/dxil_ops.cpp
 )
 add_library(sludge_shader STATIC ${SLUDGE_SHADER_SOURCES})
 target_include_directories(sludge_shader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -43,6 +47,7 @@ add_executable(sludgemu WIN32
     common/str.h
     common/str.cpp
     common/thread_slot.h
+    common/array.h
 
     core/title.h
     core/title.cpp
