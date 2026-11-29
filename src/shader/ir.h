@@ -159,6 +159,9 @@ IrModule* ir_create();
 void ir_destroy(IrModule* m);
 // Empties the module for the next program, keeping its pools' memory.
 void ir_reset(IrModule* m);
+// The first building error (wrong operand types, an instruction after a terminator, ...), or nullptr.
+// Building goes on after one (results are undef), so a front end can check once at the end.
+const char* ir_error(const IrModule* m);
 
 // --- constants and types ----------------------------------------------------------------------------------
 
