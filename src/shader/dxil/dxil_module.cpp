@@ -1289,15 +1289,45 @@ DxilMd dxil_md_i64(DxilModule* m, u64 v) {
 
 // --- writing -----------------------------------------------------------------------------------------------
 
+// Abbreviations: records that are frequent or carry long operand lists get a compact layout (the
+// same choices as LLVM's writer). Ids are fixed per block by the definition order below.
+enum AbbrevId : u32 {
+    // VALUE_SYMTAB (BLOCKINFO)
+    A_VST_ENTRY_8 = DXIL_FIRST_APPLICATION_ABBREV,
+    A_VST_ENTRY_7,
+    A_VST_ENTRY_6,
+    // CONSTANTS (BLOCKINFO)
+    A_CST_SETTYPE = DXIL_FIRST_APPLICATION_ABBREV,
+    A_CST_INTEGER,
+    A_CST_NULL,
+    A_CST_UNDEF,
+    // FUNCTION (BLOCKINFO)
+    A_FUNC_LOAD = DXIL_FIRST_APPLICATION_ABBREV,
+    A_FUNC_BINOP,
+    A_FUNC_BINOP_FLAGS,
+    A_FUNC_CAST,
+    A_FUNC_RET_VOID,
+    A_FUNC_RET_VAL,
+    A_FUNC_GEP,
+    A_FUNC_CALL,
+    // METADATA (defined in the block)
+    A_MD_STRING = DXIL_FIRST_APPLICATION_ABBREV,
+    A_MD_NAME,
+};
+
 struct Writer {
     DxilModule* m;
     DxilBitWriter w;
-    DxilArray<u64>& r; // the record being assembled
+    DxilArray<u64>& r; // the record being assembled: [0] receives the code, operands follow
     u32 inst_id;       // value id the current instruction has (or would have)
+    u32 type_bits;     // width of a fixed field that holds any type index
+    bool forward;      // the record has a forward reference (an operand followed by its type)
 };
 
 static void rec_begin(Writer& wr) {
     wr.r.clear();
+    wr.r.push(0);
+    wr.forward = false;
 }
 
 static void rec_push(Writer& wr, u64 v) {
@@ -1310,7 +1340,78 @@ static void rec_string(Writer& wr, const char* s) {
 }
 
 static void rec_emit(Writer& wr, u32 code) {
-    wr.w.record(code, wr.r.data, wr.r.count);
+    wr.w.record(code, wr.r.data + 1, wr.r.count - 1);
+}
+
+static void rec_emit_abbrev(Writer& wr, u32 code, u32 abbrev) {
+    wr.r[0] = code;
+    wr.w.record_abbrev(abbrev, wr.r.data, wr.r.count);
+}
+
+static DxilAbbrevOp lit(u64 v) {
+    return {DXIL_ABBREV_LITERAL, v};
+}
+static DxilAbbrevOp fixed(u64 bits) {
+    return {DXIL_ABBREV_FIXED, bits};
+}
+static DxilAbbrevOp vbr(u64 bits) {
+    return {DXIL_ABBREV_VBR, bits};
+}
+static DxilAbbrevOp array() {
+    return {DXIL_ABBREV_ARRAY, 0};
+}
+static DxilAbbrevOp char6() {
+    return {DXIL_ABBREV_CHAR6, 0};
+}
+
+static void define(Writer& wr, u32 expected_id, const DxilAbbrevOp* ops, u32 count) {
+    DxilAbbrev a = {};
+    a.count = count;
+    for (u32 i = 0; i < count; i++)
+        a.ops[i] = ops[i];
+    if (wr.w.define_abbrev(a) != expected_id)
+        fail(wr.m, "abbreviation numbering mismatch");
+}
+
+static void write_blockinfo(Writer& wr) {
+    u32 tb = wr.type_bits;
+    wr.w.enter_block(DXIL_BLOCKINFO_BLOCK_ID, 2);
+    wr.w.blockinfo_target(BLOCK_VALUE_SYMTAB);
+    DxilAbbrevOp vst8[4] = {lit(1), vbr(8), array(), fixed(8)};
+    DxilAbbrevOp vst7[4] = {lit(1), vbr(8), array(), fixed(7)};
+    DxilAbbrevOp vst6[4] = {lit(1), vbr(8), array(), char6()};
+    define(wr, A_VST_ENTRY_8, vst8, 4);
+    define(wr, A_VST_ENTRY_7, vst7, 4);
+    define(wr, A_VST_ENTRY_6, vst6, 4);
+    wr.w.blockinfo_target(BLOCK_CONSTANTS);
+    DxilAbbrevOp settype[2] = {lit(CST_SETTYPE), fixed(tb)};
+    DxilAbbrevOp integer[2] = {lit(CST_INTEGER), vbr(8)};
+    DxilAbbrevOp null_value[1] = {lit(CST_NULL)};
+    DxilAbbrevOp undef[1] = {lit(CST_UNDEF)};
+    define(wr, A_CST_SETTYPE, settype, 2);
+    define(wr, A_CST_INTEGER, integer, 2);
+    define(wr, A_CST_NULL, null_value, 1);
+    define(wr, A_CST_UNDEF, undef, 1);
+    wr.w.blockinfo_target(BLOCK_FUNCTION);
+    DxilAbbrevOp load[5] = {lit(FUNC_LOAD), vbr(6), fixed(tb), vbr(4), fixed(1)};
+    DxilAbbrevOp binop[4] = {lit(FUNC_BINOP), vbr(6), vbr(6), fixed(4)};
+    DxilAbbrevOp binop_flags[5] = {lit(FUNC_BINOP), vbr(6), vbr(6), fixed(4), fixed(7)};
+    DxilAbbrevOp cast[4] = {lit(FUNC_CAST), vbr(6), fixed(tb), fixed(4)};
+    DxilAbbrevOp ret_void[1] = {lit(FUNC_RET)};
+    DxilAbbrevOp ret_val[2] = {lit(FUNC_RET), vbr(6)};
+    DxilAbbrevOp gep[5] = {lit(FUNC_GEP), fixed(1), fixed(tb), array(), vbr(6)};
+    define(wr, A_FUNC_LOAD, load, 5);
+    define(wr, A_FUNC_BINOP, binop, 4);
+    define(wr, A_FUNC_BINOP_FLAGS, binop_flags, 5);
+    define(wr, A_FUNC_CAST, cast, 4);
+    define(wr, A_FUNC_RET_VOID, ret_void, 1);
+    define(wr, A_FUNC_RET_VAL, ret_val, 2);
+    define(wr, A_FUNC_GEP, gep, 5);
+    // Calls (most DXIL records are dx.op calls): no call-site attributes and explicit-type flags are
+    // constant in our records, so they become literals.
+    DxilAbbrevOp call[5] = {lit(FUNC_CALL), lit(0), lit(CALL_EXPLICIT_TYPE), array(), vbr(6)};
+    define(wr, A_FUNC_CALL, call, 5);
+    wr.w.end_block();
 }
 
 static u64 signed_vbr(s64 v) {
@@ -1331,8 +1432,10 @@ static void rec_value(Writer& wr, DxilValue v) {
 static void rec_value_type(Writer& wr, DxilValue v) {
     u32 id = value_id(wr, v);
     rec_push(wr, (u32)(wr.inst_id - id));
-    if (id >= wr.inst_id)
+    if (id >= wr.inst_id) {
         rec_push(wr, wr.m->values[v].type);
+        wr.forward = true;
+    }
 }
 
 static void write_attributes(Writer& wr) {
@@ -1502,7 +1605,7 @@ static void write_constants(Writer& wr) {
         if (c.type != current) {
             rec_begin(wr);
             rec_push(wr, c.type);
-            rec_emit(wr, CST_SETTYPE);
+            rec_emit_abbrev(wr, CST_SETTYPE, A_CST_SETTYPE);
             current = c.type;
         }
         rec_begin(wr);
@@ -1511,7 +1614,7 @@ static void write_constants(Writer& wr) {
             u32 width = type_at(m, c.type)->a;
             s64 v = width < 64 ? (s64)(c.bits << (64 - width)) >> (64 - width) : (s64)c.bits;
             rec_push(wr, signed_vbr(v));
-            rec_emit(wr, CST_INTEGER);
+            rec_emit_abbrev(wr, CST_INTEGER, A_CST_INTEGER);
             break;
         }
         case CK_FLOAT:
@@ -1519,10 +1622,10 @@ static void write_constants(Writer& wr) {
             rec_emit(wr, CST_FLOAT);
             break;
         case CK_UNDEF:
-            rec_emit(wr, CST_UNDEF);
+            rec_emit_abbrev(wr, CST_UNDEF, A_CST_UNDEF);
             break;
         case CK_NULL:
-            rec_emit(wr, CST_NULL);
+            rec_emit_abbrev(wr, CST_NULL, A_CST_NULL);
             break;
         case CK_AGGREGATE:
             for (u32 k = 0; k < c.count; k++)
@@ -1539,13 +1642,17 @@ static void write_metadata(Writer& wr) {
     if (m->mds.count == 0 && m->named.count == 0)
         return;
     wr.w.enter_block(BLOCK_METADATA, 3);
+    DxilAbbrevOp string_ops[3] = {lit(MD_STRING), array(), fixed(8)};
+    DxilAbbrevOp name_ops[3] = {lit(MD_NAME), array(), fixed(8)};
+    define(wr, A_MD_STRING, string_ops, 3);
+    define(wr, A_MD_NAME, name_ops, 3);
     for (u32 i = 0; i < m->mds.count; i++) {
         const MdEntry& e = m->mds[i];
         rec_begin(wr);
         switch (e.kind) {
         case MK_STRING:
             rec_string(wr, string_at(m, e.a));
-            rec_emit(wr, MD_STRING);
+            rec_emit_abbrev(wr, MD_STRING, A_MD_STRING);
             break;
         case MK_VALUE:
             rec_push(wr, m->values[e.a].type);
@@ -1563,13 +1670,24 @@ static void write_metadata(Writer& wr) {
         const NamedMd& n = m->named[i];
         rec_begin(wr);
         rec_string(wr, string_at(m, n.name));
-        rec_emit(wr, MD_NAME);
+        rec_emit_abbrev(wr, MD_NAME, A_MD_NAME);
         rec_begin(wr);
         for (u32 k = 0; k < n.count; k++)
             rec_push(wr, m->md_ops[n.first + k] - 1);
         rec_emit(wr, MD_NAMED_NODE);
     }
     wr.w.end_block();
+}
+
+// A VST_CODE_ENTRY record [value id, name...] with the narrowest name encoding that fits.
+static void emit_symbol(Writer& wr) {
+    bool is_char6 = true, is_char7 = true;
+    for (u32 i = 2; i < wr.r.count; i++) {
+        u64 c = wr.r[i];
+        is_char6 &= (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_';
+        is_char7 &= c < 128;
+    }
+    rec_emit_abbrev(wr, 1, is_char6 ? A_VST_ENTRY_6 : is_char7 ? A_VST_ENTRY_7 : A_VST_ENTRY_8);
 }
 
 static void write_symbol_table(Writer& wr) {
@@ -1581,13 +1699,13 @@ static void write_symbol_table(Writer& wr) {
         rec_begin(wr);
         rec_push(wr, value_id(wr, m->globals[i].value));
         rec_string(wr, string_at(m, m->globals[i].name));
-        rec_emit(wr, 1); // VST_CODE_ENTRY
+        emit_symbol(wr);
     }
     for (u32 i = 0; i < m->functions.count; i++) {
         rec_begin(wr);
         rec_push(wr, value_id(wr, m->functions[i].value));
         rec_string(wr, string_at(m, m->functions[i].name));
-        rec_emit(wr, 1);
+        emit_symbol(wr);
     }
     wr.w.end_block();
 }
@@ -1603,13 +1721,19 @@ static void write_instruction(Writer& wr, const InstEntry& e) {
         rec_push(wr, e.sub);
         if (e.flags)
             rec_push(wr, e.flags);
-        rec_emit(wr, FUNC_BINOP);
+        if (wr.forward)
+            rec_emit(wr, FUNC_BINOP);
+        else
+            rec_emit_abbrev(wr, FUNC_BINOP, e.flags ? A_FUNC_BINOP_FLAGS : A_FUNC_BINOP);
         break;
     case IO_CAST:
         rec_value_type(wr, op[0]);
         rec_push(wr, e.type);
         rec_push(wr, e.sub);
-        rec_emit(wr, FUNC_CAST);
+        if (wr.forward)
+            rec_emit(wr, FUNC_CAST);
+        else
+            rec_emit_abbrev(wr, FUNC_CAST, A_FUNC_CAST);
         break;
     case IO_CMP:
         rec_value_type(wr, op[0]);
@@ -1643,7 +1767,7 @@ static void write_instruction(Writer& wr, const InstEntry& e) {
         rec_value_type(wr, op[0]);
         for (u32 i = 1; i < e.count; i++)
             rec_value(wr, op[i]);
-        rec_emit(wr, FUNC_CALL);
+        rec_emit_abbrev(wr, FUNC_CALL, A_FUNC_CALL);
         break;
     case IO_ALLOCA:
         rec_push(wr, op[0]);
@@ -1657,7 +1781,10 @@ static void write_instruction(Writer& wr, const InstEntry& e) {
         rec_push(wr, e.type);
         rec_push(wr, e.extra);
         rec_push(wr, 0); // not volatile
-        rec_emit(wr, FUNC_LOAD);
+        if (wr.forward)
+            rec_emit(wr, FUNC_LOAD);
+        else
+            rec_emit_abbrev(wr, FUNC_LOAD, A_FUNC_LOAD);
         break;
     case IO_STORE:
         rec_value_type(wr, op[0]);
@@ -1671,7 +1798,7 @@ static void write_instruction(Writer& wr, const InstEntry& e) {
         rec_push(wr, e.extra);
         for (u32 i = 0; i < e.count; i++)
             rec_value_type(wr, op[i]);
-        rec_emit(wr, FUNC_GEP);
+        rec_emit_abbrev(wr, FUNC_GEP, A_FUNC_GEP); // the array takes any operand list
         break;
     case IO_ATOMIC:
         rec_value_type(wr, op[0]);
@@ -1716,7 +1843,10 @@ static void write_instruction(Writer& wr, const InstEntry& e) {
     case IO_RET:
         if (e.count)
             rec_value_type(wr, op[0]);
-        rec_emit(wr, FUNC_RET);
+        if (wr.forward)
+            rec_emit(wr, FUNC_RET);
+        else
+            rec_emit_abbrev(wr, FUNC_RET, e.count ? A_FUNC_RET_VAL : A_FUNC_RET_VOID);
         break;
     }
 }
@@ -1776,12 +1906,16 @@ bool dxil_module_write(DxilModule* m, DxilBytes* out) {
     if (dxil_module_error(m))
         return false;
 
-    Writer wr = {m, DxilBitWriter(), m->record, 0};
+    u32 type_bits = 1;
+    while ((1u << type_bits) < m->types.count)
+        type_bits++;
+    Writer wr = {m, DxilBitWriter(), m->record, 0, type_bits, false};
     wr.w.magic('B', 'C', 0xC0, 0xDE);
     wr.w.enter_block(BLOCK_MODULE, 3);
     rec_begin(wr);
     rec_push(wr, 1); // version 1: relative operand ids
     rec_emit(wr, MODULE_VERSION);
+    write_blockinfo(wr);
     write_attributes(wr);
     write_types(wr);
     write_globals_and_functions(wr);
