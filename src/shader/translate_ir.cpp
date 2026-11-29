@@ -67,11 +67,22 @@ static void wave_remember(IrTranslator& x, TiWaveOp op, IrVal key, IrVal value) 
     x.wave_cache[x.wave_cache_count++] = {op, key, value};
 }
 
+// A ballot counts the lanes that run: inside a guard only the guarded ones do, so a mask's bits or a
+// whole-wave test computed there would miss the others (the HLSL emitter reads them before its guards).
+static bool outside_guard(IrTranslator& x, const char* what) {
+    if (x.guard_join == IR_NO_BLOCK)
+        return true;
+    translator_fail(x.t, "IR: %s inside a guard at 0x%x", what, x.t.inst_offset);
+    return false;
+}
+
 IrVal ti_mask_bits(IrTranslator& x, IrVal mask) {
     u64 c;
-    // Outside guards every lane of the desktop wave runs: all set and all clear masks are known.
-    if (ir_const_value(x.m, mask, &c) && (c == 0 || x.guard_join == IR_NO_BLOCK))
+    // All set and all clear masks are known whichever lanes run.
+    if (ir_const_value(x.m, mask, &c))
         return x.k(c ? 0xFFFFFFFFu : 0u);
+    if (!outside_guard(x, "lane mask read as bits"))
+        return x.k(0);
     IrVal cached = wave_cached(x, TI_WAVE_BALLOT, mask);
     if (cached)
         return cached;
@@ -83,8 +94,10 @@ IrVal ti_mask_bits(IrTranslator& x, IrVal mask) {
 
 IrVal ti_wave_any(IrTranslator& x, IrVal cond) {
     u64 c;
-    if (ir_const_value(x.m, cond, &c) && (c == 0 || x.guard_join == IR_NO_BLOCK))
+    if (ir_const_value(x.m, cond, &c))
         return cond;
+    if (!outside_guard(x, "whole-wave test"))
+        return x.kbool(false);
     IrVal cached = wave_cached(x, TI_WAVE_ANY, cond);
     if (cached)
         return cached;
@@ -458,8 +471,10 @@ IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
 }
 
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
-    // The dword at heap byte address a comes after the kinds of the a / 32 slots before it.
-    IrVal at = x.add(address, x.shl(x.lshr(address, x.k(5)), x.k(2)));
+    // The dword at heap byte address a comes after the kinds of the a / 32 slots before it (shadow_at).
+    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36,
+                  "the shifts below assume 32-byte descriptors and a dword of kind after each");
+    IrVal at = x.add(address, x.shli(x.lshri(address, 5u), 2u));
     return ti_shadow_raw(x, at);
 }
 
