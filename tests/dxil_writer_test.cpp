@@ -154,6 +154,35 @@ static bool build_store_cs(bool from_heap, DxilHashMode hash, DxilBytes* out) {
     return ok;
 }
 
+// Program F: the same stores computed in native 16-bit integers: out[tid] = zext(i16(tid) * 3) + 1.
+static bool build_store16_cs(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilType i16 = dxil_type_int(m, 16);
+    DxilValue main = dxil_function_define(m, "main");
+    DxilResource uav = raw_uav_u0();
+    DxilValue h = raw_uav_handle(b, uav, false);
+    DxilValue tid = thread_id_x(b);
+    DxilValue narrow = dxil_binop(m, DXIL_MUL, dxil_cast(m, DXIL_TRUNC, i16, tid), dxil_const_int(m, i16, 3));
+    DxilValue value = dxil_binop(m, DXIL_ADD, dxil_cast(m, DXIL_ZEXT, b.i32, narrow), c32(b, 1));
+    store_dword(b, h, dxil_binop(m, DXIL_SHL, tid, c32(b, 2)), value);
+    dxil_ret(m);
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_COMPUTE;
+    d.sm_minor = 6;
+    d.flags = DXIL_FLAG_RAW_STRUCTURED_BUFFERS | DXIL_FLAG_LOW_PRECISION | DXIL_FLAG_NATIVE_LOW_PRECISION;
+    d.numthreads[0] = THREADS;
+    d.numthreads[1] = d.numthreads[2] = 1;
+    d.resources = &uav;
+    d.resource_count = 1;
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the 16-bit store shader: %s\n", error);
+    dxil_module_destroy(m);
+    return ok;
+}
+
 // --- vertex + pixel pair ---------------------------------------------------------------------------------
 
 static const DxilSigElement k_vs_inputs[] = {
@@ -805,6 +834,7 @@ struct Gpu {
     bool bypass;                // the runtime accepts the BYPASS digest
     bool wave32;                // compute can run waves of 32 lanes ([WaveSize(32)])
     bool mesh;                  // mesh shaders are supported
+    bool native16;              // native 16-bit shader operations are supported
 };
 
 static void release(IUnknown* object) {
@@ -850,6 +880,9 @@ static bool gpu_init(Gpu& g, const char** why) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
     g.wave32 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
                o1.WaveOps && o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+    g.native16 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
+                 o4.Native16BitShaderOpsSupported;
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
     g.mesh = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))) &&
              o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
@@ -1201,9 +1234,9 @@ void test_dxil_writer() {
     }
 
     // Build every shader with both digests.
-    enum : u32 { S_STORE_ROOT, S_STORE_HEAP, S_VS, S_PS, S_FLOW, S_MS, S_MESH_PS, S_SAMPLE, S_COUNT };
-    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs",      "ps",
-                                                 "flow",       "ms",         "mesh_ps", "sample"};
+    enum : u32 { S_STORE_ROOT, S_STORE_HEAP, S_VS, S_PS, S_FLOW, S_MS, S_MESH_PS, S_SAMPLE, S_STORE16, S_COUNT };
+    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs",     "ps",     "flow",
+                                                 "ms",         "mesh_ps",    "sample", "store16"};
     DxilBytes code[S_COUNT][2];
     bool built = true;
     for (u32 h = 0; h < 2; h++) {
@@ -1216,6 +1249,7 @@ void test_dxil_writer() {
         built &= build_ms(hash, &code[S_MS][h]);
         built &= build_mesh_ps(hash, &code[S_MESH_PS][h]);
         built &= build_sample_cs(hash, &code[S_SAMPLE][h]);
+        built &= build_store16_cs(hash, &code[S_STORE16][h]);
     }
     CHECK(built);
 
@@ -1266,6 +1300,17 @@ void test_dxil_writer() {
             if (ran)
                 check_store_output(what, out);
             g_runs += ran;
+
+            if (g.native16) {
+                snprintf(what, sizeof(what), "16-bit compute (%s)", hash);
+                ran = run_compute(g, what, code[S_STORE16][h], BIND_ROOT_UAV, nullptr, out);
+                CHECK(ran);
+                if (ran)
+                    check_store_output(what, out);
+                g_runs += ran;
+            } else if (h == 1) {
+                printf("skip dxil writer 16-bit compute: no native 16-bit shader ops\n");
+            }
 
             snprintf(what, sizeof(what), "sampling compute (%s)", hash);
             ran = run_compute(g, what, code[S_SAMPLE][h], BIND_SAMPLE, nullptr, out);

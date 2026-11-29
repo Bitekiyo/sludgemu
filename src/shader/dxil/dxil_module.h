@@ -158,6 +158,9 @@ void dxil_module_destroy(DxilModule* m);
 void dxil_module_reset(DxilModule* m);
 // The first error, or nullptr.
 const char* dxil_module_error(const DxilModule* m);
+// Native 16-bit types (DXC's -enable-16bit-types): selects the data layout with naturally aligned
+// i8/i16/half. dxil_shader_metadata sets it from DXIL_FLAG_NATIVE_LOW_PRECISION.
+void dxil_module_set_native_16bit(DxilModule* m, bool native);
 // Records an error (if none yet), for layers built on the module (metadata, lowering).
 void dxil_module_fail(DxilModule* m, const char* format, ...);
 
