@@ -16,6 +16,7 @@ add_executable(sludgemu_tests
     command_args_test.cpp
     shared_tiles_test.cpp
     dxil_writer_test.cpp
+    dxil_from_ir_test.cpp
     dxil_test_gpu.h
     dxil_test_gpu.cpp
     shader_ir_test.cpp
