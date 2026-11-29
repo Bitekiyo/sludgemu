@@ -36,6 +36,7 @@ static u32 read_u32(const u8* p) {
 
 #define PART_DXIL 0x4C495844u // "DXIL"
 #define PART_ISG1 0x31475349u // "ISG1": input signature
+#define PART_OSG1 0x3147534Fu // "OSG1": output signature
 
 // A part of a DXBC container, or nullptr.
 static const u8* container_part(const u8* b, usize size, u32 fourcc, u32* part_size) {
@@ -59,12 +60,12 @@ static const u8* container_part(const u8* b, usize size, u32 fourcc, u32* part_s
     return nullptr;
 }
 
-// The input signature: element count, offset of the elements, then 32-byte elements (stream, semantic
-// name offset, semantic index, system value, component type, register, mask byte, read mask byte,
-// minimum precision); names are NUL terminated, at offsets from the part's start.
+// A signature: element count, offset of the elements, then 32-byte elements (stream, semantic name
+// offset, semantic index, system value, component type, register, mask byte, read mask byte, minimum
+// precision); names are NUL terminated, at offsets from the part's start.
 #define SIGNATURE_ELEMENT_SIZE 32
 
-static bool read_inputs(const u8* isg, u32 size, ConsoleContainerShader* out) {
+static bool read_signature(const u8* isg, u32 size, ContainerInput* list, u8* list_count) {
     if (size < 8)
         return false;
     u32 count = read_u32(isg), at = read_u32(isg + 4);
@@ -75,15 +76,16 @@ static bool read_inputs(const u8* isg, u32 size, ConsoleContainerShader* out) {
         u32 name = read_u32(e + 4);
         if (name >= size || !memchr(isg + name, 0, size - name))
             return false;
-        if (read_u32(e + 12) != 0) // system values don't come from the input layout
+        if (read_u32(e + 12) != 0) // system values don't come from the input layout or parameter exports
             continue;
-        if (out->input_count == CONTAINER_MAX_INPUTS || read_u32(e + 20) > 255)
+        if (*list_count == CONTAINER_MAX_INPUTS || read_u32(e + 20) > 255)
             return false;
-        ContainerInput& in = out->inputs[out->input_count++];
+        ContainerInput& in = list[(*list_count)++];
         in.semantic = (const char*)isg + name;
         in.semantic_index = read_u32(e + 8);
         in.reg = (u8)read_u32(e + 20);
         in.mask = e[24] & 0xF;
+        in.used = e[25] & 0xF;
     }
     return true;
 }
@@ -153,11 +155,15 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         out->user_sgprs = (u8)((read_u32(object + VS_RSRC2) >> 1) & 31);
         u32 isg_size = 0;
         const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
-        if (!isg || !read_inputs(isg, isg_size, out)) {
+        if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count)) {
             *error = "vertex shader container without a readable input signature";
             console_container_close(out);
             return false;
         }
+        u32 osg_size = 0;
+        const u8* osg = container_part((const u8*)bytecode, size, PART_OSG1, &osg_size);
+        if (!osg || !read_signature(osg, osg_size, out->outputs, &out->output_count))
+            out->output_count = 0; // pixel inputs then read the exports of their own number
         return true;
     }
     if (stage != SHADER_PIXEL) {
@@ -167,6 +173,10 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     }
     out->user_sgprs = (u8)((read_u32(object + PS_RSRC2) >> 1) & 31);
     out->ps_input_addr = read_u32(object + PS_INPUT_ADDR);
+    u32 isg_size = 0;
+    const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
+    if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count))
+        out->input_count = 0; // read as the exports of their own number
     u32 target_mask = read_u32(object + PS_TARGET_MASK);
     u32 patch_dwords = read_u32(object + PS_PATCH_DWORDS);
     if (patch_dwords > EXPORT_VARIANT_DWORDS) {
