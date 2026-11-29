@@ -119,6 +119,22 @@ inline bool sgpr_constant(const TagState& s, u32 reg, u32* value) {
 
 #define NO_DESCRIPTOR 0xFFFF
 
+// Mesh shaders (see write_mesh_head): the SGPR holding the wave's index in the group (bits 27:24), the
+// VGPR holding the thread's vertex index (the group's index times its threads, plus the thread's), the
+// most vertices or primitives a desktop group outputs and the most threads it has.
+#define MESH_WAVE_INFO_SGPR      3
+#define MESH_VERTEX_VGPR         5
+#define MESH_INPUT_VGPRS         8 // VGPRs the geometry stage starts with
+#define MESH_MAX_OUTPUTS         256
+#define MESH_MAX_DESKTOP_THREADS 128
+#define MESH_TOPOLOGY_LINES      2 // ShaderInfo::mesh_topology (else triangles)
+#define SENDMSG_GS_ALLOC_REQ     9 // s_sendmsg: the group's vertex and primitive counts (in m0)
+
+// One past the last user SGPR.
+inline u32 mesh_user_end(const ShaderInfo& info) {
+    return info.user_sgpr_first + info.user_sgprs;
+}
+
 // A pixel shader attribute read: which components, and how it is interpolated.
 enum Interpolation : u8 {
     INTERP_NONE,
@@ -189,6 +205,7 @@ struct Translator {
     u8 position_exported;
     bool clip_written; // vertex shaders: clip (cull) distances exported, declared from vs_out_cntl
     bool cull_written;
+    bool mesh_primitive_exported;
     u8 target_compressed[8];
     // Pixel shaders without a color or depth export: main returns nothing (see emit_program).
     bool ps_without_outputs;

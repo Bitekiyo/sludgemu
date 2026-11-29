@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "shader/console_pipeline.h"
 #include "shader/rdna.h"
 #include "shader/translate_internal.h"
 
@@ -1281,7 +1282,13 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
     // Exact lanes: the registers the program starts without a value in are 0 in the translation, the
     // same as a mask or as data (see merge_tag). Code joins paths that wrote a mask with paths that left
     // the register alone (and masks it with an empty EXEC there).
-    if (t.exact) {
+    if (t.exact && info.stage == SHADER_MESH) {
+        // Mesh shaders start with the wave's place in the group (s3) and their user SGPRs; the console
+        // driver's own registers among them (s8..s15) hold nothing translated code can have.
+        for (u32 r = 0; r < SRC_EXEC_LO; r++)
+            if (r != MESH_WAVE_INFO_SGPR && (r < CONSOLE_MESH_FIRST_ROOT_SGPR || r >= mesh_user_end(info)))
+                s.unwritten[r / 64] |= 1ull << (r % 64);
+    } else if (t.exact) {
         u32 inputs = info.user_sgprs;
         for (u32 axis = 0; axis < 3; axis++)
             inputs += (info.group_id_mask >> axis) & 1u;
@@ -1609,8 +1616,11 @@ static bool analyze_liveness(Translator& t) {
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
             const RdnaInst& in = p.insts[i];
             u64 reads[2] = {}, writes[2] = {};
+            // Image loads, stores and atomics name no sampler, whatever the sampler field holds.
+            bool sampler_unused = in.enc == ENC_MIMG && in.op < OP_IMAGE_SAMPLE;
             for (u32 j = 0; j < in.num_src; j++)
-                mark_sgprs(reads, in.src[j], operand_count(in.src[j]));
+                if (!(sampler_unused && j == 2))
+                    mark_sgprs(reads, in.src[j], operand_count(in.src[j]));
             if (in.op == OP_S_CBRANCH_VCCZ || in.op == OP_S_CBRANCH_VCCNZ || in.op == OP_V_DIV_FMAS_F32 ||
                 in.op == OP_V_DIV_FMAS_F64)
                 reads[SRC_VCC_LO / 64] |= 3ull << (SRC_VCC_LO % 64);
@@ -1802,16 +1812,33 @@ static void release(Translator& t) {
     t.body.release();
 }
 
-// Exact lanes for compute (see translate.h): desktop waves of 32 lanes, one console wave each.
+// The group size a mesh program's prologue assumes, where it says: it turns the first thread's vertex
+// index (v5) into the group's index with a shift by log2 of the threads per group. 0 if it doesn't.
+static u32 mesh_prologue_threads(const Translator& t) {
+    const Program& p = t.program;
+    for (u32 i = 0; i < p.count && i < 32; i++) {
+        const RdnaInst& in = p.insts[i];
+        bool shift = in.op == OP_V_LSHRREV_B32 && in.dst[0].kind == OPND_VGPR &&
+                     in.dst[0].reg == MESH_VERTEX_VGPR && in.src[1].kind == OPND_VGPR &&
+                     in.src[1].reg == MESH_VERTEX_VGPR;
+        // Inline integers 0..30 are encoded as 128..158.
+        if (shift && in.src[0].kind == OPND_INLINE && in.src[0].reg >= 128 && in.src[0].reg <= 158)
+            return 1u << (in.src[0].reg - 128);
+    }
+    return 0;
+}
+
+// Exact lanes for compute and mesh shaders (see translate.h): desktop waves of 32 lanes, one console
+// wave each.
 static bool choose_lanes(Translator& t) {
     const ShaderInfo& info = *t.info;
     t.lanes = 1;
-    t.exact = info.stage == SHADER_COMPUTE;
+    t.exact = info.stage == SHADER_COMPUTE || info.stage == SHADER_MESH;
     if (!t.exact)
         return true;
     u32 console_wave = t.wave32 ? 32u : 64u;
     if (t.target->wave_min > 32 || t.target->wave_max < 32) {
-        translator_fail(t, "desktop compute waves of %u-%u lanes cannot run a wave%u program lane for lane",
+        translator_fail(t, "desktop waves of %u-%u lanes cannot run a wave%u program lane for lane",
                         t.target->wave_min, t.target->wave_max, console_wave);
         return false;
     }
@@ -1819,9 +1846,25 @@ static bool choose_lanes(Translator& t) {
     u32 threads = 1;
     for (u32 i = 0; i < 3; i++)
         threads *= info.threads[i] ? info.threads[i] : 1u;
+    if (info.stage == SHADER_MESH) {
+        threads = info.mesh_threads;
+        u32 assumed = mesh_prologue_threads(t);
+        if (assumed && assumed != threads) {
+            translator_fail(t, "mesh program assumes %u threads per group, its pipeline launches %u", assumed,
+                            threads);
+            return false;
+        }
+        if (!threads || info.mesh_max_vertices > MESH_MAX_OUTPUTS ||
+            info.mesh_max_primitives > MESH_MAX_OUTPUTS) {
+            translator_fail(t, "mesh groups of %u threads, %u vertices, %u primitives", threads,
+                            info.mesh_max_vertices, info.mesh_max_primitives);
+            return false;
+        }
+    }
     t.wave_threads = threads;
     t.group_waves = (threads + console_wave - 1) / console_wave;
-    if (t.group_waves * 32u > 1024u) {
+    u32 desktop_max = info.stage == SHADER_MESH ? MESH_MAX_DESKTOP_THREADS : 1024u;
+    if (t.group_waves * 32u > desktop_max) {
         translator_fail(t, "%u threads per group", threads);
         return false;
     }
@@ -1862,18 +1905,16 @@ static bool translate_once(const void* code, u32 size, const ShaderInfo& info, c
 
 bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
                       TranslatedShader* out) {
-    if (info.stage == SHADER_MESH) {
-        // Pipelines describe their mesh shaders (and dumps keep them), but they aren't translated yet.
+    if (info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info)) {
+        // A console driver value the root signature doesn't know follows the user data: the program
+        // would read root data the desktop signature doesn't have.
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
         out->hlsl.clear();
-        if (info.mesh_root_end != info.user_sgpr_first + info.user_sgprs)
-            snprintf(out->error, sizeof(out->error),
-                     "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
-                     info.user_sgpr_first + info.user_sgprs);
-        else
-            snprintf(out->error, sizeof(out->error), "mesh shader translation not implemented");
+        snprintf(out->error, sizeof(out->error),
+                 "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
+                 mesh_user_end(info));
         return false;
     }
     bool recheck = false;

@@ -1956,21 +1956,87 @@ static void test_clip_distances() {
     CHECK(hlsl_has("    float cull0 : SV_CullDistance0;\n"));
 }
 
-// Mesh shaders are described but not translated yet.
-static void test_mesh_not_translated() {
-    Asm a = {};
-    put_words(a, k_clip_vs, ARRAY_COUNT(k_clip_vs));
-    ShaderInfo info = vertex_info(0x01400101);
+// A mesh program the way console compilers lay them out: the group's index from the first thread's
+// vertex index, the group's counts sent, then each thread exports its vertex and its primitive.
+static const u32 k_mesh_program[] = {
+    0x2c0a0a87,             // v_lshrrev_b32 v5, 7, v5 (128 threads per group)
+    0xbf900009,             // s_sendmsg 9 (GS_ALLOC_REQ)
+    0xbefe04c1,             // s_mov_b64 exec, -1
+    0xd7650000, 0x000100c1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+    0xd7660000, 0x000200c1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+    0x7e020d00,             // v_cvt_f32_u32 v1, v0
+    0xf80008cf, 0x01010101, // exp pos0, v1, v1, v1, v1 done
+    0xf800020f, 0x01010101, // exp param0, v1, v1, v1, v1
+    0xf8000941, 0x80808000, // exp prim, v0, off, off, off done
+    0xbf810000,             // s_endpgm
+};
+
+static ShaderInfo mesh_info() {
+    ShaderInfo info = {};
     info.stage = SHADER_MESH;
     info.user_sgpr_first = 8;
+    info.user_sgprs = 8; // s8..s15, the console driver's; no root parameters
+    info.mesh_root_end = 16;
+    info.wave_size = 64;
+    info.mesh_topology = 3;
     info.mesh_threads = 128;
-    info.mesh_root_end = 8 + 9; // where the user SGPRs end
-    CHECK(!translate(a, info));
-    CHECK(error_has("mesh shader translation not implemented"));
+    info.mesh_max_vertices = 128;
+    info.mesh_max_primitives = 128;
+    info.resource_heap_sgpr = NO_HEAP_SGPR;
+    info.sampler_heap_sgpr = NO_HEAP_SGPR;
+    return info;
+}
+
+static bool translate_mesh(const ShaderInfo& info, u32 patch_at = ~0u, u32 patch = 0) {
+    Asm a = {};
+    put_words(a, k_mesh_program, ARRAY_COUNT(k_mesh_program));
+    if (patch_at != ~0u)
+        a.w[patch_at] = patch;
+    return translate(a, info);
+}
+
+// Mesh shaders: console lanes exactly on desktop lanes, two per thread; outputs in the slot of the
+// exporting thread.
+static void test_mesh_shaders() {
+    CHECK(translate_mesh(mesh_info()));
+    CHECK(hlsl_has("[outputtopology(\"triangle\")]\n[numthreads(64, 1, 1)]\n"));
+    CHECK(hlsl_has("out vertices Output verts[128], out indices uint3 prims[128]"));
+    CHECK(hlsl_has("SetMeshOutputCounts(128u, 128u);"));
+    // Every primitive slot is degenerate until its thread exports it.
+    CHECK(hlsl_before("if (thread1 < 128u) prims[thread1] = uint3(0u, 0u, 0u);", "mesh_triangle(v0_1)"));
+    CHECK(hlsl_has("uint v5_0 = mesh_group * 128u + thread0;"));
+    CHECK(hlsl_has("uint v5_1 = mesh_group * 128u + thread1;"));
+    CHECK(hlsl_has("verts[thread1].position = float4("));
+    CHECK(hlsl_has("verts[thread0].p0 = float4("));
+    CHECK(hlsl_has("if (EXEC1 && thread1 < 128u) prims[thread1] = mesh_triangle(v0_1);"));
+    CHECK(!hlsl_has("return output;"));
+
+    // The prologue's shift says how many threads a group has; the pipeline must agree.
+    ShaderInfo info = mesh_info();
+    info.mesh_threads = 64;
+    CHECK(!translate_mesh(info));
+    CHECK(error_has("assumes 128 threads per group, its pipeline launches 64"));
+    // Primitive exports with more than the indices (layer, viewport, shading rate) aren't translated.
+    CHECK(!translate_mesh(mesh_info(), 12, 0xf8000943));
+    CHECK(error_has("primitive export with layer"));
+    // Other messages than the group's counts aren't either.
+    CHECK(!translate_mesh(mesh_info(), 1, 0xbf900002));
+    CHECK(error_has("s_sendmsg 0x2"));
+    // Mesh shaders start with no VGPR but v5: a program reading v0 is a vertex program.
+    CHECK(!translate_mesh(mesh_info(), 4, 0x000200c1)); // v_mbcnt_lo_u32_b32 v0, -1, v0
+    CHECK(error_has("reads v0"));
     // Root data past the user SGPRs (a driver value the layout doesn't know) is refused by name.
-    info.mesh_root_end = 8 + 10;
-    CHECK(!translate(a, info));
-    CHECK(error_has("root data ends at s18, but its user SGPRs at s17"));
+    info = mesh_info();
+    info.mesh_root_end = 17;
+    CHECK(!translate_mesh(info));
+    CHECK(error_has("root data ends at s17, but its user SGPRs at s16"));
+    // Devices whose waves aren't fixed at 32 lanes check the lane count at run time.
+    static const ShaderTarget k_any = {16, 64};
+    info = mesh_info();
+    Asm a = {};
+    put_words(a, k_mesh_program, ARRAY_COUNT(k_mesh_program));
+    CHECK(shader_translate(a.w, a.n * 4, info, k_any, &g_out));
+    CHECK(hlsl_has("if (WaveGetLaneCount() != 32u) {"));
 }
 
 void test_shader_translate() {
@@ -1995,6 +2061,6 @@ void test_shader_translate() {
     test_spills_apart();
     test_lds_size();
     test_clip_distances();
-    test_mesh_not_translated();
+    test_mesh_shaders();
     g_out.hlsl.release();
 }
