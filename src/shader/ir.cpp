@@ -114,6 +114,7 @@ struct Var {
 struct ArrayInfo {
     IrArrayKind kind;
     u32 elements;
+    u32 data; // IR_ARRAY_CONSTANT: offset of the values in IrModule::array_data
 };
 
 // Open addressing table of ids (instruction indices or value ids); 0 is an empty slot. The owner hashes
@@ -166,6 +167,7 @@ struct IrModule {
     Array<IncompletePhi> incomplete;
     Array<Var> vars;
     Array<ArrayInfo> arrays;
+    Array<u32> array_data; // constant arrays' values
     DefMap defs;
     IdTable consts;
     IdTable numbered;
@@ -370,7 +372,7 @@ static NumberKind number_kind(const Inst& in) {
     case IR_OP_PHI:
         return NUMBER_PHI;
     case IR_OP_LOAD:
-        return NUMBER_MEMORY;
+        return (in.flags & INST_INVARIANT) ? NUMBER_PURE : NUMBER_MEMORY;
     case IR_OP_DXOP: {
         if (in.flags & INST_INVARIANT)
             return NUMBER_PURE;
@@ -707,6 +709,7 @@ void ir_destroy(IrModule* m) {
     m->incomplete.release();
     m->vars.release();
     m->arrays.release();
+    m->array_data.release();
     m->defs.slots.release();
     m->consts.slots.release();
     m->numbered.slots.release();
@@ -729,6 +732,7 @@ void ir_reset(IrModule* m) {
     m->incomplete.clear();
     m->vars.clear();
     m->arrays.clear();
+    m->array_data.clear();
     defs_clear(m->defs);
     table_clear(m->consts);
     table_clear(m->numbered);
@@ -1987,7 +1991,20 @@ IrVal ir_dxop_invariant(IrModule* m, u32 opcode, IrType overload, const IrVal* a
 }
 
 IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements) {
-    ArrayInfo info = {kind, elements};
+    if (kind == IR_ARRAY_CONSTANT) {
+        set_error(m, "constant arrays are made by ir_array_constant");
+        kind = IR_ARRAY_LOCAL;
+    }
+    ArrayInfo info = {kind, elements, 0};
+    m->arrays.push(info);
+    return m->arrays.count - 1;
+}
+
+IrArray ir_array_constant(IrModule* m, const u32* values, u32 elements) {
+    ArrayInfo info = {IR_ARRAY_CONSTANT, elements, m->array_data.count};
+    u32* dst = m->array_data.grow(elements);
+    for (u32 i = 0; i < elements; i++)
+        dst[i] = values[i];
     m->arrays.push(info);
     return m->arrays.count - 1;
 }
@@ -2020,18 +2037,35 @@ IrVal ir_load(IrModule* m, IrArray array, IrVal index) {
     if (!check_array(m, array, index, "load"))
         return bad_operand(m, IR_I32);
     IrVal i = resolve_compress(m, index);
-    return emit_numbered(m, IR_OP_LOAD, IR_I32, 0, array, IR_VOID, &i, 1);
+    const ArrayInfo& info = m->arrays[array];
+    if (info.kind != IR_ARRAY_CONSTANT)
+        return emit_numbered(m, IR_OP_LOAD, IR_I32, 0, array, IR_VOID, &i, 1);
+    // Constant data: a known element is its value, others are read like pure values.
+    if (is_const(m, i) && const_bits(m, i) < info.elements)
+        return get_const(m, IR_I32, m->array_data[info.data + (u32)const_bits(m, i)]);
+    return emit_numbered(m, IR_OP_LOAD, IR_I32, 0, array, IR_VOID, &i, 1, INST_INVARIANT);
+}
+
+// Writes to constant arrays are building errors.
+static bool check_writable(IrModule* m, IrArray array, const char* what) {
+    if (array < m->arrays.count && m->arrays[array].kind == IR_ARRAY_CONSTANT) {
+        set_error(m, "%s to constant array %u", what, array);
+        return false;
+    }
+    return true;
 }
 
 void ir_store(IrModule* m, IrArray array, IrVal index, IrVal value) {
-    if (!check_array(m, array, index, "store") || !check_i32(m, value, "store"))
+    if (!check_array(m, array, index, "store") || !check_i32(m, value, "store") ||
+        !check_writable(m, array, "store"))
         return;
     IrVal args[2] = {resolve_compress(m, index), resolve_compress(m, value)};
     emit_numbered(m, IR_OP_STORE, IR_VOID, 0, array, IR_VOID, args, 2);
 }
 
 IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal value) {
-    if (!check_array(m, array, index, "atomic") || !check_i32(m, value, "atomic"))
+    if (!check_array(m, array, index, "atomic") || !check_i32(m, value, "atomic") ||
+        !check_writable(m, array, "atomic"))
         return bad_operand(m, IR_I32);
     IrVal args[2] = {resolve_compress(m, index), resolve_compress(m, value)};
     return emit_numbered(m, IR_OP_ATOMIC, IR_I32, op, array, IR_VOID, args, 2);
@@ -2039,7 +2073,7 @@ IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal va
 
 IrVal ir_cmpxchg(IrModule* m, IrArray array, IrVal index, IrVal compare, IrVal value) {
     if (!check_array(m, array, index, "cmpxchg") || !check_i32(m, compare, "cmpxchg") ||
-        !check_i32(m, value, "cmpxchg"))
+        !check_i32(m, value, "cmpxchg") || !check_writable(m, array, "cmpxchg"))
         return bad_operand(m, IR_I32);
     IrVal args[3] = {resolve_compress(m, index), resolve_compress(m, compare), resolve_compress(m, value)};
     return emit_numbered(m, IR_OP_CMPXCHG, IR_I32, 0, array, IR_VOID, args, 3);
@@ -3159,12 +3193,14 @@ static bool verify_types(VerifyContext& c, const Inst& in, const IrVal* args) {
     case IR_OP_LOAD:
         return in.arg_count == 1 && t0 == IR_I32 && in.type == IR_I32 && in.aux < m->arrays.count;
     case IR_OP_STORE:
-        return in.arg_count == 2 && t0 == IR_I32 && t1 == IR_I32 && in.aux < m->arrays.count;
+        return in.arg_count == 2 && t0 == IR_I32 && t1 == IR_I32 && in.aux < m->arrays.count &&
+               m->arrays.data[in.aux].kind != IR_ARRAY_CONSTANT;
     case IR_OP_ATOMIC:
-        return in.arg_count == 2 && t0 == IR_I32 && t1 == IR_I32 && in.aux < m->arrays.count;
+        return in.arg_count == 2 && t0 == IR_I32 && t1 == IR_I32 && in.aux < m->arrays.count &&
+               m->arrays.data[in.aux].kind != IR_ARRAY_CONSTANT;
     case IR_OP_CMPXCHG:
         return in.arg_count == 3 && t0 == IR_I32 && t1 == IR_I32 && ir_type(m, args[2]) == IR_I32 &&
-               in.aux < m->arrays.count;
+               in.aux < m->arrays.count && m->arrays.data[in.aux].kind != IR_ARRAY_CONSTANT;
     case IR_OP_BR:
         return in.arg_count == 0 && in.block_count == 1;
     case IR_OP_CBR:
@@ -3491,7 +3527,8 @@ static void dump_typed(const IrModule* m, Text* out, IrVal v) {
 
 static void dump_array_ref(const IrModule* m, Text* out, const Inst& in) {
     const ArrayInfo& a = m->arrays.data[in.aux];
-    out->put("@%s%u[", a.kind == IR_ARRAY_GROUPSHARED ? "lds" : "local", in.aux);
+    static const char* const k_prefix[3] = {"lds", "local", "const"};
+    out->put("@%s%u[", k_prefix[a.kind], in.aux);
     dump_operand(m, out, m->operands.data[in.args]);
     out->put("]");
 }
@@ -3620,6 +3657,13 @@ static void dump_inst(const IrModule* m, Text* out, const Inst& in) {
 void ir_dump(const IrModule* m, Text* out) {
     for (u32 a = 0; a < m->arrays.count; a++) {
         const ArrayInfo& info = m->arrays.data[a];
+        if (info.kind == IR_ARRAY_CONSTANT) {
+            out->put("@const%u = constant [%u x i32] [", a, info.elements);
+            for (u32 i = 0; i < info.elements; i++)
+                out->put("%s0x%x", i ? ", " : "", m->array_data.data[info.data + i]);
+            out->put("]\n");
+            continue;
+        }
         bool shared = info.kind == IR_ARRAY_GROUPSHARED;
         out->put("@%s%u = %s [%u x i32]\n", shared ? "lds" : "local", a, shared ? "groupshared" : "local",
                  info.elements);
@@ -3686,6 +3730,11 @@ u32 ir_array_count(const IrModule* m) {
 void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* elements) {
     *kind = m->arrays.data[a].kind;
     *elements = m->arrays.data[a].elements;
+}
+
+const u32* ir_array_values(const IrModule* m, IrArray a) {
+    const ArrayInfo& info = m->arrays.data[a];
+    return info.kind == IR_ARRAY_CONSTANT ? m->array_data.data + info.data : nullptr;
 }
 
 u32 ir_aggregate_fields(IrType type, IrType* fields) {

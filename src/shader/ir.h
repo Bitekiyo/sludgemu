@@ -140,6 +140,7 @@ enum IrAtomicOp : u8 {
 enum IrArrayKind : u8 {
     IR_ARRAY_GROUPSHARED, // addrspace(3) global
     IR_ARRAY_LOCAL,       // a function-local alloca (indexed registers)
+    IR_ARRAY_CONSTANT,    // read-only data (ir_array_constant): an internal constant global
 };
 
 // What a dx.op call does, from the op table (shader/dxil_ops.inc), which drives folding, value numbering
@@ -235,6 +236,9 @@ IrVal ir_dxop_invariant(IrModule* m, u32 opcode, IrType overload, const IrVal* a
 
 // Arrays of i32, addressed by element index (an i32 value).
 IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements);
+// A constant array holding `values` (copied): data embedded in a program. Loads of a constant index fold to
+// the element, others are numbered as pure values; writing to it is a building error.
+IrArray ir_array_constant(IrModule* m, const u32* values, u32 elements);
 IrVal ir_load(IrModule* m, IrArray array, IrVal index);
 void ir_store(IrModule* m, IrArray array, IrVal index, IrVal value);
 IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal value);  // the old value
@@ -305,6 +309,8 @@ u32 ir_value_count(const IrModule* m); // values are 1..count-1
 IrValueKind ir_value_kind(const IrModule* m, IrVal v);
 u32 ir_array_count(const IrModule* m);
 void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* elements);
+// A constant array's values (`elements` of them), nullptr for other arrays.
+const u32* ir_array_values(const IrModule* m, IrArray a);
 // The field types of a DXIL aggregate type (`fields` has room for 8); returns the count, 0 for scalars.
 u32 ir_aggregate_fields(IrType type, IrType* fields);
 // ir_optimize ran (and succeeded): the module is final and numbered for reading.

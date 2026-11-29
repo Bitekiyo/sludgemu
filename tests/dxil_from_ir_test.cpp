@@ -230,7 +230,7 @@ static bool build_flow(DxilBytes out[2]) {
     cb.size = 32;
     DxilResource resources[2] = {uav, cb};
     IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, THREADS);
-    IrArray table = ir_array(m, IR_ARRAY_LOCAL, 4);
+    IrArray table = ir_array_constant(m, k_flow_table, 4); // an internal constant global
     IrArray mine = ir_array(m, IR_ARRAY_LOCAL, 4);
     IrArray unused = ir_array(m, IR_ARRAY_GROUPSHARED, 1024); // dead: must not reach the module
     (void)unused;
@@ -256,8 +256,6 @@ static bool build_flow(DxilBytes out[2]) {
     op(DXOP_Barrier, IR_VOID, &sync, 1);
     IrVal swapped = ir_cmpxchg(m, lds, gi, binop(IR_ADD, tx, c32(1)), c32(5));
     IrVal lane = binop(IR_AND, tid, c32(3));
-    for (u32 k = 0; k < 4; k++)
-        ir_store(m, table, c32(k), c32(k_flow_table[k]));
     IrVal looked_up = ir_load(m, table, lane);
     ir_store(m, mine, lane, binop(IR_MUL, tid, c32(5)));
     IrVal stored = ir_load(m, mine, lane);
