@@ -41,6 +41,7 @@ target_compile_options(sludge_shader PRIVATE /Zc:threadSafeInit-) # linked into 
 
 add_executable(sludgemu WIN32
     main.cpp
+    cpu_check.cpp
 
     common/types.h
     common/log.h
@@ -229,6 +230,10 @@ target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shel
 
 # Loaded only when a title uses DirectStorage.
 target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll)
+# The entry point checks the CPU before the C runtime (or anything built for x86-64-v3) runs: built for
+# baseline x86-64, without stack cookies (the C runtime sets the cookie while the entry's frame is live).
+set_source_files_properties(cpu_check.cpp PROPERTIES COMPILE_OPTIONS "${SLUDGE_BASELINE_ARCH};/GS-")
+target_link_options(sludgemu PRIVATE /ENTRY:sludge_entry)
 add_custom_command(TARGET sludgemu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_DSTORAGE_DLLS} $<TARGET_FILE_DIR:sludgemu>
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_DXC_DLLS} $<TARGET_FILE_DIR:sludgemu>
