@@ -3341,3 +3341,11 @@ void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* element
     *kind = m->arrays.data[a].kind;
     *elements = m->arrays.data[a].elements;
 }
+
+u32 ir_aggregate_fields(IrType type, IrType* fields) {
+    return aggregate_fields(type, fields);
+}
+
+bool ir_is_optimized(const IrModule* m) {
+    return m->optimized;
+}

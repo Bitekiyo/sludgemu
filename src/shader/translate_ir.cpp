@@ -404,7 +404,7 @@ void ti_end_guard(IrTranslator& x) {
 
 static IrVal annotate(IrTranslator& x, IrVal handle, const DxilResource& r) {
     u32 words[2];
-    dxil_resource_property_words(r, words);
+    dxil_resource_properties_fields(r, words);
     return x.dx(DXOP_AnnotateHandle, IR_VOID, handle, ir_const_struct(x.m, IR_RESPROPS, words, 2));
 }
 
@@ -1058,7 +1058,7 @@ static u8* handle_kinds(const IrModule* m) {
                 if (sweep == 0 && in.aux == DXOP_CreateHandleFromHeap) {
                     kinds[in.value] = HANDLE_FROM_HEAP;
                 } else if (sweep == 1 && in.aux == DXOP_AnnotateHandle) {
-                    // args: opcode, handle, properties (see dxil_resource_property_words).
+                    // args: opcode, handle, properties (see dxil_resource_properties_fields).
                     u32 props[2] = {};
                     ir_const_fields(m, in.args[2], props, 2);
                     u32 kind = props[0] & 0xFF;
