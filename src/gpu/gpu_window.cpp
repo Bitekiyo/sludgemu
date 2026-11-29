@@ -186,12 +186,13 @@ struct ChunkWindow {
 static ChunkWindow* g_chunk_windows = nullptr;
 static SRWLOCK g_chunk_lock = SRWLOCK_INIT;
 
-static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view) {
+// Opens the chunk's window if it isn't open yet and `open` is set.
+static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
     AcquireSRWLockExclusive(&g_chunk_lock);
     if (!g_chunk_windows)
         g_chunk_windows = (ChunkWindow*)calloc(mem_physical_chunk_count(), sizeof(ChunkWindow));
     ChunkWindow* w = g_chunk_windows ? &g_chunk_windows[chunk] : nullptr;
-    if (w && !w->buffer) {
+    if (w && !w->buffer && open) {
         ID3D12Heap* heap = nullptr;
         HRESULT hr =
             gpu_device()->OpenExistingHeapFromAddress1(chunk_view, MEM_CHUNK_SIZE, IID_PPV_ARGS(&heap));
@@ -230,7 +231,7 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
     return buffer;
 }
 
-static bool translate(u64 address, u64 size, bool quiet, GpuAddress* out) {
+static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, GpuAddress* out) {
     if (size == 0)
         size = 1;
     AcquireSRWLockShared(&g_windows.lock);
@@ -263,7 +264,7 @@ static bool translate(u64 address, u64 size, bool quiet, GpuAddress* out) {
     u32 chunk;
     u64 chunk_offset;
     if (mem_linear_location(block.host, &chunk, &chunk_offset)) {
-        const ChunkWindow* cw = chunk_window(chunk, block.host - chunk_offset);
+        const ChunkWindow* cw = chunk_window(chunk, block.host - chunk_offset, open_chunk);
         if (!cw)
             return false;
         entry.buffer = cw->buffer;
@@ -321,11 +322,15 @@ void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
 }
 
 bool gpu_window_translate(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, false, out);
+    return translate(address, size, false, true, out);
 }
 
 bool gpu_translate_contiguous(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, true, out);
+    return translate(address, size, true, true, out);
+}
+
+bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
+    return translate(address, size, true, false, out);
 }
 
 // Title mappings changed: translations over those pages may lead to the wrong frames, or memory
