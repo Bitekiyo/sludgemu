@@ -839,6 +839,7 @@ void test_command_args();
 void test_shared_tiles();
 void test_dxil_writer();
 void test_shader_ir();
+void test_dxil_from_ir();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -877,6 +878,7 @@ int main() {
     test_submission();
     test_command_args();
     test_dxil_writer();
+    test_dxil_from_ir();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }
