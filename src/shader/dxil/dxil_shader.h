@@ -223,6 +223,10 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
 // (annotateHandle, also for heap handles).
 DxilValue dxil_resource_bind(DxilModule* m, const DxilResource& r);
 DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r);
+// The same constants as raw field values, for builders that make them elsewhere (the IR's
+// ir_const_struct): ResBind {lower, upper, space, class}, ResourceProperties {dword 0, dword 1}.
+void dxil_resource_bind_fields(const DxilResource& r, u32 fields[4]);
+void dxil_resource_properties_fields(const DxilResource& r, u32 fields[2]);
 
 // The validator version our modules declare (dx.valver). It selects the rules the validator applies and
 // the PSV0 version (3 for 1.8); dx.version and the program header follow the shader model (1.x for 6.x).

@@ -65,17 +65,14 @@ static u32 range_upper(const DxilResource& r) {
     return r.count == 0xFFFFFFFFu ? 0xFFFFFFFFu : r.lower_bound + r.count - 1;
 }
 
-DxilValue dxil_resource_bind(DxilModule* m, const DxilResource& r) {
-    DxilValue fields[4] = {
-        dxil_const_i32(m, r.lower_bound),
-        dxil_const_i32(m, range_upper(r)),
-        dxil_const_i32(m, r.space),
-        dxil_const_i8(m, r.resource_class),
-    };
-    return dxil_const_aggregate(m, dxil_type_named(m, DXIL_TYPE_RESBIND), fields, 4);
+void dxil_resource_bind_fields(const DxilResource& r, u32 fields[4]) {
+    fields[0] = r.lower_bound;
+    fields[1] = range_upper(r);
+    fields[2] = r.space;
+    fields[3] = r.resource_class;
 }
 
-DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
+void dxil_resource_properties_fields(const DxilResource& r, u32 fields[2]) {
     // Dword 0: kind (byte 0), then BaseAlignLog2:4 (0 = unknown), IsUAV, IsROV, IsGloballyCoherent,
     // SamplerCmpOrHasCounter. Dword 1: typed {comp type, comp count, samples}, stride or cbuffer size.
     u32 d0 = r.kind;
@@ -103,7 +100,22 @@ DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
         d1 = r.component_type | (u32)r.component_count << 8 | (u32)r.sample_count << 16;
         break;
     }
-    DxilValue fields[2] = {dxil_const_i32(m, d0), dxil_const_i32(m, d1)};
+    fields[0] = d0;
+    fields[1] = d1;
+}
+
+DxilValue dxil_resource_bind(DxilModule* m, const DxilResource& r) {
+    u32 f[4];
+    dxil_resource_bind_fields(r, f);
+    DxilValue fields[4] = {dxil_const_i32(m, f[0]), dxil_const_i32(m, f[1]), dxil_const_i32(m, f[2]),
+                           dxil_const_i8(m, (u8)f[3])};
+    return dxil_const_aggregate(m, dxil_type_named(m, DXIL_TYPE_RESBIND), fields, 4);
+}
+
+DxilValue dxil_resource_properties(DxilModule* m, const DxilResource& r) {
+    u32 f[2];
+    dxil_resource_properties_fields(r, f);
+    DxilValue fields[2] = {dxil_const_i32(m, f[0]), dxil_const_i32(m, f[1])};
     return dxil_const_aggregate(m, dxil_type_named(m, DXIL_TYPE_RESPROPS), fields, 2);
 }
 
