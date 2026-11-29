@@ -547,10 +547,11 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out) {
     if (tiled)
         return gpu_translate(address, size, GPU_READ, out);
     // A window would back frames nothing has written (and pin them for the GPU) only to read zeros: the
-    // caller reads title memory itself, taking zeros for them (see mem_any_pending).
+    // caller reads title memory itself, taking zeros for them (see mem_any_pending). Nor does it open a
+    // physical memory chunk's window, which would pin the whole chunk for good.
     if (mem_any_pending((const void*)address, size))
         return false;
-    return gpu_translate_contiguous(address, size, out);
+    return gpu_translate_open(address, size, out);
 }
 
 // --- title memory changes ----------------------------------------------------------------------------

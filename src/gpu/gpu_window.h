@@ -24,6 +24,10 @@ bool gpu_window_translate(u64 address, u64 size, GpuAddress* out);
 // to reach such memory.
 bool gpu_translate_contiguous(u64 address, u64 size, GpuAddress* out);
 
+// The same, but physical memory is reached only through a chunk window already open: for callers that
+// can read title memory themselves rather than pin a whole chunk for the GPU.
+bool gpu_translate_open(u64 address, u64 size, GpuAddress* out);
+
 // Bytes of title memory the GPU sees through heaps opened over it (memory reports): physical memory
 // chunks, other blocks, and windows over other blocks replaced by larger ones but kept (see
 // gpu_window.cpp).
