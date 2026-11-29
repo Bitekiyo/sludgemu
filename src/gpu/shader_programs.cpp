@@ -1142,12 +1142,14 @@ static u32 count_physical_cores() {
 // The backend for compute programs, and for the DXIL one what the device takes: how containers are
 // hashed and which optional shader features programs may use.
 static void choose_backend(ID3D12Device* device) {
+    // GetEnvironmentVariableA leaves the buffer untouched when the variable is unset or too long.
     char setting[16];
     DWORD n = GetEnvironmentVariableA("SLUDGE_SHADER_BACKEND", setting, sizeof(setting));
-    bool known = n < sizeof(setting) && (!_stricmp(setting, "dxil") || !_stricmp(setting, "hlsl"));
-    if (n && !known)
+    bool set = n > 0;
+    bool known = set && n < sizeof(setting) && (!_stricmp(setting, "dxil") || !_stricmp(setting, "hlsl"));
+    if (set && !known)
         LOG_W("gpu", "SLUDGE_SHADER_BACKEND: unknown value (dxil or hlsl); compute programs use DXIL");
-    g_compute_backend = n && known && !_stricmp(setting, "hlsl") ? BACKEND_HLSL : BACKEND_DXIL;
+    g_compute_backend = known && !_stricmp(setting, "hlsl") ? BACKEND_HLSL : BACKEND_DXIL;
     if (g_compute_backend == BACKEND_HLSL) {
         LOG_I("gpu", "shader backend: HLSL for every program (SLUDGE_SHADER_BACKEND=hlsl)");
         return;
@@ -1189,7 +1191,8 @@ static void choose_backend(ID3D12Device* device) {
         unsupported |= DXIL_FLAG_ATOMIC64_HEAP;
     g_dxil_unsupported = unsupported;
     char validate[8];
-    if (GetEnvironmentVariableA("SLUDGE_DXIL_VALIDATE", validate, sizeof(validate)) && validate[0] == '1') {
+    DWORD v = GetEnvironmentVariableA("SLUDGE_DXIL_VALIDATE", validate, sizeof(validate));
+    if (v && v < sizeof(validate) && validate[0] == '1') {
         HMODULE dxil = LoadLibraryW(L"dxil.dll");
         g_dxil_create = dxil ? (DxcCreateInstanceProc)GetProcAddress(dxil, "DxcCreateInstance") : nullptr;
         if (!g_dxil_create)
