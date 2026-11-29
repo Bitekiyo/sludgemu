@@ -11,6 +11,10 @@
 //                                                    <key>_vs/ps/cs/ms.hlsl; -v lists every failure
 //   shader_tool pipelines <dir>                      what the graphics packets of a dump say: stages,
 //                                                    user SGPRs, clip and cull distances, mesh shapes
+//   shader_tool ir-all <dir> [-v] [-o <csv>]         the IR front end over a runtime dump's compute
+//                                                    programs: coverage, failures, ir_verify, timing,
+//                                                    instruction counts (-o: a CSV row per program)
+//   shader_tool ir-dump <dir> <key> [--stub-memory]  one program's IR as text
 //
 // Translations are for a desktop device running compute waves of 32 lanes; --wave <min> <max> (before
 // the command) names another range of wave sizes.
@@ -30,6 +34,7 @@
 #include "shader/console_pipeline.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
+#include "shader/translate_ir.h"
 
 static ShaderTarget g_target = {32, 32};
 
@@ -495,6 +500,211 @@ static int retranslate(const char* dir, const char* out_dir, bool verbose) {
     return 0;
 }
 
+// --- IR front end ------------------------------------------------------------------------------------
+
+// Loads <key>.info and <key>.bin of a runtime dump (as retranslate does). The caller frees *code.
+static bool load_dump(const char* dir, const char* key, ShaderInfo* info, u8** code, u32* size) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s.info", dir, key);
+    u32 info_size = 0;
+    u8* info_bytes = read_file(path, &info_size);
+    snprintf(path, sizeof(path), "%s\\%s.bin", dir, key);
+    *code = read_file(path, size);
+    bool ok = info_bytes && *code && info_size >= offsetof(ShaderInfo, flat_remap) &&
+              info_size <= sizeof(ShaderInfo);
+    if (ok) {
+        memset(info, 0, sizeof(*info));
+        memcpy(info, info_bytes, info_size);
+    } else {
+        free(*code);
+        *code = nullptr;
+    }
+    free(info_bytes);
+    return ok;
+}
+
+static void count_failure(FailureCount* table, u32* kinds, const char* error, const char* example) {
+    char reason[160];
+    failure_reason(error, reason, sizeof(reason));
+    u32 k = 0;
+    while (k < *kinds && strcmp(table[k].reason, reason) != 0)
+        k++;
+    if (k == *kinds && *kinds < 512) {
+        snprintf(table[k].reason, sizeof(table[k].reason), "%s", reason);
+        snprintf(table[k].example, sizeof(table[k].example), "%s", example);
+        (*kinds)++;
+    }
+    if (k < *kinds)
+        table[k].count++;
+}
+
+// Most frequent first; `limit` lines at most.
+static void print_failures(FailureCount* table, u32 kinds, u32 limit) {
+    for (u32 n = 0; n < limit; n++) {
+        u32 best = ~0u;
+        for (u32 k = 0; k < kinds; k++)
+            if (table[k].count && (best == ~0u || table[k].count > table[best].count))
+                best = k;
+        if (best == ~0u)
+            break;
+        printf("%6u  %-90s %s\n", table[best].count, table[best].reason, table[best].example);
+        table[best].count = 0;
+    }
+}
+
+static f64 seconds_now() {
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart)
+        QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (f64)now.QuadPart / (f64)frequency.QuadPart;
+}
+
+// The IR front end over the compute programs of a runtime dump: coverage (and why the others fail),
+// against the HLSL front end; then again with memory instructions stubbed out (IrTranslateOptions), which
+// shows what everything but memory covers, whether ir_verify accepts the modules, how long translation
+// takes and how many instructions ir_optimize leaves. A row per program goes to `csv_path` if given.
+static int ir_all(const char* dir, const char* csv_path, bool verbose) {
+    static FailureCount real_failures[512], stub_failures[512], verify_failures[512];
+    u32 real_kinds = 0, stub_kinds = 0, verify_kinds = 0;
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return 1;
+    FILE* csv = csv_path ? fopen(csv_path, "w") : nullptr;
+    if (csv)
+        fprintf(
+            csv,
+            "key,code_bytes,hlsl_ok,hlsl_us,ir_ok,stub_ok,stub_us,insts_built,insts_final,verified,error\n");
+    IrModule* ir = ir_create();
+    TranslatedShader out = {};
+    IrShaderDesc desc;
+    IrTranslateOptions stub = {};
+    stub.stub_memory = true;
+    u32 programs = 0, hlsl_ok = 0, real_ok = 0, stub_ok = 0, verified = 0;
+    f64 hlsl_time = 0, real_time = 0, stub_time = 0, stub_max = 0;
+    u64 built = 0, final_insts = 0;
+    char slowest[32] = {};
+    do {
+        char key[32] = {};
+        snprintf(key, sizeof(key), "%.16s", fd.cFileName);
+        ShaderInfo info;
+        u8* code = nullptr;
+        u32 size = 0;
+        if (!load_dump(dir, key, &info, &code, &size))
+            continue;
+        if (info.stage != SHADER_COMPUTE) {
+            free(code);
+            continue;
+        }
+        programs++;
+        f64 t0 = seconds_now();
+        bool h = shader_translate(code, size, info, g_target, &out);
+        f64 t1 = seconds_now();
+        bool r = shader_translate_ir(code, size, info, g_target, ir, &desc, &out);
+        f64 t2 = seconds_now();
+        hlsl_time += t1 - t0;
+        real_time += t2 - t1;
+        hlsl_ok += h;
+        real_ok += r;
+        if (!r)
+            count_failure(real_failures, &real_kinds, out.error, key);
+        f64 t3 = seconds_now();
+        bool s = shader_translate_ir(code, size, info, g_target, ir, &desc, &out, &stub);
+        f64 elapsed = seconds_now() - t3;
+        stub_time += elapsed;
+        bool v = false;
+        char error[256] = {};
+        if (s) {
+            stub_ok++;
+            built += desc.insts_built;
+            final_insts += desc.insts_final;
+            if (elapsed > stub_max) {
+                stub_max = elapsed;
+                snprintf(slowest, sizeof(slowest), "%s", key);
+            }
+            v = ir_verify(ir, error, sizeof(error));
+            if (v)
+                verified++;
+            else
+                count_failure(verify_failures, &verify_kinds, error, key);
+        } else {
+            snprintf(error, sizeof(error), "%s", out.error);
+            count_failure(stub_failures, &stub_kinds, out.error, key);
+        }
+        if (verbose && (!s || !v))
+            printf("%s: %s\n", key, error);
+        if (csv) {
+            for (char* p = error; *p; p++)
+                if (*p == ',' || *p == '\n')
+                    *p = ';';
+            fprintf(csv, "%s,%u,%d,%.0f,%d,%d,%.0f,%u,%u,%d,%s\n", key, size, h, (t1 - t0) * 1e6, r, s,
+                    elapsed * 1e6, s ? desc.insts_built : 0, s ? desc.insts_final : 0, v, error);
+        }
+        free(code);
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+    if (csv)
+        fclose(csv);
+    out.hlsl.release();
+    ir_destroy(ir);
+    printf("%u compute programs: HLSL front end translates %u (%.1f s), IR front end %u (%.1f s)\n", programs,
+           hlsl_ok, hlsl_time, real_ok, real_time);
+    printf("IR failures:\n");
+    print_failures(real_failures, real_kinds, 20);
+    printf("\nWith memory instructions stubbed: %u translate, %u pass ir_verify\n", stub_ok, verified);
+    if (stub_ok)
+        printf("  translation %.2f ms per program on average, %.2f ms at most (%s)\n"
+               "  instructions %llu built, %llu after ir_optimize (%.1f%%)\n",
+               stub_time * 1e3 / programs, stub_max * 1e3, slowest, (unsigned long long)built,
+               (unsigned long long)final_insts, built ? 100.0 * (f64)final_insts / (f64)built : 0.0);
+    printf("Failures:\n");
+    print_failures(stub_failures, stub_kinds, 40);
+    if (verify_kinds) {
+        printf("ir_verify failures:\n");
+        print_failures(verify_failures, verify_kinds, 20);
+    }
+    return 0;
+}
+
+// One program of a runtime dump through the IR front end, the module as text.
+static int ir_dump_one(const char* dir, const char* key, bool stub_memory) {
+    ShaderInfo info;
+    u8* code = nullptr;
+    u32 size = 0;
+    if (!load_dump(dir, key, &info, &code, &size)) {
+        fprintf(stderr, "cannot load %s\\%s\n", dir, key);
+        return 1;
+    }
+    IrModule* ir = ir_create();
+    TranslatedShader out = {};
+    IrShaderDesc desc;
+    IrTranslateOptions options = {};
+    options.stub_memory = stub_memory;
+    bool ok = shader_translate_ir(code, size, info, g_target, ir, &desc, &out, &options);
+    if (ok) {
+        Text text = {};
+        ir_dump(ir, &text);
+        fputs(text.data ? text.data : "", stdout);
+        text.release();
+        char error[256];
+        if (!ir_verify(ir, error, sizeof(error)))
+            fprintf(stderr, "ir_verify: %s\n", error);
+        fprintf(stderr, "%u instructions built, %u after ir_optimize; flags 0x%llx, %u resources\n",
+                desc.insts_built, desc.insts_final, (unsigned long long)desc.desc.flags,
+                desc.desc.resource_count);
+    } else {
+        fprintf(stderr, "translation failed: %s\n", out.error);
+    }
+    out.hlsl.release();
+    ir_destroy(ir);
+    free(code);
+    return ok ? 0 : 1;
+}
+
 // --- pipelines ---------------------------------------------------------------------------------------
 
 // Distinct values (as text) with how many pipelines have each, for the pipelines report.
@@ -704,9 +914,22 @@ int main(int argc, char** argv) {
         return retranslate(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "-v") == 0);
     if (argc >= 3 && strcmp(argv[1], "pipelines") == 0)
         return pipelines(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], "ir-all") == 0) {
+        const char* csv = nullptr;
+        bool verbose = false;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "-v") == 0)
+                verbose = true;
+            else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
+                csv = argv[++i];
+        }
+        return ir_all(argv[2], csv, verbose);
+    }
+    if (argc >= 4 && strcmp(argv[1], "ir-dump") == 0)
+        return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
     fprintf(stderr,
             "usage: shader_tool [--wave <min> <max>] disasm <code.bin> | stats <dir> [filter] | "
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
-            "pipelines <dir>\n");
+            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory]\n");
     return 1;
 }
