@@ -655,6 +655,16 @@ bool ir_const_value(const IrModule* m, IrVal v, u64* bits) {
     return true;
 }
 
+u32 ir_const_fields(const IrModule* m, IrVal v, u32* fields, u32 max) {
+    v = resolve(m, v);
+    const Value& val = m->values.data[v];
+    if (val.kind != IR_VALUE_CONST || !val.field_count)
+        return 0;
+    for (u32 i = 0; i < val.field_count && i < max; i++)
+        fields[i] = m->operands.data[val.bits + i];
+    return val.field_count;
+}
+
 // --- module -----------------------------------------------------------------------------------------------
 
 IrModule* ir_create() {
