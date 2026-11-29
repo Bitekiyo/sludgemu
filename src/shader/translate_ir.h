@@ -1,0 +1,43 @@
+// Console shader translation to the shader IR (shader/ir.h), for the DXIL backend: the same model as the
+// HLSL translation (see translate.h), built as SSA values instead of text.
+//
+// The IR front end shares everything before emission with the HLSL one (decoding, blocks, wave size and
+// lanes, the tag, liveness and lane analyses, slot uses) and gives the same results instruction by
+// instruction. It covers what has been ported so far; anything else fails translation with the reason,
+// and the caller takes the HLSL path for that program. Compute programs only for now.
+
+#pragma once
+
+#include "common/types.h"
+#include "shader/dxil/dxil_shader.h"
+#include "shader/ir.h"
+#include "shader/translate.h"
+
+// Root-bound resources a translated program can declare: the user data constant buffer, the descriptor
+// shadow, a raw view per root descriptor and the inline samplers.
+#define IR_SHADER_MAX_RESOURCES (2 + SHADER_MAX_ROOT_PARAMETERS + SHADER_MAX_INLINE_SAMPLERS)
+
+// What the DXIL writer needs besides the module. desc.resources points into `resources`: the struct
+// must stay where shader_translate_ir filled it (or the caller points desc.resources at the copy).
+struct IrShaderDesc {
+    DxilShaderDesc desc;
+    DxilResource resources[IR_SHADER_MAX_RESOURCES];
+    // Instructions in the module as built (folded and numbered within blocks while building) and after
+    // ir_optimize, for reports.
+    u32 insts_built;
+    u32 insts_final;
+};
+
+// Development options (shader_tool's coverage reports, tests).
+struct IrTranslateOptions {
+    // Memory instructions write zeros to their destinations instead of failing translation, so that the
+    // rest of a program is translated as far as it goes. The result is not a working program.
+    bool stub_memory;
+};
+
+// Translates `code` to `ir` (reset first, optimized on success) and `desc`. `out` gets what the pipeline
+// needs to know about the program, as shader_translate gives it (out->hlsl stays empty); returns false
+// with out->error set where the program uses something the IR front end does not handle yet.
+bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
+                         IrModule* ir, IrShaderDesc* desc, TranslatedShader* out,
+                         const IrTranslateOptions* options = nullptr);
