@@ -463,6 +463,178 @@ static void test_unreachable() {
     CHECK(verifies(m));
     CHECK(ir_block_count(m) == 3);
     CHECK(count_opcode(m, IR_OP_PHI) == 0);
+
+    // A loop nothing enters (its header's only predecessor is its latch): reads inside climb a cycle of
+    // single-predecessor blocks and must stop with undef.
+    begin(m);
+    v = ir_var(m, IR_I32);
+    ir_var_write(m, v, thread_id(m, 0));
+    IrBlock header = ir_block(m), latch = ir_block(m), after = ir_block(m), live = ir_block(m);
+    ir_br(m, live);
+    ir_set_block(m, header);
+    ir_br(m, latch);
+    ir_seal(m, latch);
+    ir_set_block(m, latch);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, thread_id(m, 1), i32c(0)), header, after);
+    ir_seal(m, header);
+    ir_seal(m, after);
+    ir_set_block(m, after);
+    IrArray dead_out = ir_array(m, IR_ARRAY_LOCAL, 1);
+    ir_store(m, dead_out, i32c(0), ir_var_read(m, v));
+    ir_ret(m);
+    ir_seal(m, live);
+    ir_set_block(m, live);
+    ir_store(m, dead_out, i32c(0), ir_var_read(m, v));
+    ir_ret(m);
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m) && ir_block_count(m) == 2);
+}
+
+// --- edge cases --------------------------------------------------------------------------------------------
+
+// The longest dx.op signatures (SampleGrad takes 16 arguments after the opcode, SampleCmpGrad 17).
+static void test_long_dxops() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVal heap_args[3] = {i32c(0), ir_const_bool(m, false), ir_const_bool(m, false)};
+    IrVal tex = ir_dxop(m, DXOP_CreateHandleFromHeap, IR_VOID, heap_args, 3);
+    heap_args[1] = ir_const_bool(m, true);
+    IrVal smp = ir_dxop(m, DXOP_CreateHandleFromHeap, IR_VOID, heap_args, 3);
+    IrVal f = ir_cast(m, IR_BITCAST, IR_F32, thread_id(m, 0));
+    IrVal args[17] = {tex, smp};
+    for (u32 i = 2; i < 17; i++)
+        args[i] = f;
+    for (u32 i = 6; i < 9; i++)
+        args[i] = i32c(0); // offsets
+    IrVal grad = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
+    IrVal cmp = ir_dxop(m, DXOP_SampleCmpGrad, IR_F32, args, 17);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
+    ir_store(m, out, i32c(0), ir_cast(m, IR_BITCAST, IR_I32, ir_extract(m, grad, 0)));
+    ir_store(m, out, i32c(1), ir_cast(m, IR_BITCAST, IR_I32, ir_extract(m, cmp, 0)));
+    ir_ret(m);
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m) && count_opcode(m, IR_OP_DXOP) == 5);
+}
+
+// A loop entered from several places that also continues from two places: the header's phis take one
+// operand per edge, in the order the edges were made.
+static void test_ssa_multiple_back_edges() {
+    IrModule* m = g_m;
+    begin(m);
+    IrVar i = ir_var(m, IR_I32), s = ir_var(m, IR_I32);
+    IrVal x = thread_id(m, 0);
+    ir_var_write(m, i, i32c(0));
+    ir_var_write(m, s, x);
+    IrBlock pre = ir_block(m), header = ir_block(m), body = ir_block(m), even = ir_block(m),
+            odd = ir_block(m), exit = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, x, i32c(7)), pre, header); // header entered twice from outside
+    ir_seal(m, pre);
+    ir_set_block(m, pre);
+    ir_var_write(m, i, i32c(3));
+    ir_br(m, header);
+    ir_set_block(m, header);
+    IrVal iv = ir_var_read(m, i);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_ULT, iv, i32c(10)), body, exit);
+    ir_seal(m, body);
+    ir_set_block(m, body);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_AND, ir_var_read(m, i), i32c(1)), i32c(0)), even, odd);
+    ir_seal(m, even);
+    ir_seal(m, odd);
+    ir_set_block(m, even);
+    ir_var_write(m, s, ir_binop(m, IR_ADD, ir_var_read(m, s), ir_var_read(m, i)));
+    ir_var_write(m, i, ir_binop(m, IR_ADD, ir_var_read(m, i), i32c(1)));
+    ir_br(m, header);
+    ir_set_block(m, odd);
+    ir_var_write(m, i, ir_binop(m, IR_ADD, ir_var_read(m, i), i32c(1)));
+    ir_br(m, header); // s unchanged on this back edge
+    ir_seal(m, header);
+    ir_seal(m, exit);
+    ir_set_block(m, exit);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
+    ir_store(m, out, i32c(0), ir_var_read(m, s));
+    ir_store(m, out, i32c(1), ir_var_read(m, i));
+    ir_ret(m);
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m));
+    dump_equals(m,
+                "@local0 = local [2 x i32]\n"
+                "block0:\n"
+                "  %7 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
+                "  %8 = icmp eq i32 %7, 7\n"
+                "  br i1 %8, block1, block2\n"
+                "block1:  ; preds = block0\n"
+                "  br block2\n"
+                "block2:  ; preds = block0, block1, block4, block5\n"
+                "  %9 = phi i32 [ 0, block0 ], [ 3, block1 ], [ %15, block4 ], [ %16, block5 ]\n"
+                "  %10 = phi i32 [ %7, block0 ], [ %7, block1 ], [ %14, block4 ], [ %10, block5 ]\n"
+                "  %11 = icmp ult i32 %9, 10\n"
+                "  br i1 %11, block3, block6\n"
+                "block3:  ; preds = block2\n"
+                "  %12 = and i32 %9, 1\n"
+                "  %13 = icmp eq i32 %12, 0\n"
+                "  br i1 %13, block4, block5\n"
+                "block4:  ; preds = block3\n"
+                "  %14 = add i32 %9, %10\n"
+                "  %15 = add i32 %9, 1\n"
+                "  br block2\n"
+                "block5:  ; preds = block3\n"
+                "  %16 = add i32 %9, 1\n"
+                "  br block2\n"
+                "block6:  ; preds = block2\n"
+                "  store i32 %10, @local0[0]\n"
+                "  store i32 %9, @local0[1]\n"
+                "  ret void\n",
+                "multiple back edges");
+}
+
+// Reads that walk back through thousands of blocks (a value defined at the top of a long program, read at
+// the bottom for the first time) must not exhaust a shader worker's 1 MiB stack.
+static DWORD WINAPI deep_program_main(void* param) {
+    IrModule* m = (IrModule*)param;
+    begin(m);
+    IrVar v = ir_var(m, IR_I32), w = ir_var(m, IR_I32);
+    IrVal x = thread_id(m, 0);
+    ir_var_write(m, v, x);
+    ir_var_write(m, w, x);
+    for (u32 n = 0; n < 6000; n++) {
+        // A diamond that writes w on one side, then a chain block.
+        IrBlock t = ir_block(m), e = ir_block(m), j = ir_block(m), c = ir_block(m);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, x, i32c(n)), t, e);
+        ir_seal(m, t);
+        ir_seal(m, e);
+        ir_set_block(m, t);
+        ir_br(m, j);
+        ir_set_block(m, e);
+        if (n % 1000 == 999)
+            ir_var_write(m, w, i32c(n));
+        ir_br(m, j);
+        ir_seal(m, j);
+        ir_set_block(m, j);
+        ir_br(m, c);
+        ir_seal(m, c);
+        ir_set_block(m, c);
+    }
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
+    ir_store(m, out, i32c(0), ir_var_read(m, v));
+    ir_store(m, out, i32c(1), ir_var_read(m, w));
+    ir_ret(m);
+    ir_optimize(m);
+    return verifies(m) && count_opcode(m, IR_OP_PHI) == 6 ? 0 : 1;
+}
+
+static void test_deep_reads() {
+    HANDLE thread = CreateThread(nullptr, 1 << 20, deep_program_main, g_m, 0, nullptr);
+    CHECK(thread != nullptr);
+    if (!thread)
+        return;
+    WaitForSingleObject(thread, INFINITE);
+    DWORD code = 1;
+    GetExitCodeThread(thread, &code);
+    CloseHandle(thread);
+    CHECK(code == 0);
 }
 
 // --- verifier
@@ -518,6 +690,29 @@ static void test_verify_catches() {
     ir_set_block(m, j);
     ir_ret(m);
     CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "dominate"));
+
+    // The entry block cannot be a branch target (LLVM), even before it is sealed.
+    ir_reset(m);
+    IrBlock entry = ir_block(m), loop = ir_block(m);
+    ir_set_block(m, entry);
+    ir_br(m, loop);
+    ir_seal(m, loop);
+    ir_set_block(m, loop);
+    ir_br(m, entry);
+    ir_seal(m, entry);
+    CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "entry"));
+
+    // Repeated switch cases.
+    begin(m);
+    IrBlock targets[2] = {ir_block(m), ir_block(m)};
+    u32 cases[2] = {4, 4};
+    ir_switch(m, thread_id(m, 0), targets[0], cases, targets, 2);
+    for (u32 i = 0; i < 2; i++) {
+        ir_seal(m, targets[i]);
+        ir_set_block(m, targets[i]);
+        ir_ret(m);
+    }
+    CHECK(!ir_verify(m, error, sizeof error) && strstr(error, "twice"));
 
     log_set_level(LOG_LEVEL_WARN);
 }
@@ -594,9 +789,9 @@ static void test_dump() {
 // --- randomized differential test
 // ----------------------------------------------------------------------------
 //
-// Random source programs over eight i32 variables (assignments, if/else, counted loops, switches, loads
-// and stores of a small array) are run by a reference evaluator, then built into IR, optimized, and run by
-// an IR interpreter. Every store must match.
+// Random source programs over eight i32 variables (assignments, if/else, counted loops with conditional
+// break and continue, switches, loads and stores of a small array) are run by a reference evaluator, then
+// built into IR, optimized, and run by an IR interpreter. Every store must match.
 
 struct Rng {
     u64 s;
@@ -610,7 +805,9 @@ struct Rng {
 };
 
 enum ExprKind : u8 { E_CONST, E_VAR, E_INPUT, E_BIN, E_SELECT, E_MASK, E_FLOAT, E_CAST16, E_MULHI, E_LOAD };
-enum StmtKind : u8 { S_ASSIGN, S_IF, S_LOOP, S_SWITCH, S_STORE };
+// S_BREAK and S_CONTINUE (only inside loops) leave the loop or go to its next iteration when their
+// compare holds; continue jumps straight back to the header, so loops get several back edges.
+enum StmtKind : u8 { S_ASSIGN, S_IF, S_LOOP, S_SWITCH, S_STORE, S_BREAK, S_CONTINUE };
 
 struct Expr {
     ExprKind kind;
@@ -644,6 +841,7 @@ struct Program {
 
 static Program g_program;
 static u32 g_straight_percent; // share of statements forced to be assignments (speed test)
+static u32 g_gen_loops;        // loops around the statement being generated
 
 static u32 gen_expr(Program& p, Rng& r, u32 depth) {
     if (p.expr_count + 1 >= ARRAY_COUNT(p.exprs))
@@ -740,12 +938,19 @@ static u32 gen_stmt(Program& p, Rng& r, u32 depth, u32 budget) {
     } else if (pick == 8) {
         s.kind = S_LOOP;
         s.trips = r.below(4);
+        g_gen_loops++;
         s.child[0] = gen_list(p, r, depth + 1, budget / 2);
+        g_gen_loops--;
     } else if (pick == 9) {
         s.kind = S_SWITCH;
         s.expr = gen_expr(p, r, 2);
         for (u32 i = 0; i < 3; i++)
             s.child[i] = r.below(4) ? gen_list(p, r, depth + 1, budget / 3) : NO_STMT;
+    } else if (pick == 11 && g_gen_loops) {
+        s.kind = r.below(2) ? S_BREAK : S_CONTINUE;
+        s.expr = gen_expr(p, r, 2);
+        s.expr2 = gen_expr(p, r, 1);
+        s.var = IR_ICMP_EQ + r.below(10);
     } else {
         s.kind = S_STORE;
         s.expr = gen_expr(p, r, 1);
@@ -900,25 +1105,35 @@ static u32 ref_expr(const Program& p, RefState& st, u32 index) {
     return 0;
 }
 
-static void ref_list(const Program& p, RefState& st, u32 s, u32 depth);
+// What a statement does to the enclosing loop.
+enum RefFlow : u8 { FLOW_NEXT, FLOW_BREAK, FLOW_CONTINUE };
 
-static void ref_stmt(const Program& p, RefState& st, const Stmt& s, u32 depth) {
+static RefFlow ref_list(const Program& p, RefState& st, u32 s, u32 depth);
+
+static RefFlow ref_stmt(const Program& p, RefState& st, const Stmt& s, u32 depth) {
     switch (s.kind) {
     case S_ASSIGN:
         st.vars[s.var] = ref_expr(p, st, s.expr);
         break;
     case S_IF: {
         u32 a = ref_expr(p, st, s.expr), b = ref_expr(p, st, s.expr2);
-        ref_list(p, st, ref_compare(s.var, a, b) ? s.child[0] : s.child[1], depth + 1);
-        break;
+        return ref_list(p, st, ref_compare(s.var, a, b) ? s.child[0] : s.child[1], depth + 1);
     }
     case S_LOOP:
-        for (st.loop_counters[depth] = 0; st.loop_counters[depth] < s.trips; st.loop_counters[depth]++)
-            ref_list(p, st, s.child[0], depth + 1);
+        for (st.loop_counters[depth] = 0; st.loop_counters[depth] < s.trips; st.loop_counters[depth]++) {
+            if (ref_list(p, st, s.child[0], depth + 1) == FLOW_BREAK)
+                break;
+        }
         break;
     case S_SWITCH: {
         u32 sel = ref_expr(p, st, s.expr) & 3;
-        ref_list(p, st, s.child[sel < 2 ? sel : 2], depth + 1);
+        return ref_list(p, st, s.child[sel < 2 ? sel : 2], depth + 1);
+    }
+    case S_BREAK:
+    case S_CONTINUE: {
+        u32 a = ref_expr(p, st, s.expr), b = ref_expr(p, st, s.expr2);
+        if (ref_compare(s.var, a, b))
+            return s.kind == S_BREAK ? FLOW_BREAK : FLOW_CONTINUE;
         break;
     }
     case S_STORE: {
@@ -933,11 +1148,16 @@ static void ref_stmt(const Program& p, RefState& st, const Stmt& s, u32 depth) {
         break;
     }
     }
+    return FLOW_NEXT;
 }
 
-static void ref_list(const Program& p, RefState& st, u32 s, u32 depth) {
-    for (; s != NO_STMT; s = p.stmts[s].next)
-        ref_stmt(p, st, p.stmts[s], depth);
+static RefFlow ref_list(const Program& p, RefState& st, u32 s, u32 depth) {
+    for (; s != NO_STMT; s = p.stmts[s].next) {
+        RefFlow flow = ref_stmt(p, st, p.stmts[s], depth);
+        if (flow != FLOW_NEXT)
+            return flow;
+    }
+    return FLOW_NEXT;
 }
 
 // Building IR from the source program.
@@ -948,6 +1168,11 @@ struct Builder {
     IrVar counters[MAX_DEPTH + 2];
     IrArray mem;
     IrArray out;
+    // The enclosing loops, innermost last.
+    IrBlock loop_header[MAX_DEPTH + 2];
+    IrBlock loop_exit[MAX_DEPTH + 2];
+    IrVar loop_counter[MAX_DEPTH + 2];
+    u32 loops;
 };
 
 static IrVal build_expr(Builder& b, u32 index) {
@@ -1051,7 +1276,12 @@ static void build_stmt(Builder& b, const Stmt& s, u32 depth) {
         ir_cbr(m, ir_icmp(m, IR_ICMP_ULT, ir_var_read(m, counter), ir_const_i32(m, s.trips)), body, exit);
         ir_seal(m, body);
         ir_set_block(m, body);
+        b.loop_header[b.loops] = header;
+        b.loop_exit[b.loops] = exit;
+        b.loop_counter[b.loops] = counter;
+        b.loops++;
         build_list(b, s.child[0], depth + 1);
+        b.loops--;
         ir_var_write(m, counter, ir_binop(m, IR_ADD, ir_var_read(m, counter), ir_const_i32(m, 1)));
         ir_br(m, header);
         ir_seal(m, header);
@@ -1082,6 +1312,27 @@ static void build_stmt(Builder& b, const Stmt& s, u32 depth) {
         ir_store(m, b.mem, index, value);
         break;
     }
+    case S_BREAK:
+    case S_CONTINUE: {
+        IrVal x = build_expr(b, s.expr), y = build_expr(b, s.expr2);
+        IrVal c = ir_icmp(m, (IrPred)s.var, x, y);
+        u32 loop = b.loops - 1;
+        IrBlock rest = ir_block(m);
+        if (s.kind == S_BREAK) {
+            ir_cbr(m, c, b.loop_exit[loop], rest);
+        } else {
+            IrBlock next = ir_block(m);
+            ir_cbr(m, c, next, rest);
+            ir_seal(m, next);
+            ir_set_block(m, next);
+            IrVar counter = b.loop_counter[loop];
+            ir_var_write(m, counter, ir_binop(m, IR_ADD, ir_var_read(m, counter), ir_const_i32(m, 1)));
+            ir_br(m, b.loop_header[loop]);
+        }
+        ir_seal(m, rest);
+        ir_set_block(m, rest);
+        break;
+    }
     }
 }
 
@@ -1093,7 +1344,7 @@ static void build_list(Builder& b, u32 s, u32 depth) {
 // Initial variable values come from the inputs, so nothing folds away before the program starts.
 static void build_program(IrModule* m, const Program& p) {
     begin(m);
-    Builder b = {m, &p, {}, {}, 0, 0};
+    Builder b = {m, &p, {}, {}, 0, 0, {}, {}, {}, 0};
     for (u32 i = 0; i < VAR_COUNT; i++)
         b.vars[i] = ir_var(m, IR_I32);
     for (u32 i = 0; i < ARRAY_COUNT(b.counters); i++)
@@ -1471,6 +1722,9 @@ void test_shader_ir() {
     test_trivial_phi_chain();
     test_numbering_and_dce();
     test_unreachable();
+    test_long_dxops();
+    test_ssa_multiple_back_edges();
+    test_deep_reads();
     test_verify_catches();
     test_dump();
     test_random_programs();

@@ -93,6 +93,15 @@ struct IncompletePhi {
     u32 next;
 };
 
+// A phi whose operands read_var is reading: the predecessor it reads next, and where the chain of
+// blocks that led to the phi's block starts (they get the phi's final value).
+struct ReadFrame {
+    u32 phi;
+    IrBlock block;
+    u32 next;
+    u32 chain_begin;
+};
+
 // A variable keeps its newest definition at hand: most reads and writes happen in the block being built,
 // and this way the definition map is written once per variable and block instead of once per write.
 struct Var {
@@ -174,6 +183,8 @@ struct IrModule {
     Array<u32> remap;
     Array<u8> marks;
     Array<Value> values_scratch;
+    Array<ReadFrame> read_frames; // read_var's explicit stack
+    Array<IrBlock> read_chain;
 };
 
 // --- helpers --------------------------------------------------------------------------------------------
@@ -690,6 +701,8 @@ void ir_destroy(IrModule* m) {
     m->remap.release();
     m->marks.release();
     m->values_scratch.release();
+    m->read_frames.release();
+    m->read_chain.release();
     free(m);
 }
 
@@ -760,6 +773,12 @@ IrBlock ir_current_block(const IrModule* m) {
 static void add_edge(IrModule* m, IrBlock from, IrBlock to) {
     if (to >= m->blocks.count) {
         set_error(m, "branch to unknown block %u", to);
+        return;
+    }
+    if (to == 0) {
+        // LLVM requires an entry block without predecessors; a front end whose first console block is a
+        // loop header starts with an extra block that branches to it.
+        set_error(m, "edge block%u -> block0: the entry block cannot have predecessors", from);
         return;
     }
     Block& b = m->blocks[to];
@@ -1793,12 +1812,13 @@ IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 c
         set_error(m, "dx.op %s with overload %u", op->name, overload);
         return IR_NONE;
     }
+    // The opcode and up to 23 arguments: the longest signature (SampleCmpGrad) has 17.
+    IrVal all[24];
     u32 params = dxil_op_param_count(op);
-    if (count != params || count > 15) {
+    if (count != params || count + 1 > ARRAY_COUNT(all)) {
         set_error(m, "dx.op %s with %u arguments (takes %u)", op->name, count, params);
         return result == IR_VOID ? IR_NONE : ir_undef(m, result);
     }
-    IrVal all[16];
     all[0] = ir_const_i32(m, opcode);
     for (u32 i = 0; i < count; i++) {
         if (!check_value(m, args[i], op->name))
@@ -2053,53 +2073,98 @@ static IrVal try_remove_trivial_phi(IrModule* m, u32 phi) {
     return same;
 }
 
-static IrVal read_var(IrModule* m, IrVar var, IrBlock block);
+// Braun et al.'s readVariableRecursive without recursion: a program's blocks can nest and chain thousands
+// deep, and a worker's stack is 1 MiB. The walk climbs single-predecessor chains in a loop and keeps a
+// frame per phi whose operands it is reading; every block it passes gets the value as its definition, as
+// the recursive version does on the way back.
+static IrVal read_var(IrModule* m, IrVar var, IrBlock block) {
+    IrVal v = get_def(m, var, block);
+    if (v)
+        return resolve_compress(m, v);
+    IrType type = m->vars[var].type;
+    u32 frame_base = m->read_frames.count;
+    IrBlock b = block;
+    for (;;) {
+        // Climb to a block that has a definition or decides the value; the blocks passed form the chain.
+        u32 chain_begin = m->read_chain.count;
+        for (;;) {
+            v = get_def(m, var, b);
+            if (v) {
+                v = resolve_compress(m, v);
+                break;
+            }
+            const Block& blk = m->blocks[b];
+            if (!blk.sealed) {
+                // More predecessors may come: an incomplete phi, completed by ir_seal.
+                u32 phi = new_phi(m, b, type);
+                m->insts[phi].flags |= INST_INCOMPLETE;
+                IncompletePhi* p = m->incomplete.grow(1);
+                p->var = var;
+                p->inst = phi;
+                p->next = m->blocks[b].incomplete;
+                m->blocks[b].incomplete = m->incomplete.count;
+                v = m->insts[phi].value;
+                write_def(m, var, b, v);
+                break;
+            }
+            if (blk.pred_count == 0 || m->read_chain.count - chain_begin > m->blocks.count) {
+                // No predecessor, or a cycle of single-predecessor blocks (unreachable): never written.
+                v = ir_undef(m, type);
+                write_def(m, var, b, v);
+                break;
+            }
+            if (blk.pred_count == 1) {
+                m->read_chain.push(b);
+                b = m->operands[blk.preds];
+                continue;
+            }
+            // Several predecessors: a phi, which is the definition while its operands are read (this
+            // breaks cycles through loops).
+            u32 phi = new_phi(m, b, type);
+            size_phi(m, phi);
+            write_def(m, var, b, m->insts[phi].value);
+            ReadFrame* f = m->read_frames.grow(1);
+            f->phi = phi;
+            f->block = b;
+            f->next = 0;
+            f->chain_begin = chain_begin;
+            chain_begin = m->read_chain.count;
+            b = m->operands[m->blocks[b].preds];
+        }
+        // `v` is the value for the chain climbed last and for the operand it was read for.
+        for (;;) {
+            for (u32 i = chain_begin; i < m->read_chain.count; i++)
+                write_def(m, var, m->read_chain[i], v);
+            m->read_chain.count = chain_begin;
+            if (m->read_frames.count == frame_base)
+                return v;
+            ReadFrame& f = m->read_frames.last();
+            m->operands[m->insts[f.phi].args + f.next] = v;
+            f.next++;
+            const Block& phi_block = m->blocks[f.block];
+            if (f.next < phi_block.pred_count) {
+                b = m->operands[phi_block.preds + f.next]; // read the next operand
+                break;
+            }
+            v = try_remove_trivial_phi(m, f.phi);
+            write_def(m, var, f.block, v);
+            chain_begin = f.chain_begin;
+            m->read_frames.count--;
+        }
+    }
+}
 
+// Reads the operands of a phi made incomplete in an unsealed block, now that the block is sealed.
 static IrVal add_phi_operands(IrModule* m, IrVar var, u32 phi) {
     IrBlock block = m->insts[phi].block;
     u32 count = m->blocks[block].pred_count;
     for (u32 i = 0; i < count; i++) {
-        // Re-read the offsets every time: the recursion grows the pools.
+        // Re-read the offsets every time: reading grows the pools.
         IrBlock pred = m->operands[m->blocks[block].preds + i];
         IrVal v = read_var(m, var, pred);
         m->operands[m->insts[phi].args + i] = v;
     }
     return try_remove_trivial_phi(m, phi);
-}
-
-static IrVal read_var_recursive(IrModule* m, IrVar var, IrBlock block) {
-    const Block& b = m->blocks[block];
-    IrType type = m->vars[var].type;
-    IrVal v;
-    if (!b.sealed) {
-        u32 phi = new_phi(m, block, type);
-        m->insts[phi].flags |= INST_INCOMPLETE;
-        IncompletePhi* p = m->incomplete.grow(1);
-        p->var = var;
-        p->inst = phi;
-        p->next = m->blocks[block].incomplete;
-        m->blocks[block].incomplete = m->incomplete.count;
-        v = m->insts[phi].value;
-    } else if (b.pred_count == 0) {
-        v = ir_undef(m, type);
-    } else if (b.pred_count == 1) {
-        v = read_var(m, var, m->operands[b.preds]);
-    } else {
-        // Break cycles through loops: the phi is the definition while its operands are read.
-        u32 phi = new_phi(m, block, type);
-        size_phi(m, phi);
-        write_def(m, var, block, m->insts[phi].value);
-        v = add_phi_operands(m, var, phi);
-    }
-    write_def(m, var, block, v);
-    return v;
-}
-
-static IrVal read_var(IrModule* m, IrVar var, IrBlock block) {
-    IrVal v = get_def(m, var, block);
-    if (v)
-        return resolve_compress(m, v);
-    return read_var_recursive(m, var, block);
 }
 
 void ir_var_write(IrModule* m, IrVar var, IrVal value) {
@@ -2737,6 +2802,8 @@ bool ir_verify(const IrModule* m, char* error, u32 error_size) {
         else if (blk.incomplete)
             verify_fail(c, "block%u has incomplete phis", b);
     }
+    if (c.ok && m->blocks.data[0].pred_count)
+        verify_fail(c, "the entry block has predecessors");
     if (!c.ok)
         return false;
 
@@ -2822,6 +2889,20 @@ bool ir_verify(const IrModule* m, char* error, u32 error_size) {
                     for (u32 s = 0; s < in.block_count; s++) {
                         if (m->operands.data[in.blocks + s] >= nb)
                             verify_fail(c, "block%u branches to an unknown block", b);
+                    }
+                }
+                if (in.opcode == IR_OP_SWITCH) {
+                    // LLVM rejects repeated case values and the writer emits them in the switched type.
+                    const u32* cases = m->operands.data + in.cases;
+                    u64 mask = type_mask(ir_type(m, args[0]));
+                    for (u32 i = 0; i + 1 < in.block_count && c.ok; i++) {
+                        if (cases[i] & ~mask)
+                            verify_fail(c, "block%u: switch case %u does not fit the switched type", b,
+                                        cases[i]);
+                        for (u32 j = 0; j < i; j++) {
+                            if (cases[j] == cases[i])
+                                verify_fail(c, "block%u: switch case %u appears twice", b, cases[i]);
+                        }
                     }
                 }
                 if (!reachable)
