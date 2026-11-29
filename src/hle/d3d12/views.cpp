@@ -34,8 +34,8 @@ static_assert(sizeof(TargetMarker) <= CONSOLE_DESCRIPTOR_SIZE_RTV, "target marke
 // publishing the slot writes. The slot has room for dwords 0-3 after the marker; the heap keeps an
 // image descriptor's dwords 4-7.
 static void finish_write(const DescriptorSlot& slot, ShadowViewKind kind = SHADOW_VIEW_NONE,
-                         const u32* bits = nullptr, bool image = false) {
-    u32 type_word = (u32)slot.type | (u32)kind << 8 | (image ? DESCRIPTOR_MARKER_IMAGE : 0u);
+                         const u32* bits = nullptr, bool image = false, u32 marker_bits = 0) {
+    u32 type_word = (u32)slot.type | (u32)kind << 8 | (image ? DESCRIPTOR_MARKER_IMAGE : 0u) | marker_bits;
     SlotMarker marker = {SLOT_MARKER_MAGIC, type_word, slot.cpu.ptr};
     memcpy(slot.console, &marker, sizeof(marker)); // every console descriptor is at least 16 bytes
     if (slot.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -165,6 +165,17 @@ static void buffer_descriptor_bits(u64 buffer_address, u64 first_element, u32 nu
         records = 0xFFFFFFFFu;
     shadow_buffer_descriptor(buffer_address + first_element * element_bytes, raw ? 0 : element_bytes,
                              (u32)records, out);
+}
+
+// What a buffer view's slot marker adds for remaking the view from copies of the slot: a typed view's
+// format (raw and structured views need none), or that copies must take the slot's own view.
+static u32 buffer_marker_bits(DXGI_FORMAT format, u32 structure_stride, bool raw, bool counter) {
+    if (counter)
+        return DESCRIPTOR_MARKER_BY_REFERENCE;
+    if (raw || structure_stride)
+        return 0;
+    return (u32)format <= 0xFF ? (u32)format << DESCRIPTOR_MARKER_FORMAT_SHIFT
+                               : DESCRIPTOR_MARKER_BY_REFERENCE;
 }
 
 static D3D12_SHADER_RESOURCE_VIEW_DESC null_srv(D3D12_SRV_DIMENSION dimension);
@@ -503,6 +514,34 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
     gpu_device()->CreateShaderResourceView(desktop, &d, dest);
 }
 
+// The console descriptor holds the view: the first element's address, the stride of structured and typed
+// views (none for raw ones), the record count (bytes in raw views, elements in the others). Typed views
+// add their format, which the descriptor bits don't keep (see buffer_descriptor_bits).
+void write_buffer_view_from_descriptor(bool unordered_access, const u32 descriptor[4], DXGI_FORMAT format,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    u64 base = descriptor[0] | (u64)(descriptor[1] & 0xFFFFu) << 32;
+    u32 stride = (descriptor[1] >> 16) & 0x3FFFu;
+    u32 records = descriptor[2];
+    bool raw = stride == 0;
+    BufferView v = {};
+    if (records)
+        v = buffer_view(base, 0, raw ? records / 4 : records, format,
+                        raw || format != DXGI_FORMAT_UNKNOWN ? 0 : stride, raw,
+                        unordered_access ? GPU_WRITE : GPU_READ);
+    if (unordered_access) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+        d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        ID3D12Resource* desktop = apply_buffer_view(v, &d);
+        gpu_device()->CreateUnorderedAccessView(desktop, nullptr, &d, dest);
+    } else {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        ID3D12Resource* desktop = apply_buffer_view(v, &d);
+        gpu_device()->CreateShaderResourceView(desktop, &d, dest);
+    }
+}
+
 // Titles copy descriptor memory to build tables, and a copy must keep the view as it was then, even
 // once the source slot holds another view. So the console slot gets the view itself, in the console's
 // format; mirroring a table makes desktop views of such descriptors (see console_descriptor_mirror).
@@ -634,6 +673,14 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
     return desktop;
 }
 
+// Console descriptors hold what they view by themselves: titles release a texture's resource object and
+// keep using views of it (its memory is still theirs). The slot keeps the texture, and with it the
+// desktop texture, until the slot is written again.
+static void keep_view_texture(const DescriptorSlot& slot, ConsoleResource* texture, ID3D12Resource* desktop) {
+    if (texture && desktop)
+        console_descriptor_keep(slot, texture);
+}
+
 void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resource,
                                                const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                D3D12_CPU_DESCRIPTOR_HANDLE dest) {
@@ -643,6 +690,7 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
     ID3D12Resource* desktop;
     D3D12_SHADER_RESOURCE_VIEW_DESC d;
     u32 bits[8] = {};
+    u32 marker = 0;
     bool image = false;
     if (is_buffer(resource)) {
         const ConsoleResource* r = (const ConsoleResource*)resource;
@@ -655,6 +703,7 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
         buffer_descriptor_bits(r->gpu_address, console.Buffer.FirstElement, console.Buffer.NumElements,
                                console.Format, console.Buffer.StructureByteStride, raw, desktop != nullptr,
                                bits);
+        marker = buffer_marker_bits(console.Format, console.Buffer.StructureByteStride, raw, false);
     } else {
         const ConsoleResource* r = (const ConsoleResource*)resource;
         if (!r && !desc)
@@ -668,7 +717,8 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
         desktop = texture_srv(self, r, &d);
     }
     self->desktop->CreateShaderResourceView(desktop, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_SRV, bits, image);
+    finish_write(slot, SHADOW_VIEW_SRV, bits, image, marker);
+    keep_view_texture(slot, image ? (ConsoleResource*)resource : nullptr, desktop);
 }
 
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
@@ -680,6 +730,7 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
     ID3D12Resource* desktop_counter = nullptr;
     D3D12_UNORDERED_ACCESS_VIEW_DESC d;
     u32 bits[8] = {};
+    u32 marker = 0;
     bool image = false;
     if (is_buffer(resource)) {
         const ConsoleResource* r = (const ConsoleResource*)resource;
@@ -695,6 +746,8 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
         // Raw views have no counters: translated shaders reach the counter memory themselves.
         if (d.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)
             counter = nullptr;
+        marker =
+            buffer_marker_bits(console.Format, console.Buffer.StructureByteStride, raw, counter != nullptr);
         if (desktop && counter) {
             GpuAddress c;
             u64 at = ((const ConsoleResource*)counter)->gpu_address + d.Buffer.CounterOffsetInBytes;
@@ -724,7 +777,8 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
         }
     }
     self->desktop->CreateUnorderedAccessView(desktop, desktop_counter, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_UAV, bits, image);
+    finish_write(slot, SHADOW_VIEW_UAV, bits, image, marker);
+    keep_view_texture(slot, image ? (ConsoleResource*)resource : nullptr, desktop);
 }
 
 void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource,
@@ -875,6 +929,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
     ID3D12Resource* desktop = nullptr;
     ConsoleResource* texture = nullptr;
     u32 bits[8] = {};
+    u32 marker = 0;
     bool image = false;
     if (resource_desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
         d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
@@ -886,6 +941,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         buffer_descriptor_bits(desc->location, console.Buffer.FirstElement, console.Buffer.NumElements,
                                console.Format, console.Buffer.StructureByteStride, raw, desktop != nullptr,
                                bits);
+        marker = buffer_marker_bits(console.Format, console.Buffer.StructureByteStride, raw, false);
     } else if (resource_desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         if (desc->image_format)
             LOG_W_ONCE("d3d12",
@@ -914,7 +970,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         d = null_srv(d.ViewDimension);
     }
     self->desktop->CreateShaderResourceView(desktop, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_SRV, bits, image);
+    finish_write(slot, SHADOW_VIEW_SRV, bits, image, marker);
     if (texture) {
         console_descriptor_keep(slot, texture);
         console_release(texture);
@@ -930,6 +986,7 @@ void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESO
     ID3D12Resource* desktop = nullptr;
     ID3D12Resource* desktop_counter = nullptr;
     u32 bits[8] = {};
+    u32 marker = 0;
     bool image = false;
     if (resource_desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
         d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
@@ -941,6 +998,8 @@ void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESO
         buffer_descriptor_bits(desc->location, console.Buffer.FirstElement, console.Buffer.NumElements,
                                console.Format, console.Buffer.StructureByteStride, raw, desktop != nullptr,
                                bits);
+        marker = buffer_marker_bits(console.Format, console.Buffer.StructureByteStride, raw,
+                                    desc->counter_location && !raw);
         if (desktop && desc->counter_location && !(d.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)) {
             GpuAddress c;
             if (gpu_translate(desc->counter_location + d.Buffer.CounterOffsetInBytes, 4, GPU_WRITE, &c)) {
@@ -962,7 +1021,7 @@ void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESO
     if (!desktop_counter)
         d.Buffer.CounterOffsetInBytes = 0;
     self->desktop->CreateUnorderedAccessView(desktop, desktop_counter, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_UAV, bits, image);
+    finish_write(slot, SHADOW_VIEW_UAV, bits, image, marker);
 }
 
 // --- console sampler descriptions --------------------------------------------------------------------

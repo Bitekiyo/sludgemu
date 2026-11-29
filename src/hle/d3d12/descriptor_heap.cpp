@@ -230,22 +230,38 @@ static bool image_words_by_desktop(ConsoleDescriptorHeap* own, u64 desktop, Imag
 // Copies the descriptor a slot marker names into `dst`, if it is a CPU-only desktop descriptor of a live
 // heap of `own`'s type; false if not (the title left a stale marker over other data, or the heap it
 // named is gone). Another heap stays registered, and so alive, while its descriptor is copied.
-static bool copy_marked_descriptor(ConsoleDescriptorHeap* own, D3D12_CPU_DESCRIPTOR_HANDLE dst, u64 source) {
+enum MarkedCopy {
+    MARKED_COPIED,
+    MARKED_GONE,    // the source names no live descriptor
+    MARKED_CHANGED, // the source slot holds another view now
+};
+
+// Copies the source's desktop descriptor if the source slot still holds the view the copy carries
+// (`carried`: the console descriptor's dwords 0-3 after the marker).
+static MarkedCopy copy_from_source(ConsoleDescriptorHeap* heap, D3D12_CPU_DESCRIPTOR_HANDLE dst, u64 source,
+                                   const u8* carried) {
+    if ((source - heap->cpu_start) % heap->desktop_stride != 0)
+        return MARKED_GONE;
+    u64 index = (source - heap->cpu_start) / heap->desktop_stride;
+    const u8* slot = heap->memory + index * heap->stride;
+    if (memcmp(slot + DESCRIPTOR_MARKER_BITS, carried, 16) != 0)
+        return MARKED_CHANGED;
+    gpu_device()->CopyDescriptorsSimple(1, dst, {source}, heap->desktop_type);
+    return MARKED_COPIED;
+}
+
+static MarkedCopy copy_marked_descriptor(ConsoleDescriptorHeap* own, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+                                         u64 source, const u8* carried) {
     u64 end = own->cpu_start + (u64)own->desc.NumDescriptors * own->desktop_stride;
-    if (source >= own->cpu_start && source < end) {
-        if ((source - own->cpu_start) % own->desktop_stride != 0)
-            return false;
-        gpu_device()->CopyDescriptorsSimple(1, dst, {source}, own->desktop_type);
-        return true;
-    }
+    if (source >= own->cpu_start && source < end)
+        return copy_from_source(own, dst, source, carried);
     AcquireSRWLockShared(&g_heaps.lock);
     ConsoleDescriptorHeap* heap = heap_holding(g_heaps.by_desktop, source);
-    bool live = heap && heap->desktop_type == own->desktop_type &&
-                (source - heap->cpu_start) % heap->desktop_stride == 0;
-    if (live)
-        gpu_device()->CopyDescriptorsSimple(1, dst, {source}, own->desktop_type);
+    MarkedCopy r = heap && heap->desktop_type == own->desktop_type
+                       ? copy_from_source(heap, dst, source, carried)
+                       : MARKED_GONE;
     ReleaseSRWLockShared(&g_heaps.lock);
-    return live;
+    return r;
 }
 
 // --- descriptor shadow ---------------------------------------------------------------------------------
@@ -335,6 +351,30 @@ static void mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     seen.generation = generation;
 }
 
+// A title copy of a buffer view's slot keeps viewing what the view did when copied, whatever the source
+// slot holds since (titles make views in staging slots, copy them into tables and make the next ones in
+// the same slots): the view is made from the console descriptor the copy carries. The per-slot record of
+// what the slot holds (keyed like native constant buffers', with the view kind and format on top of the
+// record count) spares remaking it while the table is mirrored again.
+static void mirror_buffer_view(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
+                               bool unordered_access, DXGI_FORMAT format) {
+    u32 descriptor[4];
+    memcpy(descriptor, console + DESCRIPTOR_MARKER_BITS, sizeof(descriptor));
+    u64 address = descriptor[0] | (u64)descriptor[1] << 32;
+    u64 records =
+        descriptor[2] | (u64)(unordered_access ? SHADOW_VIEW_UAV : SHADOW_VIEW_SRV) << 32 | (u64)format << 40;
+    ConsoleDescriptorHeap::NativeView& seen = heap->native[desktop_index];
+    u32 generation = gpu_window_generation();
+    if (seen.generation == generation && seen.address == address && seen.records == records)
+        return;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
+    write_buffer_view_from_descriptor(unordered_access, descriptor, format, dst);
+    write_shadow(heap, desktop_index, console, nullptr);
+    seen.address = address;
+    seen.records = records;
+    seen.generation = generation;
+}
+
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first) {
     if (!heap->visible || first >= heap->desc.NumDescriptors || desktop_first >= heap->visible_count)
         return;
@@ -360,11 +400,30 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
             continue; // not a descriptor of ours
         if (same_index && source == own)
             continue; // written in place, and published then
+        u32 kind = (type_word >> 8) & 0xFF;
+        if (heap->native && !(type_word & (DESCRIPTOR_MARKER_IMAGE | DESCRIPTOR_MARKER_BY_REFERENCE)) &&
+            (kind == SHADOW_VIEW_SRV || kind == SHADOW_VIEW_UAV)) {
+            mirror_buffer_view(heap, d, console, kind == SHADOW_VIEW_UAV,
+                               (DXGI_FORMAT)(type_word >> DESCRIPTOR_MARKER_FORMAT_SHIFT));
+            continue;
+        }
+        // Image views (the slot carries half of their descriptor) and views with counters take the
+        // source's desktop view, which is the copied view only while the source slot holds it.
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)d * heap->desktop_stride};
-        if (!copy_marked_descriptor(heap, dst, source)) {
+        MarkedCopy copied = copy_marked_descriptor(heap, dst, source, console + DESCRIPTOR_MARKER_BITS);
+        if (copied == MARKED_GONE) {
             LOG_W_ONCE("d3d12",
                        "descriptor slot %u of a table names no live descriptor (0x%llx); left as it was", i,
                        source);
+            continue;
+        }
+        if (copied == MARKED_CHANGED) {
+            LOG_W_ONCE(
+                "d3d12",
+                "descriptor slot %u of a table copies an image view (or one with a counter) whose slot holds "
+                "another view now; "
+                "left as it was",
+                i);
             continue;
         }
         // A title copy of an image view's slot: dwords 4-7 are where the view was made.

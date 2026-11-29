@@ -26,6 +26,11 @@
 #define DESCRIPTOR_MARKER_MAGIC 0x47444C53u // "SLDG"
 #define DESCRIPTOR_MARKER_BITS  16          // where the dwords start in a resource slot
 #define DESCRIPTOR_MARKER_IMAGE 0x10000u    // in the type word
+// Title copies of a buffer view's slot are made again from the console descriptor they carry (see
+// console_descriptor_mirror): the type word adds a typed view's format, or says the view can't be made
+// that way (a structured view with a counter, a format past 8 bits) and copies take the slot's own.
+#define DESCRIPTOR_MARKER_BY_REFERENCE 0x20000u
+#define DESCRIPTOR_MARKER_FORMAT_SHIFT 24
 
 // A console buffer descriptor's dwords 0-3 in the hardware layout: the base address (48 bits) with the
 // stride in the high half of dword 1, the record count, then the format word. Untyped buffers carry
