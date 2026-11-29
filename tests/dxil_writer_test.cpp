@@ -419,6 +419,98 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     return ok;
 }
 
+// --- samplers and root SRVs -----------------------------------------------------------------------------------
+//
+// Program E: out[tid] = asuint(heap Texture2D[1].SampleLevel(s0 space102, (0.5, 0.5), 0).x) + info[tid]
+// where info is a raw root SRV (t0 space101) and heap slot 1 holds a null texture (samples are 0): the
+// bindings the translator's root signatures use for static samplers and the descriptor info buffer.
+enum : u32 {
+    OP_SAMPLE_LEVEL = 62,
+    OP_RAW_BUFFER_LOAD = 139,
+};
+
+#define INFO_VALUE(i) (1000 + (i) * 7)
+
+static bool build_sample_cs(DxilHashMode hash, DxilBytes* out) {
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilValue main = dxil_function_define(m, "main");
+    DxilResource uav = raw_uav_u0();
+    DxilResource info = {};
+    info.resource_class = DXIL_CLASS_SRV;
+    info.kind = DXIL_KIND_RAW_BUFFER;
+    info.space = 101;
+    info.count = 1;
+    DxilResource sampler = {};
+    sampler.resource_class = DXIL_CLASS_SAMPLER;
+    sampler.kind = DXIL_KIND_SAMPLER;
+    sampler.space = 102;
+    sampler.count = 1;
+    DxilResource texture = {}; // a heap view: only its annotation
+    texture.resource_class = DXIL_CLASS_SRV;
+    texture.kind = DXIL_KIND_TEXTURE2D;
+    texture.component_type = DXIL_COMP_F32;
+    texture.component_count = 4;
+    DxilResource resources[3] = {uav, info, sampler};
+
+    DxilType props_type = dxil_type_named(m, DXIL_TYPE_RESPROPS);
+    DxilType bind_params[4] = {b.i32, dxil_type_named(m, DXIL_TYPE_RESBIND), b.i32, b.i1};
+    DxilValue from_binding = declare(b, "dx.op.createHandleFromBinding", READNONE, b.handle, bind_params, 4);
+    DxilType heap_params[4] = {b.i32, b.i32, b.i1, b.i1};
+    DxilValue from_heap = declare(b, "dx.op.createHandleFromHeap", READNONE, b.handle, heap_params, 4);
+    DxilType annotate_params[3] = {b.i32, b.handle, props_type};
+    DxilValue annotate = declare(b, "dx.op.annotateHandle", READNONE, b.handle, annotate_params, 3);
+    DxilType sample_params[11] = {b.i32, b.handle, b.handle, b.f32, b.f32, b.f32, b.f32, b.i32, b.i32, b.i32, b.f32};
+    DxilValue sample_level = declare(b, "dx.op.sampleLevel.f32", READONLY, dxil_type_named(m, DXIL_TYPE_RESRET_F32),
+                                     sample_params, 11);
+    DxilType load_params[6] = {b.i32, b.handle, b.i32, b.i32, b.i8, b.i32};
+    DxilValue raw_load = declare(b, "dx.op.rawBufferLoad.i32", READONLY, dxil_type_named(m, DXIL_TYPE_RESRET_I32),
+                                 load_params, 6);
+
+    DxilValue out_handle = raw_uav_handle(b, uav, false);
+    DxilValue info_args[3] = {dxil_resource_bind(m, info), c32(b, 0), dxil_const_i1(m, false)};
+    DxilValue info_raw = op(b, from_binding, OP_CREATE_HANDLE_FROM_BINDING, info_args, 3);
+    DxilValue sampler_args[3] = {dxil_resource_bind(m, sampler), c32(b, 0), dxil_const_i1(m, false)};
+    DxilValue sampler_raw = op(b, from_binding, OP_CREATE_HANDLE_FROM_BINDING, sampler_args, 3);
+    DxilValue heap_args[3] = {c32(b, 1), dxil_const_i1(m, false), dxil_const_i1(m, false)};
+    DxilValue texture_raw = op(b, from_heap, OP_CREATE_HANDLE_FROM_HEAP, heap_args, 3);
+    DxilValue a0[2] = {texture_raw, dxil_resource_properties(m, texture)};
+    DxilValue texture_handle = op(b, annotate, OP_ANNOTATE_HANDLE, a0, 2);
+    DxilValue a1[2] = {sampler_raw, dxil_resource_properties(m, sampler)};
+    DxilValue sampler_handle = op(b, annotate, OP_ANNOTATE_HANDLE, a1, 2);
+    DxilValue a2[2] = {info_raw, dxil_resource_properties(m, info)};
+    DxilValue info_handle = op(b, annotate, OP_ANNOTATE_HANDLE, a2, 2);
+
+    DxilValue tid = thread_id_x(b);
+    DxilValue half = dxil_const_f32(m, 0.5f);
+    DxilValue fundef = dxil_const_undef(m, b.f32);
+    DxilValue iundef = dxil_const_undef(m, b.i32);
+    DxilValue sargs[10] = {texture_handle, sampler_handle, half, half, fundef, fundef, c32(b, 0), c32(b, 0), iundef,
+                           dxil_const_f32(m, 0.0f)};
+    DxilValue texel = op(b, sample_level, OP_SAMPLE_LEVEL, sargs, 10);
+    DxilValue red = dxil_cast(m, DXIL_BITCAST, b.i32, dxil_extract(m, texel, 0));
+    DxilValue offset = dxil_binop(m, DXIL_SHL, tid, c32(b, 2));
+    DxilValue largs[5] = {info_handle, offset, iundef, dxil_const_i8(m, 1), c32(b, 4)};
+    DxilValue loaded = dxil_extract(m, op(b, raw_load, OP_RAW_BUFFER_LOAD, largs, 5), 0);
+    store_dword(b, out_handle, offset, dxil_binop(m, DXIL_ADD, loaded, red));
+    dxil_ret(m);
+
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_COMPUTE;
+    d.sm_minor = 6;
+    d.flags = DXIL_FLAG_RAW_STRUCTURED_BUFFERS | DXIL_FLAG_RESOURCE_HEAP;
+    d.numthreads[0] = THREADS;
+    d.numthreads[1] = d.numthreads[2] = 1;
+    d.resources = resources;
+    d.resource_count = 3;
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, hash, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the sampling shader: %s\n", error);
+    dxil_module_destroy(m);
+    return ok;
+}
+
 // --- a large program --------------------------------------------------------------------------------------------
 //
 // Program D: v = tid, then `steps` arithmetic steps with a diamond (branch on v's low bit, +1 or -1 on
@@ -708,7 +800,8 @@ struct Gpu {
     u64 fence_value;
     ID3D12Resource* output;   // UAV, THREADS dwords
     ID3D12Resource* readback;
-    ID3D12DescriptorHeap* heap; // slot 0: raw UAV of `output`
+    ID3D12Resource* info;       // upload buffer read through a root SRV: INFO_VALUE(i)
+    ID3D12DescriptorHeap* heap; // slot 0: raw UAV of `output`, slot 1: null Texture2D
     bool bypass;                // the runtime accepts the BYPASS digest
     bool wave32;                // compute can run waves of 32 lanes ([WaveSize(32)])
     bool mesh;                  // mesh shaders are supported
@@ -768,9 +861,11 @@ static bool gpu_init(Gpu& g, const char** why) {
                              D3D12_RESOURCE_STATE_COPY_DEST, THREADS * 4);
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 1;
+    hd.NumDescriptors = 2;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (!g.output || !g.readback || FAILED(g.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.queue))) ||
+    g.info = make_buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+                         THREADS * 4);
+    if (!g.output || !g.readback || !g.info || FAILED(g.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.queue))) ||
         FAILED(g.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.allocator))) ||
         FAILED(g.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.allocator, nullptr,
                                            IID_PPV_ARGS(&g.list))) ||
@@ -785,12 +880,29 @@ static bool gpu_init(Gpu& g, const char** why) {
     uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     uav.Buffer.NumElements = THREADS;
     uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    g.device->CreateUnorderedAccessView(g.output, nullptr, &uav, g.heap->GetCPUDescriptorHandleForHeapStart());
+    D3D12_CPU_DESCRIPTOR_HANDLE slot = g.heap->GetCPUDescriptorHandleForHeapStart();
+    g.device->CreateUnorderedAccessView(g.output, nullptr, &uav, slot);
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_texture = {};
+    null_texture.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    null_texture.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    null_texture.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    null_texture.Texture2D.MipLevels = 1;
+    slot.ptr += g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g.device->CreateShaderResourceView(nullptr, &null_texture, slot);
+    u32* p = nullptr;
+    if (FAILED(g.info->Map(0, nullptr, (void**)&p))) {
+        *why = "cannot map the upload buffer";
+        return false;
+    }
+    for (u32 i = 0; i < THREADS; i++)
+        p[i] = INFO_VALUE(i);
+    g.info->Unmap(0, nullptr);
     return true;
 }
 
 static void gpu_release(Gpu& g) {
     release(g.heap);
+    release(g.info);
     release(g.readback);
     release(g.output);
     release(g.fence);
@@ -801,12 +913,14 @@ static void gpu_release(Gpu& g) {
 }
 
 static ID3D12RootSignature* make_root(Gpu& g, const D3D12_ROOT_PARAMETER1* params, u32 count,
-                                      D3D12_ROOT_SIGNATURE_FLAGS flags) {
+                                      D3D12_ROOT_SIGNATURE_FLAGS flags, const D3D12_STATIC_SAMPLER_DESC* sampler = nullptr) {
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs = {};
     rs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
     rs.Desc_1_1.NumParameters = count;
     rs.Desc_1_1.pParameters = params;
     rs.Desc_1_1.Flags = flags;
+    rs.Desc_1_1.NumStaticSamplers = sampler ? 1 : 0;
+    rs.Desc_1_1.pStaticSamplers = sampler;
     ID3DBlob* blob = nullptr;
     ID3D12RootSignature* root = nullptr;
     if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&rs, &blob, nullptr)))
@@ -827,7 +941,7 @@ static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RE
 }
 
 // How a compute test binds its resources.
-enum Binding { BIND_ROOT_UAV, BIND_HEAP, BIND_ROOT_UAV_AND_CONSTANTS };
+enum Binding { BIND_ROOT_UAV, BIND_HEAP, BIND_ROOT_UAV_AND_CONSTANTS, BIND_SAMPLE };
 
 // Creates the pipeline (false if the runtime refuses it), runs one group and reads the output back.
 static bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding binding, const u32* constants,
@@ -835,8 +949,19 @@ static bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding
     D3D12_ROOT_PARAMETER1 params[2] = {};
     u32 count = 0;
     D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.RegisterSpace = 102;
     if (binding == BIND_HEAP) {
         flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    } else if (binding == BIND_SAMPLE) {
+        flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].Descriptor.RegisterSpace = 101;
+        count = 2;
     } else {
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         count = 1;
@@ -847,7 +972,7 @@ static bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding
             count = 2;
         }
     }
-    ID3D12RootSignature* root = make_root(g, params, count, flags);
+    ID3D12RootSignature* root = make_root(g, params, count, flags, binding == BIND_SAMPLE ? &sampler : nullptr);
     if (!root) {
         printf("FAIL dxil writer: %s: cannot create the root signature\n", what);
         return false;
@@ -869,6 +994,10 @@ static bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding
     g.list->SetComputeRootSignature(root);
     if (binding == BIND_HEAP) {
         g.list->SetDescriptorHeaps(1, &g.heap);
+    } else if (binding == BIND_SAMPLE) {
+        g.list->SetDescriptorHeaps(1, &g.heap);
+        g.list->SetComputeRootUnorderedAccessView(0, g.output->GetGPUVirtualAddress());
+        g.list->SetComputeRootShaderResourceView(1, g.info->GetGPUVirtualAddress());
     } else {
         g.list->SetComputeRootUnorderedAccessView(0, g.output->GetGPUVirtualAddress());
         if (binding == BIND_ROOT_UAV_AND_CONSTANTS)
@@ -1072,8 +1201,9 @@ void test_dxil_writer() {
     }
 
     // Build every shader with both digests.
-    enum : u32 { S_STORE_ROOT, S_STORE_HEAP, S_VS, S_PS, S_FLOW, S_MS, S_MESH_PS, S_COUNT };
-    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs", "ps", "flow", "ms", "mesh_ps"};
+    enum : u32 { S_STORE_ROOT, S_STORE_HEAP, S_VS, S_PS, S_FLOW, S_MS, S_MESH_PS, S_SAMPLE, S_COUNT };
+    static const char* const k_names[S_COUNT] = {"store_root", "store_heap", "vs",      "ps",
+                                                 "flow",       "ms",         "mesh_ps", "sample"};
     DxilBytes code[S_COUNT][2];
     bool built = true;
     for (u32 h = 0; h < 2; h++) {
@@ -1085,6 +1215,7 @@ void test_dxil_writer() {
         built &= build_flow_cs(hash, &code[S_FLOW][h]);
         built &= build_ms(hash, &code[S_MS][h]);
         built &= build_mesh_ps(hash, &code[S_MESH_PS][h]);
+        built &= build_sample_cs(hash, &code[S_SAMPLE][h]);
     }
     CHECK(built);
 
@@ -1134,6 +1265,16 @@ void test_dxil_writer() {
             CHECK(ran);
             if (ran)
                 check_store_output(what, out);
+            g_runs += ran;
+
+            snprintf(what, sizeof(what), "sampling compute (%s)", hash);
+            ran = run_compute(g, what, code[S_SAMPLE][h], BIND_SAMPLE, nullptr, out);
+            CHECK(ran);
+            u32 sample_wrong = 0;
+            for (u32 t = 0; ran && t < THREADS; t++)
+                if (out[t] != INFO_VALUE(t) && sample_wrong++ < 4)
+                    printf("FAIL dxil writer: %s: out[%u] = %u, expected %u\n", what, t, out[t], INFO_VALUE(t));
+            CHECK(sample_wrong == 0);
             g_runs += ran;
 
             if (g.wave32) {
