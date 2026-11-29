@@ -165,6 +165,13 @@ struct DxilResource {
     u32 size;  // CBV: bytes; structured buffers: element stride
 };
 
+// start_row of an element that is in the signature but takes no register: DXIL's "not packed" and
+// "shadow" system values (pixel shader SV_Depth*, SV_StencilRef and SV_Coverage outputs, SV_SampleIndex
+// and SV_Barycentrics inputs, the mesh SV_CullPrimitive output). Its start_col must be 0. System values
+// DXIL keeps out of signatures entirely (SV_Coverage/SV_InnerCoverage inputs, SV_ViewID, thread ids)
+// are not elements at all: their dx.ops read them.
+#define DXIL_SIG_UNALLOCATED 0xFF
+
 struct DxilSigElement {
     const char* name;   // "SV_Position", "TEXCOORD", ...
     u32 semantic_index; // of the first row; further rows count up
@@ -173,7 +180,7 @@ struct DxilSigElement {
     DxilInterpolation interpolation;
     u8 rows;
     u8 cols;
-    u8 start_row;
+    u8 start_row; // or DXIL_SIG_UNALLOCATED
     u8 start_col;
     u8 used_mask; // components (bit 0 = first column) read (inputs) or written (outputs); 0 = all
 };

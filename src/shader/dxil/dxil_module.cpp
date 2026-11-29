@@ -1113,6 +1113,8 @@ DxilValue dxil_call(DxilModule* m, DxilValue function, const DxilValue* args, u3
 }
 
 static u32 encode_align(u32 align) {
+    if (align == 0)
+        return 0; // unspecified (log2 + 1 would claim 1-byte alignment)
     u32 log = 0;
     while (align > 1) {
         align >>= 1;
