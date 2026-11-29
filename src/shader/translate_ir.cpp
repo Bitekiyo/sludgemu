@@ -41,7 +41,7 @@ IrVal ti_exec_cond(IrTranslator& x) {
 
 // Wave operations are side effects to the IR (see translate_ir_internal.h): the same one on the same value in
 // one block (where the same lanes run) is computed once here instead.
-static IrVal wave_cached(IrTranslator& x, TiWaveOp op, IrVal key) {
+static IrVal wave_cached(IrTranslator& x, TiWaveOp op, IrVal key, IrVal key2 = IR_NONE) {
     IrBlock b = ir_current_block(x.m);
     if (x.wave_cache_block != b) {
         x.wave_cache_block = b;
@@ -49,12 +49,12 @@ static IrVal wave_cached(IrTranslator& x, TiWaveOp op, IrVal key) {
         return IR_NONE;
     }
     for (u32 i = 0; i < x.wave_cache_count; i++)
-        if (x.wave_cache[i].op == op && x.wave_cache[i].key == key)
+        if (x.wave_cache[i].op == op && x.wave_cache[i].key == key && x.wave_cache[i].key2 == key2)
             return x.wave_cache[i].value;
     return IR_NONE;
 }
 
-static void wave_remember(IrTranslator& x, TiWaveOp op, IrVal key, IrVal value) {
+static void wave_remember(IrTranslator& x, TiWaveOp op, IrVal key, IrVal value, IrVal key2 = IR_NONE) {
     if (x.wave_cache_block != ir_current_block(x.m)) {
         x.wave_cache_block = ir_current_block(x.m);
         x.wave_cache_count = 0;
@@ -64,7 +64,7 @@ static void wave_remember(IrTranslator& x, TiWaveOp op, IrVal key, IrVal value) 
         memmove(x.wave_cache, x.wave_cache + 1, sizeof(x.wave_cache[0]) * (TI_MAX_WAVE_CACHE - 1));
         x.wave_cache_count--;
     }
-    x.wave_cache[x.wave_cache_count++] = {op, key, value};
+    x.wave_cache[x.wave_cache_count++] = {op, key, key2, value};
 }
 
 IrVal ti_mask_bits(IrTranslator& x, IrVal mask) {
@@ -91,6 +91,18 @@ IrVal ti_wave_any(IrTranslator& x, IrVal cond) {
     IrVal any = x.dx(DXOP_WaveAnyTrue, IR_VOID, cond);
     wave_remember(x, TI_WAVE_ANY, cond, any);
     return any;
+}
+
+IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
+    u64 c;
+    if (ir_const_value(x.m, value, &c))
+        return value; // the same in every lane (EXEC tests under a known EXEC, for one)
+    IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
+    if (cached)
+        return cached;
+    IrVal read = x.dx(DXOP_WaveReadLaneAt, IR_I32, value, lane);
+    wave_remember(x, TI_WAVE_LANE, value, read, lane);
+    return read;
 }
 
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
@@ -646,11 +658,14 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
     case ENC_EXP:
         translator_fail(t, "export from a compute shader");
         return false;
+    case ENC_DS:
+        if (ti_is_wave_ds(in.op))
+            return ti_emit_wave_ds(x, in);
+        return ti_emit_memory(x, in);
     case ENC_SMEM:
     case ENC_MUBUF:
     case ENC_MTBUF:
     case ENC_MIMG:
-    case ENC_DS:
     case ENC_FLAT:
     case ENC_GLOBAL:
         return ti_emit_memory(x, in);
