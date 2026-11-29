@@ -28,6 +28,8 @@ set(SLUDGE_SHADER_SOURCES
     shader/dxil/dxil_shader.cpp
     shader/dxil/dxil_container.h
     shader/dxil/dxil_container.cpp
+    shader/dxil/dxil_from_ir.h
+    shader/dxil/dxil_from_ir.cpp
     shader/ir.h
     shader/ir.cpp
     shader/dxil_ops.h
