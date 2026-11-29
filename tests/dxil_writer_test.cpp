@@ -396,6 +396,93 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
     return ok;
 }
 
+// --- a large program --------------------------------------------------------------------------------------------
+//
+// Program D: v = tid, then `steps` arithmetic steps with a diamond (branch on v's low bit, +1 or -1 on
+// each side, phi at the merge) every 16 steps; out[tid] = v. Checks that ids, relative operands and
+// abbreviations hold up at the sizes translated programs reach.
+
+static u32 big_step(u32 v, u32 k) {
+    switch (k % 4) {
+    case 0: return v * (2 * k + 3) + k;
+    case 1: return v ^ (v >> (k % 13 + 1));
+    case 2: return v + (v << (k % 7 + 1));
+    default: return (v - k) | (k & 0xF0u);
+    }
+}
+
+static u32 big_expected(u32 tid, u32 steps) {
+    u32 v = tid;
+    for (u32 k = 0; k < steps; k++) {
+        v = big_step(v, k);
+        if (k % 16 == 15)
+            v = (v & 1) ? v + 1 : v - 1;
+    }
+    return v;
+}
+
+static bool build_big_cs(u32 steps, DxilBytes* out, double* build_ms) {
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    Builder b = builder_begin();
+    DxilModule* m = b.m;
+    DxilValue main = dxil_function_define(m, "main");
+    DxilResource uav = raw_uav_u0();
+    DxilValue h = raw_uav_handle(b, uav, false);
+    DxilValue tid = thread_id_x(b);
+    DxilValue v = tid;
+    for (u32 k = 0; k < steps; k++) {
+        switch (k % 4) {
+        case 0:
+            v = dxil_binop(m, DXIL_ADD, dxil_binop(m, DXIL_MUL, v, c32(b, 2 * k + 3)), c32(b, k));
+            break;
+        case 1:
+            v = dxil_binop(m, DXIL_XOR, v, dxil_binop(m, DXIL_LSHR, v, c32(b, k % 13 + 1)));
+            break;
+        case 2:
+            v = dxil_binop(m, DXIL_ADD, v, dxil_binop(m, DXIL_SHL, v, c32(b, k % 7 + 1)));
+            break;
+        default:
+            v = dxil_binop(m, DXIL_OR, dxil_binop(m, DXIL_SUB, v, c32(b, k)), c32(b, k & 0xF0u));
+            break;
+        }
+        if (k % 16 == 15) {
+            DxilBlock odd = dxil_block(m), even = dxil_block(m), merge = dxil_block(m);
+            DxilValue low = dxil_cast(m, DXIL_TRUNC, b.i1, v);
+            dxil_cbr(m, low, odd, even);
+            dxil_set_block(m, odd);
+            DxilValue up = dxil_binop(m, DXIL_ADD, v, c32(b, 1));
+            dxil_br(m, merge);
+            dxil_set_block(m, even);
+            DxilValue down = dxil_binop(m, DXIL_SUB, v, c32(b, 1));
+            dxil_br(m, merge);
+            dxil_set_block(m, merge);
+            v = dxil_phi(m, b.i32, 2);
+            dxil_phi_incoming(m, v, 0, up, odd);
+            dxil_phi_incoming(m, v, 1, down, even);
+        }
+    }
+    store_dword(b, h, dxil_binop(m, DXIL_SHL, tid, c32(b, 2)), v);
+    dxil_ret(m);
+    DxilShaderDesc d = {};
+    d.kind = DXIL_SHADER_COMPUTE;
+    d.sm_minor = 6;
+    d.flags = DXIL_FLAG_RAW_STRUCTURED_BUFFERS;
+    d.numthreads[0] = THREADS;
+    d.numthreads[1] = d.numthreads[2] = 1;
+    d.resources = &uav;
+    d.resource_count = 1;
+    char error[256] = "";
+    bool ok = dxil_build_shader(m, main, d, DXIL_HASH_BYPASS, out, error, sizeof(error));
+    if (!ok)
+        printf("FAIL dxil writer: building the large shader: %s\n", error);
+    dxil_module_destroy(m);
+    QueryPerformanceCounter(&t1);
+    *build_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    return ok;
+}
+
 // --- mesh + pixel ---------------------------------------------------------------------------------------------
 //
 // A mesh shader (32 threads) that outputs one triangle: threads 0-2 write a vertex position, thread 0
@@ -900,6 +987,48 @@ static void check_store_output(const char* what, const u32* out) {
     CHECK(wrong == 0);
 }
 
+// Large programs: one the GPU checks, one for build throughput and validation at scale.
+static void test_large(Gpu* g) {
+    DxcCreateInstanceProc create_validator = dxc_entry(L"dxil.dll");
+    IDxcValidator* validator = nullptr;
+    if (!create_validator || FAILED(create_validator(CLSID_DxcValidator, IID_PPV_ARGS(&validator))))
+        validator = nullptr;
+    static const u32 k_steps[2] = {2000, 60000};
+    for (u32 i = 0; i < 2; i++) {
+        DxilBytes code;
+        double ms = 0;
+        bool built = build_big_cs(k_steps[i], &code, &ms);
+        CHECK(built);
+        if (!built) {
+            code.release();
+            continue;
+        }
+        printf("dxil writer: program of %u steps: %u bytes, built in %.2f ms\n", k_steps[i], code.size, ms);
+        char what[64];
+        snprintf(what, sizeof(what), "program of %u steps", k_steps[i]);
+        if (validator) {
+            bool valid = validate(validator, what, code);
+            CHECK(valid);
+            g_validated += valid;
+        }
+        if (i == 0 && g && g->bypass) {
+            u32 out[THREADS];
+            bool ran = run_compute(*g, what, code, BIND_ROOT_UAV, nullptr, out);
+            CHECK(ran);
+            u32 wrong = 0;
+            for (u32 t = 0; ran && t < THREADS; t++)
+                if (out[t] != big_expected(t, k_steps[i]) && wrong++ < 4)
+                    printf("FAIL dxil writer: %s: out[%u] = %u, expected %u\n", what, t, out[t],
+                           big_expected(t, k_steps[i]));
+            CHECK(wrong == 0);
+            g_runs += ran;
+        }
+        code.release();
+    }
+    if (validator)
+        validator->Release();
+}
+
 // --- the test ---------------------------------------------------------------------------------------------------
 
 void test_dxil_writer() {
@@ -960,7 +1089,8 @@ void test_dxil_writer() {
     // The runtime and the GPU.
     Gpu g = {};
     const char* why = "";
-    if (built && gpu_init(g, &why)) {
+    bool gpu = built && gpu_init(g, &why);
+    if (gpu) {
         u32 out[THREADS];
         for (u32 h = 0; h < 2; h++) {
             if (h == 0 && !g.bypass) {
@@ -1012,6 +1142,7 @@ void test_dxil_writer() {
     } else if (built) {
         printf("skip dxil writer GPU runs: %s\n", why);
     }
+    test_large(gpu ? &g : nullptr);
     gpu_release(g);
     printf("dxil writer: %u shaders validated, %u compute runs, %u graphics pipelines\n", g_validated, g_runs,
            g_pipelines);
