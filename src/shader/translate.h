@@ -12,7 +12,7 @@
 //   again (see translate_lanes.cpp). The blocks between branches become structured HLSL control flow:
 //   if/else, loops and labelled exits rebuilt from the dominator tree (see translate_flow.cpp).
 //
-// Compute programs run with console waves mapped exactly onto desktop waves, so that cross-lane
+// Compute (and mesh) programs run with console waves mapped exactly onto desktop waves, so that cross-lane
 // operations and whole-mask queries see the console wave and nothing else:
 // - The desktop wave size is pinned to 32 ([WaveSize]). A wave32 program runs one console lane per
 //   desktop thread; a wave64 program runs two, console lanes L and L + 32 in desktop lane L: every
@@ -48,8 +48,10 @@
 // - Clip and cull distances: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl) says which position exports
 //   after pos0 hold them and which distances clip or cull (see emit_export).
 //
-// Mesh shaders (console geometry-stage programs of mesh pipelines) are described (SHADER_MESH and the
-// mesh fields of ShaderInfo) but not translated yet: translation fails with a stated reason.
+// Mesh shaders (console geometry-stage programs of mesh pipelines) run with exact lanes as compute
+// does. The console hardware puts what a thread exports in the output slot of its index in the group, so
+// each desktop thread writes the vertices and primitives of its console lanes; the group declares the
+// most outputs up front, and primitives nothing exports stay degenerate (see write_mesh_head).
 
 #pragma once
 
@@ -164,6 +166,11 @@ struct ShaderInfo {
     // the translated program would expect root data the desktop signature doesn't give.
     u8 mesh_root_end;
 };
+
+// Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is
+// group_id.x + group_id.y * SHADER_MESH_GROUP_ROW + user data slot 0 (a base for dispatches split into
+// several, else 0): console dispatches launch more groups along X than desktop ones take.
+#define SHADER_MESH_GROUP_ROW 65535
 
 // A sampler built into the program: console code can sample with a sampler descriptor made from
 // constants (static samplers are compiled that way). Decoded to D3D12 terms (filter, address modes,

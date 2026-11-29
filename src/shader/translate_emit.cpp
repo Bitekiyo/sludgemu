@@ -589,18 +589,27 @@ static void declare_distances(Text& h, const char* name, const char* semantic, u
         h.put("    %s %s1 : %s1;\n", k_types[n - 4], name, semantic);
 }
 
+// The vertex an export writes: the vertex shader's output, or the mesh shader's vertex of the exporting
+// console thread (see emit_mesh_export).
+static const char* export_vertex(const Translator& t) {
+    if (t.info->stage != SHADER_MESH)
+        return "output";
+    return t.half ? "verts[thread1]" : "verts[thread0]";
+}
+
 // Writes hardware distance `d` (`value`) to the array's component if the array has one for it.
 static bool export_distance(Translator& t, const DistanceArray& a, const char* name, u32 d,
                             const char* value) {
     if (d < a.first || d >= a.first + a.count)
         return false;
     u32 n = d - a.first;
-    emit(t, "output.%s%u.%c = %s;", name, n / 4, "xyzw"[n % 4], (a.mask >> d) & 1 ? value : "0.0f");
+    emit(t, "%s.%s%u.%c = %s;", export_vertex(t), name, n / 4, "xyzw"[n % 4],
+         (a.mask >> d) & 1 ? value : "0.0f");
     return true;
 }
 
-// A position export after pos0 (`pos` 1..4) of a vertex shader: its components go to the clip and cull
-// distances they are. Every declared component in the export's range is written, unused ones as 0 (which
+// A position export after pos0 (`pos` 1..4) of a vertex or mesh shader: its components go to the clip and
+// cull distances they are. Every declared component in the export's range is written, unused ones as 0 (which
 // neither clips nor culls): outputs that aren't written are undefined where nothing zeroes them.
 static bool export_distances(Translator& t, u32 pos, const char* const c[4]) {
     u32 cntl = t.info->vs_out_cntl;
@@ -630,48 +639,89 @@ static bool export_distances(Translator& t, u32 pos, const char* const c[4]) {
     return true;
 }
 
+// A vertex or mesh shader's export of a vertex's position, distances or parameters.
+static bool emit_vertex_export(Translator& t, u32 target, const char* const c[4]) {
+    const char* v = export_vertex(t);
+    if (target == EXP_POS0) {
+        t.position_exported = 1;
+        emit(t, "%s.position = float4(%s, %s, %s, %s);", v, c[0], c[1], c[2], c[3]);
+    } else if (target > EXP_POS0 && target < EXP_POS0 + 5) {
+        if (!export_distances(t, target - EXP_POS0, c))
+            return false;
+    } else if (target >= EXP_PARAM0) {
+        u32 n = target - EXP_PARAM0;
+        if (n >= 32) {
+            translator_fail(t, "vertex export to param%u", n);
+            return false;
+        }
+        t.out->vs_param_mask |= 1u << n;
+        emit(t, "%s.p%u = float4(%s, %s, %s, %s);", v, n, c[0], c[1], c[2], c[3]);
+        if (t.info->flat_remap[n]) {
+            u32 d = t.info->flat_remap[n] - 1;
+            if (d < 32) {
+                t.out->vs_param_mask |= 1u << d;
+                emit(t, "%s.p%u = %s.p%u;", v, d, v, n);
+            }
+        }
+    } else {
+        translator_fail(t, "vertex export to target %u", target);
+        return false;
+    }
+    return true;
+}
+
+// A mesh shader's export. The hardware puts what a thread exports in the output slot of its index in
+// the group: its vertex, and its primitive (three 9-bit vertex indices 10 bits apart, bit 31 for no
+// primitive). Only lanes EXEC has export. Primitives nothing exports stay degenerate (write_mesh_head).
+static bool emit_mesh_export(Translator& t, const RdnaInst& in, const char* const c[4]) {
+    const ShaderInfo& info = *t.info;
+    const RdnaExport& e = in.exp;
+    const char* thread = t.half ? "thread1" : "thread0";
+    if (e.target == EXP_PRIM) {
+        if (e.enable != 1 || e.compressed) {
+            translator_fail(t, "primitive export with layer, viewport or shading rate (enable 0x%x)",
+                            e.enable);
+            return false;
+        }
+        t.mesh_primitive_exported = true;
+        emit(t, "if (%s && %s < %uu) prims[%s] = %s(%s);", exec_cond(t), thread, info.mesh_max_primitives,
+             thread, info.mesh_topology == MESH_TOPOLOGY_LINES ? "mesh_line" : "mesh_triangle",
+             vgpr(t, in.src[0].reg));
+        return true;
+    }
+    if (e.target < EXP_POS0) {
+        translator_fail(t, "mesh export to target %u", e.target);
+        return false;
+    }
+    emit(t, "if (%s && %s < %uu) {", exec_cond(t), thread, info.mesh_max_vertices);
+    t.depth++;
+    bool ok = emit_vertex_export(t, e.target, c);
+    t.depth--;
+    emit(t, "}");
+    return ok;
+}
+
 static bool emit_export(Translator& t, const RdnaInst& in) {
     const RdnaExport& e = in.exp;
     u32 target = e.target;
     const char* c[4];
     for (u32 i = 0; i < 4; i++) {
+        // Disabled components name no register (their fields hold 0x80).
+        if (!(e.enable & (1u << i))) {
+            c[i] = "0.0f";
+            continue;
+        }
         u32 source = e.compressed ? i / 2 : i;
         const char* reg = vgpr(t, in.src[source].reg);
         if (e.compressed)
             c[i] = fmt(t, "f16tof32(%s >> %u)", reg, (i & 1) * 16);
         else
             c[i] = fmt(t, "asfloat(%s)", reg);
-        if (!(e.enable & (1u << i)))
-            c[i] = "0.0f";
     }
-    if (t.info->stage == SHADER_VERTEX) {
-        if (target == EXP_POS0) {
-            t.position_exported = 1;
-            emit(t, "output.position = float4(%s, %s, %s, %s);", c[0], c[1], c[2], c[3]);
-        } else if (target > EXP_POS0 && target < EXP_POS0 + 5) {
-            if (!export_distances(t, target - EXP_POS0, c))
-                return false;
-        } else if (target >= EXP_PARAM0) {
-            u32 n = target - EXP_PARAM0;
-            if (n >= 32) {
-                translator_fail(t, "vertex export to param%u", n);
-                return false;
-            }
-            t.out->vs_param_mask |= 1u << n;
-            emit(t, "output.p%u = float4(%s, %s, %s, %s);", n, c[0], c[1], c[2], c[3]);
-            if (t.info->flat_remap[n]) {
-                u32 d = t.info->flat_remap[n] - 1;
-                if (d < 32) {
-                    t.out->vs_param_mask |= 1u << d;
-                    emit(t, "output.p%u = output.p%u;", d, n);
-                }
-            }
-        } else {
-            translator_fail(t, "vertex export to target %u", target);
-            return false;
-        }
-        return true;
-    }
+    if (t.info->stage == SHADER_VERTEX)
+        return emit_vertex_export(t, target, c);
+    if (t.info->stage == SHADER_MESH)
+        return emit_mesh_export(t, in, c);
     if (t.info->stage != SHADER_PIXEL) {
         translator_fail(t, "export from a compute shader");
         return false;
@@ -723,9 +773,17 @@ static bool emit_instruction(Translator& t, const RdnaInst& in) {
         case OP_S_DECPERFLEVEL:
             return true; // scheduling, waits and modes: nothing to do on the desktop
         case OP_S_BARRIER:
-            if (t.info->stage == SHADER_COMPUTE)
+            if (t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH)
                 emit(t, "GroupMemoryBarrierWithGroupSync();");
             return true;
+        case OP_S_SENDMSG:
+            // Mesh shaders tell the hardware how many vertices and primitives the group outputs (m0:
+            // primitives << 12 | vertices). Desktop groups declare the most at the start; primitives past
+            // the count are never exported, so they stay degenerate.
+            if (t.info->stage == SHADER_MESH && (in.simm16 & 0xFF) == SENDMSG_GS_ALLOC_REQ)
+                return true;
+            translator_fail(t, "s_sendmsg 0x%x", in.simm16 & 0xFFFF);
+            return false;
         default:
             break; // branches and ends are handled with the blocks
         }
@@ -923,6 +981,14 @@ static const char k_exact_helpers[] =
     "uint mask_bits(uint m) { return WaveActiveBallot(m != 0u).x; }\n"
     "bool mask_any(uint lo, uint hi) { return WaveActiveAnyTrue(lo != 0u || hi != 0u); }\n"
     "uint lane_mask(uint bits) { return mask_of(((bits >> WaveGetLaneIndex()) & 1u) != 0u); }\n";
+
+// Mesh shaders: primitive exports (see emit_mesh_export) as desktop vertex indices, clamped to the vertex
+// outputs (MESH_LAST_VERTEX).
+static const char k_mesh_helpers[] =
+    "uint3 mesh_triangle(uint d) { return (d >> 31) != 0u ? uint3(0u, 0u, 0u) : min(uint3(d & 0x1ffu, (d >> "
+    "10) & 0x1ffu, (d >> 20) & 0x1ffu), MESH_LAST_VERTEX); }\n"
+    "uint2 mesh_line(uint d) { return (d >> 31) != 0u ? uint2(0u, 0u) : min(uint2(d & 0x1ffu, (d >> 10) & "
+    "0x1ffu), MESH_LAST_VERTEX); }\n";
 
 static const char k_preamble[] =
     "uint mask_of(bool b) { return b ? 0xffffffffu : 0u; }\n"
@@ -1177,12 +1243,58 @@ static void write_compute_head(Translator& t, Text& h) {
         h.put("    uint thread1 = thread0 + 32u;\n");
 }
 
+// Mesh shaders run with exact lanes as compute does (write_compute_head): desktop groups of whole
+// desktop waves of 32, one console wave each, numbered from a counter. The group's index comes from
+// the desktop group ID, plus a base in user data slot 0 for dispatches split into several (titles
+// launch more groups along X than desktop dispatches take). Desktop waves of any other size output
+// nothing: devices that may launch them get a check (a backstop, they run these programs only if their
+// mesh waves happen to be 32 lanes).
+static void write_mesh_head(Translator& t, Text& h) {
+    const ShaderInfo& info = *t.info;
+    bool lines = info.mesh_topology == MESH_TOPOLOGY_LINES;
+    u32 threads = t.group_waves * 32;
+    bool counted = t.group_waves > 1;
+    if (counted)
+        h.put("groupshared uint g_wave_counter;\n");
+    h.put("[outputtopology(\"%s\")]\n[numthreads(%u, 1, 1)]\n", lines ? "line" : "triangle", threads);
+    h.put("void main(uint gi : SV_GroupIndex, uint3 group_id : SV_GroupID, out vertices Output verts[%u], "
+          "out indices %s prims[%u]) {\n",
+          info.mesh_max_vertices, lines ? "uint2" : "uint3", info.mesh_max_primitives);
+    h.put("    SetMeshOutputCounts(%uu, %uu);\n", info.mesh_max_vertices, info.mesh_max_primitives);
+    const char* none = lines ? "uint2(0u, 0u)" : "uint3(0u, 0u, 0u)";
+    if (t.target->wave_min != 32 || t.target->wave_max != 32)
+        h.put("    if (WaveGetLaneCount() != 32u) {\n"
+              "        for (uint i = gi; i < %uu; i += %uu) prims[i] = %s;\n"
+              "        return;\n    }\n",
+              info.mesh_max_primitives, threads, none);
+    if (counted) {
+        h.put("    if (gi == 0u) g_wave_counter = 0u;\n    GroupMemoryBarrierWithGroupSync();\n");
+        h.put("    uint wave_index = 0u;\n"
+              "    if (WaveIsFirstLane()) InterlockedAdd(g_wave_counter, 1u, wave_index);\n");
+        h.put("    wave_index = WaveReadLaneFirst(wave_index);\n");
+        h.put("    uint thread0 = wave_index * %uu + WaveGetLaneIndex();\n", t.lanes * 32u);
+    } else {
+        h.put("    uint wave_index = 0u;\n    uint thread0 = WaveGetLaneIndex();\n");
+    }
+    if (t.lanes == 2)
+        h.put("    uint thread1 = thread0 + 32u;\n");
+    // Every primitive slot has a thread of its index (primitives never outnumber threads), which makes it
+    // degenerate until that thread exports it.
+    for (u32 half = 0; half < t.lanes; half++)
+        h.put("    if (thread%u < %uu) prims[thread%u] = %s;\n", half, info.mesh_max_primitives, half, none);
+    h.put("    uint mesh_group = group_id.x + group_id.y * %uu%s;\n", SHADER_MESH_GROUP_ROW,
+          info.user_sgprs ? " + g_user[0].x" : "");
+}
+
 static void write_declarations(Translator& t, Text& h) {
     const ShaderInfo& info = *t.info;
     h.put("%s%s", k_preamble_head, t.lanes == 2 ? k_exec_two : k_exec_one);
     h.put("%s", k_preamble);
     if (t.exact)
         h.put("%s", k_exact_helpers);
+    if (info.stage == SHADER_MESH)
+        h.put("#define MESH_LAST_VERTEX %uu\n%s", info.mesh_max_vertices ? info.mesh_max_vertices - 1u : 0u,
+              k_mesh_helpers);
     u32 user_vec4 = (info.user_sgprs + 3) / 4;
     if (user_vec4)
         h.put("cbuffer UserData : register(b0, space100) { uint4 g_user[%u]; };\n", user_vec4);
@@ -1225,13 +1337,16 @@ static void write_declarations(Translator& t, Text& h) {
         h.put("groupshared uint g_lds[%u];\n", program_lds_bytes(t) / 4);
     h.put("struct CbArray { uint4 c[4096]; };\n");
 
-    if (info.stage == SHADER_VERTEX) {
-        h.put("struct Input {\n");
-        for (u32 i = 0; i < info.element_count; i++)
-            if (t.out->vertex_element_mask & (1u << i))
-                h.put("    %s e%u : E%u;\n",
-                      element_hlsl_type(t.vs_fetch_components[i], t.fetch_typed[i], t.fetch_class[i]), i, i);
-        h.put("    uint vertex_id : SV_VertexID;\n    uint instance_id : SV_InstanceID;\n};\n");
+    if (info.stage == SHADER_VERTEX || info.stage == SHADER_MESH) {
+        if (info.stage == SHADER_VERTEX) {
+            h.put("struct Input {\n");
+            for (u32 i = 0; i < info.element_count; i++)
+                if (t.out->vertex_element_mask & (1u << i))
+                    h.put("    %s e%u : E%u;\n",
+                          element_hlsl_type(t.vs_fetch_components[i], t.fetch_typed[i], t.fetch_class[i]), i,
+                          i);
+            h.put("    uint vertex_id : SV_VertexID;\n    uint instance_id : SV_InstanceID;\n};\n");
+        }
         h.put("struct Output {\n    float4 position : SV_Position;\n");
         if (t.clip_written)
             declare_distances(h, "clip", "SV_ClipDistance",
@@ -1243,7 +1358,10 @@ static void write_declarations(Translator& t, Text& h) {
             if (t.out->vs_param_mask & (1u << i))
                 h.put("    float4 p%u : P%u;\n", i, i);
         h.put("};\n");
-        h.put("Output main(Input input) {\n    Output output = (Output)0;\n");
+        if (info.stage == SHADER_MESH)
+            write_mesh_head(t, h);
+        else
+            h.put("Output main(Input input) {\n    Output output = (Output)0;\n");
     } else if (info.stage == SHADER_PIXEL) {
         if (!write_attribute_declarations(t, h))
             return;
@@ -1268,12 +1386,21 @@ static void write_declarations(Translator& t, Text& h) {
 
     // Registers: user SGPRs from the root constants, system values, the rest zero. The graphics system
     // values in s0..s7 have no desktop counterpart and are 0 (their root constants are never written).
-    u32 first_user = info.stage == SHADER_COMPUTE ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS;
+    // Mesh shaders get their user SGPRs from s8, the console driver's first: their root parameters from
+    // s16 read user data from slot 8 on (where vertex shaders' are), the driver's s8..s15 are 0.
+    u32 first_user = info.stage == SHADER_COMPUTE ? 0
+                     : info.stage == SHADER_MESH  ? CONSOLE_MESH_FIRST_ROOT_SGPR
+                                                  : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS;
+    u32 slot_shift =
+        info.stage == SHADER_MESH ? CONSOLE_MESH_FIRST_ROOT_SGPR - CONSOLE_FIRST_ROOT_SGPR_GRAPHICS : 0;
     for (u32 r = 0; r < 128; r++) {
         if (!t.sgpr_used[r] && r != SRC_EXEC_LO && r != SRC_EXEC_HI)
             continue;
-        if (r >= first_user && r < info.user_sgprs)
-            h.put("    uint s%u = g_user[%u].%c;\n", r, r / 4, "xyzw"[r % 4]);
+        u32 slot = r - slot_shift;
+        if (r >= first_user && r < mesh_user_end(info))
+            h.put("    uint s%u = g_user[%u].%c;\n", r, slot / 4, "xyzw"[slot % 4]);
+        else if (info.stage == SHADER_MESH && r == MESH_WAVE_INFO_SGPR)
+            h.put("    uint s%u = wave_index << 24;\n", r);
         else
             h.put("    uint s%u = 0u;\n", r);
     }
@@ -1288,7 +1415,8 @@ static void write_declarations(Translator& t, Text& h) {
     }
     // EXEC starts with the lanes that run; in pixel shaders, helper lanes are off until WQM. Compute
     // groups that don't fill their last console wave have its last lanes off.
-    bool partial = info.stage == SHADER_COMPUTE && t.wave_threads % (t.lanes * 32u) != 0;
+    bool partial =
+        (info.stage == SHADER_COMPUTE || info.stage == SHADER_MESH) && t.wave_threads % (t.lanes * 32u) != 0;
     if (info.stage == SHADER_PIXEL)
         h.put("    s126 = mask_of(!IsHelperLane());\n    s127 = s126;\n");
     else if (!partial)
@@ -1305,6 +1433,20 @@ static void write_declarations(Translator& t, Text& h) {
     for (u32 r = 0; r < 256; r++) {
         if (!t.vgpr_used[r])
             continue;
+        if (info.stage == SHADER_MESH) {
+            // The thread's vertex index: a mesh dispatch draws auto-indexed vertices, a group's worth per
+            // group.
+            for (u32 half = 0; half < t.lanes; half++) {
+                const char* init = r == MESH_VERTEX_VGPR
+                                       ? fmt(t, "mesh_group * %uu + thread%u", info.mesh_threads, half)
+                                       : "0u";
+                if (t.lanes == 2)
+                    h.put("    uint v%u_%u = %s;\n", r, half, init);
+                else
+                    h.put("    uint v%u = %s;\n", r, init);
+            }
+            continue;
+        }
         if (info.stage == SHADER_COMPUTE) {
             bool id = r < info.thread_id_count;
             if (t.lanes == 2)
@@ -1398,6 +1540,43 @@ static bool ps_exports_outputs(const Translator& t) {
     return false;
 }
 
+// Desktop mesh groups have 28 KiB of group shared memory.
+#define DESKTOP_MAX_MESH_LDS_BYTES 28672
+
+// What a translated mesh program needs that only emission finds out.
+static bool check_mesh_program(Translator& t) {
+    if (!t.position_exported || !t.mesh_primitive_exported) {
+        translator_fail(t, "mesh shader without a %s export", t.position_exported ? "primitive" : "position");
+        return false;
+    }
+    // Mesh shaders start with the vertex index VGPR only of the stage's input VGPRs (a vertex pipeline run
+    // in the geometry stage would read the others), and with no SGPRs below the root parameters but the
+    // wave's place in the group. (VGPRs past the inputs read before they are written hold whatever the
+    // wave last left there: 0 does as well.)
+    for (u32 r = 0; r < MESH_INPUT_VGPRS; r++) {
+        if (r != MESH_VERTEX_VGPR && t.vgpr_used[r] && vgpr_live_in(t, r)) {
+            translator_fail(t, "mesh shader reads v%u, which it doesn't start with", r);
+            return false;
+        }
+    }
+    // (Liveness takes every register to be live in programs that pick registers at run time.)
+    bool picks = false;
+    for (u32 i = 0; i < t.program.count && !picks; i++)
+        picks = picks_registers_at_run_time(t.program.insts[i].op);
+    for (u32 r = 0; r < CONSOLE_MESH_FIRST_ROOT_SGPR && !picks; r++) {
+        if (r != MESH_WAVE_INFO_SGPR && sgpr_live_in(t, 0, r)) {
+            translator_fail(t, "mesh shader reads s%u, a console driver register, before writing it", r);
+            return false;
+        }
+    }
+    u32 lds = program_lds_bytes(t) + (t.group_waves > 1 ? 4u : 0u);
+    if (lds > DESKTOP_MAX_MESH_LDS_BYTES) {
+        translator_fail(t, "mesh shader with %u bytes of group shared memory", lds);
+        return false;
+    }
+    return true;
+}
+
 void emit_program(Translator& t) {
     if (t.info->stage == SHADER_PIXEL) {
         layout_ps_inputs(t);
@@ -1412,6 +1591,8 @@ void emit_program(Translator& t) {
         translator_fail(t, "vertex shader without a position export");
         return;
     }
+    if (t.info->stage == SHADER_MESH && !check_mesh_program(t))
+        return;
     if (program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
         translator_fail(t, "%u bytes of LDS, more than a desktop group has", program_lds_bytes(t));
         return;
@@ -1424,7 +1605,7 @@ void emit_program(Translator& t) {
     Text& h = t.out->hlsl;
     write_declarations(t, h);
     h.put_raw(t.body.data ? t.body.data : "", t.body.length);
-    if (t.info->stage != SHADER_COMPUTE && !t.ps_without_outputs)
+    if (t.info->stage != SHADER_COMPUTE && t.info->stage != SHADER_MESH && !t.ps_without_outputs)
         h.put("    return output;\n");
     h.put("}\n");
 }
