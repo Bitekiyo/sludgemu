@@ -28,16 +28,16 @@ struct DfsFrame {
     IrBlock block;
 };
 
-// An element pointer made in the block being filled: later accesses of the same element in that block
-// reuse it (a GEP dominates the rest of its block), as DXC's CSE would.
+// An element pointer already made: later accesses of the same element in blocks its block dominates reuse
+// it, as DXC's CSE would (the IR has no pointers, so ir_optimize can't number them).
 struct GepCacheEntry {
-    u32 stamp; // the block fill it belongs to; others are stale
-    u32 array;
+    u32 array; // ~0u: empty
     DxilValue index;
     DxilValue pointer;
+    IrBlock block;
 };
 
-#define GEP_CACHE_SIZE 64
+#define GEP_CACHE_SIZE 256
 
 struct DxilLowering {
     DxilModule* module;
@@ -56,7 +56,7 @@ struct DxilLowering {
     DxilType types[IR_TYPE_COUNT];
     DxilValue zero; // i32 0, the first index of every array access
     u64 flags;      // shader flags the instructions imply
-    u32 gep_stamp;  // counts block fills, so the GEP cache empties without clearing it
+    IrBlock block;  // the block being filled
     GepCacheEntry gep_cache[GEP_CACHE_SIZE];
     DxilLoweringStats stats;
     char error[256];
@@ -541,28 +541,25 @@ static void order_blocks(DxilLowering* l, const IrModule* ir, u32 blocks) {
 // --- instructions
 // -------------------------------------------------------------------------------------------
 
-static DxilValue element_pointer(DxilLowering* l, u32 array, IrVal index) {
+static DxilValue element_pointer(DxilLowering* l, const IrModule* ir, u32 array, IrVal index) {
     if (array >= l->arrays.count || l->arrays[array] == DXIL_NO_VALUE) {
         fail(l, "access to unknown array %u", array);
         return DXIL_NO_VALUE;
     }
     DxilValue element = operand(l, index);
     GepCacheEntry& e = l->gep_cache[(element * 7 + array) & (GEP_CACHE_SIZE - 1)];
-    if (e.stamp == l->gep_stamp && e.array == array && e.index == element)
+    if (e.array == array && e.index == element && ir_dominates(ir, e.block, l->block))
         return e.pointer;
     DxilValue indices[2] = {l->zero, element};
     DxilValue pointer = dxil_gep(l->module, l->arrays[array], indices, 2, true);
-    e = {l->gep_stamp, array, element, pointer};
+    e = {array, element, pointer, l->block};
     return pointer;
 }
 
 static void lower_block(DxilLowering* l, const IrModule* ir, IrBlock b) {
     DxilModule* m = l->module;
     dxil_set_block(m, b);
-    if (++l->gep_stamp == 0) { // wrapped: entries of an old fill could look current
-        memset(l->gep_cache, 0, sizeof l->gep_cache);
-        l->gep_stamp = 1;
-    }
+    l->block = b;
     u32 count = ir_inst_count(ir, b);
     for (u32 i = 0; i < count && !l->error[0]; i++) {
         IrInstView in = ir_inst(ir, b, i);
@@ -609,16 +606,16 @@ static void lower_block(DxilLowering* l, const IrModule* ir, IrBlock b) {
             break;
         }
         case IR_OP_LOAD:
-            r = dxil_load(m, element_pointer(l, in.aux, a[0]), 4);
+            r = dxil_load(m, element_pointer(l, ir, in.aux, a[0]), 4);
             break;
         case IR_OP_STORE:
-            dxil_store(m, element_pointer(l, in.aux, a[0]), operand(l, a[1]), 4);
+            dxil_store(m, element_pointer(l, ir, in.aux, a[0]), operand(l, a[1]), 4);
             break;
         case IR_OP_ATOMIC:
-            r = dxil_atomic(m, k_atomics[in.sub], element_pointer(l, in.aux, a[0]), operand(l, a[1]));
+            r = dxil_atomic(m, k_atomics[in.sub], element_pointer(l, ir, in.aux, a[0]), operand(l, a[1]));
             break;
         case IR_OP_CMPXCHG:
-            r = dxil_cmpxchg(m, element_pointer(l, in.aux, a[0]), operand(l, a[1]), operand(l, a[2]));
+            r = dxil_cmpxchg(m, element_pointer(l, ir, in.aux, a[0]), operand(l, a[1]), operand(l, a[2]));
             break;
         case IR_OP_BR:
             dxil_br(m, in.blocks[0]);
@@ -714,6 +711,7 @@ static void begin_program(DxilLowering* l) {
         l->types[t] = DXIL_NO_TYPE;
     l->flags = 0;
     l->error[0] = 0;
+    memset(l->gep_cache, 0xFF, sizeof l->gep_cache); // array ~0u: empty (values and blocks are per program)
     memset(&l->stats, 0, sizeof l->stats);
 }
 

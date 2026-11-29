@@ -3126,6 +3126,8 @@ void ir_optimize(IrModule* m) {
     }
     remove_trivial_phis(m);
     sweep_and_compact(m);
+    // Dominators of the final layout, for readers (ir_dominates).
+    compute_dominators(m, m->dom);
     m->optimized = true;
 }
 
@@ -3743,4 +3745,8 @@ u32 ir_aggregate_fields(IrType type, IrType* fields) {
 
 bool ir_is_optimized(const IrModule* m) {
     return m->optimized;
+}
+
+bool ir_dominates(const IrModule* m, IrBlock a, IrBlock b) {
+    return m->optimized && a < m->blocks.count && b < m->blocks.count && dominates(m->dom, a, b);
 }
