@@ -393,6 +393,109 @@ u32 program_lds_bytes(const Translator& t);
 
 bool emit_alu(Translator& t, const RdnaInst& in);    // translate_alu.cpp
 bool emit_memory(Translator& t, const RdnaInst& in); // translate_memory.cpp
+
+// --- memory decisions shared by the front ends (translate_memory.cpp) ---------------------------------
+//
+// What an access goes through and how desktop views it: the IR front end takes the same decisions as the
+// HLSL one from these.
+
+// Where the descriptor in registers [reg, reg + dwords) comes from. Translated code keeps only the heap
+// address of a descriptor loaded from the heap (in its first register), so a descriptor works as one
+// only if every dword was loaded from the same slot and left alone, except the dwords in `may_change`
+// (by bit), which the access at hand reads as values or not at all.
+enum DescriptorOrigin {
+    ORIGIN_HEAP,            // loaded from one slot of the heap `heap`, unchanged
+    ORIGIN_CONSTANT,        // every dword known at translation time
+    ORIGIN_PARTLY_CONSTANT, // some dwords known, others not
+    ORIGIN_MODIFIED,        // loaded from the heap, then changed
+    ORIGIN_MIXED,           // loaded from the heap on some paths only
+    ORIGIN_OTHER_HEAP,      // loaded from the other heap
+    ORIGIN_ASSEMBLED,       // dwords from different slots or tables
+    ORIGIN_UNKNOWN,         // nothing the translator can place
+};
+
+DescriptorOrigin descriptor_origin(const Translator& t, u32 reg, u32 dwords, u32 heap, u32 may_change = 0);
+const char* origin_text(DescriptorOrigin origin);
+// Buffer descriptor dwords an access through a desktop view of the slot's buffer ignores (may_change).
+u32 buffer_fields_unused(bool typed, bool indexed);
+
+// How an access views a descriptor from the heap on desktop: read-only (shader resource views and
+// constant buffers), read-write (unordered access views), or by the kind the shadow records for the
+// slot, which translated code branches on (uniformly: descriptors are in scalar registers).
+enum ViewAccess {
+    VIEW_READ_ONLY,
+    VIEW_READ_WRITE,
+    VIEW_BY_SHADOW,
+};
+
+// What the program does through the descriptor in `reg` elsewhere (SLOT_* flags), if it is at a known
+// place.
+u8 slot_flags(const Translator& t, const TagState& s, u32 reg);
+// The view for an access through the descriptor in `reg` that writes, samples or only reads; fails
+// translation for a slot the program both writes and samples through.
+bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool samples, ViewAccess* out);
+
+// A scalar load of descriptors from a table (its address in src[0]): how far into the table the program
+// reads (TranslatedShader::table_reach). Console tables are plain memory, and programs may read past the
+// ranges their root signature declares.
+void note_table_reach(Translator& t, const RdnaInst& in);
+
+// Constant data in the code (a buffer descriptor based on s_getpc_b64 plus an offset): its pool in
+// t.pc_pools, added on first use, or -1.
+s32 register_pc_pool(Translator& t, u32 rsrc_reg);
+
+// Buffer instructions.
+u32 buffer_dwords(const RdnaInst& in); // data registers a load writes (without the TFE status)
+bool is_d16_format(RdnaOp op);         // formatted, two 16-bit components per register
+bool is_store(RdnaOp op);
+bool is_format_access(RdnaOp op);
+bool is_buffer_atomic(RdnaOp op);
+bool is_image_atomic(RdnaOp op);
+
+enum MtbufNum : u8 {
+    MTBUF_UNORM,
+    MTBUF_SNORM,
+    MTBUF_USCALED,
+    MTBUF_SSCALED,
+    MTBUF_UINT,
+    MTBUF_SINT,
+    MTBUF_FLOAT,
+};
+
+// A unified buffer format: channels, their widths from bit 0 up, and how they read.
+struct MtbufFmt {
+    u8 channels;
+    u8 bits[4];
+    MtbufNum num;
+};
+
+bool mtbuf_format_info(u32 fmt_id, MtbufFmt* out);
+
+// Samplers made of constants (see decode_sampler in translate_memory.cpp): decoded to D3D12 terms, false
+// with the reason for what a desktop static sampler can't express. add_inline_sampler gives the program's
+// sampler for one (added on first use), inline_sampler decodes and adds; both -1 after failing translation.
+bool decode_sampler(const u32 w[4], bool compare, InlineSampler* out, const char** why);
+s32 add_inline_sampler(Translator& t, const InlineSampler& s, bool compare);
+s32 inline_sampler(Translator& t, const RdnaInst& in, const u32 words[4], bool compare);
+
+// What an image instruction does, from its name.
+struct ImageForm {
+    bool sample, gather, load, store, mip, lod, bias, lod_zero, compare, grad, clamp, offset;
+};
+
+ImageForm image_form(RdnaOp op);
+// Whether implicit LODs can take derivatives (compute groups of a shape desktop quads fit).
+bool implicit_lod_usable(const Translator& t);
+
+// Image address components by dimension (RdnaImageDim): coordinates, and gradient (and texel offset)
+// components.
+static const u8 k_dim_coords[8] = {1, 2, 3, 3, 2, 3, 2, 3};
+static const u8 k_dim_grads[8] = {1, 2, 3, 2, 1, 2, 2, 2};
+
+// Whether an instruction writes its data registers to memory (stores and atomics), and the check that
+// none of them holds a loaded descriptor dword (translated code would store its heap address).
+bool stores_data(const RdnaInst& in);
+bool check_stored_registers(Translator& t, const RdnaInst& in, const RdnaOperand& o);
 // Whether an image instruction's translation takes derivatives across the quad (an implicit LOD): it
 // reads its address registers in the neighbouring lanes too. translate_memory.cpp
 bool image_reads_neighbours(const Translator& t, RdnaOp op);
