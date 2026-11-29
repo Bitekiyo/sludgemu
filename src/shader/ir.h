@@ -315,3 +315,5 @@ const u32* ir_array_values(const IrModule* m, IrArray a);
 u32 ir_aggregate_fields(IrType type, IrType* fields);
 // ir_optimize ran (and succeeded): the module is final and numbered for reading.
 bool ir_is_optimized(const IrModule* m);
+// After ir_optimize: whether block `a` dominates block `b` (every block dominates itself).
+bool ir_dominates(const IrModule* m, IrBlock a, IrBlock b);
