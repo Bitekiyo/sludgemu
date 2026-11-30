@@ -35,6 +35,10 @@ bool dxil_write_container(const DxilShaderDesc& desc, const u8* bitcode, u32 bit
                           u32 groupshared_bytes, DxilHashMode hash, DxilBytes* out, char* error,
                           u32 error_size);
 
+// The part `fourcc` ("ISG1", "OSG1", "PSV0", ...) of a container (ours or DXC's): its data and size, false
+// if the container has none or is malformed. For comparisons in tests and tools.
+bool dxil_container_part(const u8* container, u32 size, const char* fourcc, const u8** part, u32* part_size);
+
 // The whole path: shader metadata into `m` for its definition `entry`, bitcode, container.
 bool dxil_build_shader(DxilModule* m, DxilValue entry, const DxilShaderDesc& desc, DxilHashMode hash,
                        DxilBytes* out, char* error, u32 error_size);

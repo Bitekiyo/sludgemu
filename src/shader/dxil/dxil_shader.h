@@ -182,8 +182,13 @@ struct DxilSigElement {
     u8 cols;
     u8 start_row; // or DXIL_SIG_UNALLOCATED
     u8 start_col;
-    u8 used_mask; // components (bit 0 = first column) read (inputs) or written (outputs); 0 = all
+    u8 used_mask; // components (bit 0 = first column) read (inputs) or written (outputs); 0 = all,
+                  // DXIL_SIG_USED_NONE = none
 };
+
+// DxilSigElement::used_mask of an element no component of which is used (an input the program never reads,
+// declared to keep its place): DXC leaves out its usage mask property then.
+#define DXIL_SIG_USED_NONE 0x10
 
 struct DxilSignature {
     const DxilSigElement* elements;
