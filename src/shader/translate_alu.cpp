@@ -627,6 +627,20 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
         emit(t, "}");
         return true;
     }
+    case OP_S_BREV_B64:
+        // The 64 bits reversed: each dword reversed, and the two exchanged. A lane mask's bits would move
+        // to other lanes, which the broadcast form can't hold.
+        if (result_is_mask(t, in)) {
+            translator_fail(t, "%s of a lane mask at 0x%x", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        emit(t, "{ uint lo_ = reversebits(%s), hi_ = reversebits(%s);", src(t, in, 0, 1), src(t, in, 0));
+        t.depth++;
+        write_sgpr(t, d, 0, "lo_");
+        write_sgpr(t, d, 1, "hi_");
+        t.depth--;
+        emit(t, "}");
+        return true;
     case OP_S_GETPC_B64:
         write_sgpr(t, d, 0, fmt(t, "0x%08xu", in.offset + 4));
         write_sgpr(t, d, 1, "0u");
