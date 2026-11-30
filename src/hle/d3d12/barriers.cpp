@@ -144,16 +144,20 @@ static D3D12_BARRIER_ACCESS narrowed_access(u32 state, u32 allowed) {
 // (gpu/indirect_check.h), then by ExecuteIndirect. Barriers handing memory to indirect argument reads hand
 // it to the check as well. Barriers after the reads need nothing more: the check's own barrier orders it
 // before ExecuteIndirect, which they wait for.
+// Predication reads share both bits with indirect argument reads, so its barriers get the check's access
+// too (unneeded, harmless). COMMON access (every access, 0) needs only the compute sync.
 static void add_indirect_check_reads(D3D12_BARRIER_SYNC* sync, D3D12_BARRIER_ACCESS* access) {
     u32 a = (u32)*access, s = (u32)*sync;
-    if (!(a & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT) || (a & D3D12_BARRIER_ACCESS_NO_ACCESS))
+    bool common = a == D3D12_BARRIER_ACCESS_COMMON;
+    if ((!common && !(a & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)) || (a & D3D12_BARRIER_ACCESS_NO_ACCESS))
         return;
     if (!(s & D3D12_BARRIER_SYNC_ALL)) {
         if (!(s & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT))
-            return; // predication (the same access bit)
+            return;
         *sync = (D3D12_BARRIER_SYNC)(s | D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     }
-    *access = (D3D12_BARRIER_ACCESS)(a | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    if (!common)
+        *access = (D3D12_BARRIER_ACCESS)(a | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
 }
 
 // --- legacy barriers ---------------------------------------------------------------------------------
