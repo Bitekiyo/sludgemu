@@ -294,9 +294,6 @@ static bool is_gradient_op(u32 opcode) {
     }
 }
 
-// The first of the three texel offset arguments (the opcode is argument 0) of the sampling and load ops
-// whose offsets must be immediate unless the module declares advanced texture ops; 0 for other ops.
-// Gathers are not among them: their offsets were always programmable.
 // The argument (counting the opcode) holding the LOD clamp of the sampling calls that take one, 0 for
 // others. A clamp (anything but undef) is a resource min-LOD clamp, which the validator counts as a tiled
 // resources feature.
@@ -318,6 +315,9 @@ static u32 lod_clamp_arg(u32 opcode) {
     }
 }
 
+// The first of the three texel offset arguments (the opcode is argument 0) of the sampling and load ops
+// whose offsets must be immediate unless the module declares advanced texture ops; 0 for other ops.
+// Gathers are not among them: their offsets were always programmable.
 static u32 texel_offset_arg(u32 opcode) {
     switch (opcode) {
     case DXOP_Sample:
