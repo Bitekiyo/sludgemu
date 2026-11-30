@@ -3,6 +3,7 @@
 
 #include "common/log.h"
 #include "gpu/formats.h"
+#include "gpu/indirect_check.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_args.h"
 #include "hle/d3d12/command_list.h"
@@ -99,6 +100,11 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     view.Format = format;
     self->desktop->IASetIndexBuffer(&view);
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
+    // DrawIndexedX leaves the bound index buffer undefined (titles set one again before other indexed
+    // draws): the draw's stays bound, and the list state names it, so that a split list binds the same
+    // one and the indexed indirect record check limits records to the buffer desktop reads.
+    self->state.has_index_buffer = true;
+    self->state.index_buffer = view;
 }
 
 static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT z) {
@@ -147,9 +153,25 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
     l->SetGraphicsRoot32BitConstant(0, 0, 0);
 }
 
-// Indirect work whose signature desktop D3D12 runs as it is (see ConsoleCommandSignature): the records
-// lie in title memory as desktop reads them. Others are skipped. Desktop limits apply to what GPU work
-// writes there (mesh dispatches of more than 65535 groups don't split).
+// Indices the bound index buffer holds: indexed indirect records reaching past them are zeroed.
+static u32 index_limit(const ListState& s) {
+    if (!s.has_index_buffer || !s.index_buffer.BufferLocation)
+        return 0;
+    switch (s.index_buffer.Format) {
+    case DXGI_FORMAT_R16_UINT:
+        return s.index_buffer.SizeInBytes / 2;
+    case DXGI_FORMAT_R32_UINT:
+        return s.index_buffer.SizeInBytes / 4;
+    default:
+        return 0;
+    }
+}
+
+// Indirect work whose signature desktop D3D12 runs as it is (see ConsoleCommandSignature). Records of
+// non-indexed draws are read where the title put them; the others are checked against desktop limits
+// first (gpu/indirect_check.h), and ExecuteIndirect reads the checked copies: GPU work we skip leaves
+// leftover data where titles expect it to write arguments, which desktop drivers run as it is (mesh
+// dispatches of more than 65535 groups, which a direct DispatchMesh splits, are zeroed too).
 static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signature, UINT max_count,
                                          void* arguments, UINT64 arguments_offset, void* count_buffer,
                                          UINT64 count_offset) {
@@ -168,10 +190,53 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         return;
     }
     bool graphics = sig->work != INDIRECT_DISPATCH;
-    if (!prepare(self, graphics, sig->work == INDIRECT_DISPATCH_MESH))
+    bool mesh = sig->work == INDIRECT_DISPATCH_MESH;
+    if (sig->work == INDIRECT_DRAW) {
+        if (prepare(self, graphics))
+            self->desktop->ExecuteIndirect(sig->desktop, max_count, args, base + arguments_offset, count,
+                                           count ? count_base + count_offset : 0);
         return;
-    self->desktop->ExecuteIndirect(sig->desktop, max_count, args, base + arguments_offset, count,
-                                   count ? count_base + count_offset : 0);
+    }
+
+    // Bundles can't hold the check's barrier.
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        LOG_W_ONCE("d3d12", "ExecuteIndirect in a bundle (its records can't be checked there) skipped");
+        return;
+    }
+    if (max_count > INDIRECT_CHECK_MAX_RECORDS) {
+        LOG_W_ONCE("d3d12", "ExecuteIndirect of up to %u records runs only the first %u", max_count,
+                   INDIRECT_CHECK_MAX_RECORDS);
+        max_count = INDIRECT_CHECK_MAX_RECORDS;
+    }
+    IndirectCheck c;
+    c.kind = sig->work == INDIRECT_DRAW_INDEXED ? INDIRECT_CHECK_DRAW_INDEXED
+             : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
+                                                : INDIRECT_CHECK_DISPATCH;
+    c.records = args->GetGPUVirtualAddress() + base + arguments_offset;
+    c.stride = sig->byte_stride;
+    c.max_count = max_count;
+    c.count = count ? count->GetGPUVirtualAddress() + count_base + count_offset : 0;
+    c.index_limit = index_limit(self->state);
+    if (!self->allocator ||
+        !console_allocator_scratch(self->allocator, gpu_indirect_check_bytes(c.kind, max_count),
+                                   &c.destination, &c.offset) ||
+        !gpu_indirect_check(self->desktop, c)) {
+        LOG_W_ONCE("d3d12", "ExecuteIndirect whose records can't be checked skipped");
+        return;
+    }
+    // The check set a compute pipeline and signature of its own, which dropped the compute root
+    // arguments: prepare() sets the title's pipeline, signature and arguments again. The check goes first
+    // so that they are set once (when prepare() skips the work, the check was for nothing).
+    ListState& s = self->state;
+    s.bound = nullptr;
+    s.bound_signature[1] = nullptr;
+    s.user_data_dirty[1] = true;
+    if (!prepare(self, graphics, mesh))
+        return;
+    u64 count_at = c.offset + (u64)max_count * gpu_indirect_check_record_bytes(c.kind);
+    self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset,
+                                   count ? c.destination : nullptr, count ? count_at : 0);
+    gpu_indirect_check_report(self->desktop, false);
 }
 
 // --- copies ------------------------------------------------------------------------------------------
