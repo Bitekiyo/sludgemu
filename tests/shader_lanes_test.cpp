@@ -717,8 +717,165 @@ static const u32 k_ray_tracing_program[] = {
     0xbf810000,             // 0x15c: s_endpgm
 };
 
+// Program P: one console wave of 64 lanes, regions as in program A. Title GPU memory read through the
+// address directory (see shader/translate.h), which the bench fills (bench_init): in granule 3, the page
+// at 0x1_8001_0000 is the second 64 KiB of the bench's memory buffer and the page after it the first, the
+// page after that has no entry. Region 0: a global load at 0x1_8001_0000 + lane * 4. Regions 1 and 2: a
+// global dwordx2 at 0x1_8001_fff0 + lane * 4 (lane 3 straddles the two pages, lanes past it read the second
+// page). Region 3: a global load from the page without an entry (even lanes) and from past the directory's
+// granules (odd lanes): zeros. Region 4: an indexed buffer load (stride 8, offset 4) through a descriptor
+// put together at run time (its base from a VGPR) whose 40 records end before the last lanes' indices
+// (OOB_SELECT 1, index checked): zeros past them. Regions 5 and 6: a raw buffer dwordx2 (OOB_SELECT 3) at
+// 0x1_8001_fff8 + lane * 4 through a descriptor of 256 bytes: lane 1 straddles the pages, dwords from byte
+// 256 on read 0.
+static const u32 k_directory_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32 v2, 2, v1
+    0x4a0804ff, 0x80010000, // 0x1c: v_add_nc_u32 v4, 0x80010000, v2
+    0x7e0a0281,             // 0x24: v_mov_b32 v5, 1
+    0xdc308000, 0x067d0004, // 0x28: global_load_dword v6, v[4:5], off
+    0x4a1004ff, 0x8001fff0, // 0x30: v_add_nc_u32 v8, 0x8001fff0, v2
+    0x7e120281,             // 0x38: v_mov_b32 v9, 1
+    0xdc348000, 0x0a7d0008, // 0x3c: global_load_dwordx2 v[10:11], v[8:9], off
+    0x4a1804ff, 0x80030000, // 0x44: v_add_nc_u32 v12, 0x80030000, v2
+    0x361a0281,             // 0x4c: v_and_b32 v13, 1, v1
+    0x341a1a89,             // 0x50: v_lshlrev_b32 v13, 9, v13
+    0x381a1a81,             // 0x54: v_or_b32 v13, 1, v13
+    0xdc308000, 0x0e7d000c, // 0x58: global_load_dword v14, v[12:13], off
+    0x7e2802ff, 0x80010000, // 0x60: v_mov_b32 v20, 0x80010000
+    0x7e180514,             // 0x68: v_readfirstlane_b32 s12, v20
+    0xbe8d03ff, 0x00080001, // 0x6c: s_mov_b32 s13, 0x80001
+    0xbe8e03a8,             // 0x74: s_mov_b32 s14, 40
+    0xbe8f03ff, 0x10000000, // 0x78: s_mov_b32 s15, 0x10000000
+    0xe0302004, 0x80030f01, // 0x80: buffer_load_dword v15, v1, s[12:15], 0 idxen offset:4
+    0xbe9003ff, 0x8001fff8, // 0x88: s_mov_b32 s16, 0x8001fff8
+    0xbe910381,             // 0x90: s_mov_b32 s17, 1
+    0xbe9203ff, 0x00000100, // 0x94: s_mov_b32 s18, 0x100
+    0xbe9303ff, 0x30000000, // 0x9c: s_mov_b32 s19, 0x30000000
+    0xe0341000, 0x80041002, // 0xa4: buffer_load_dwordx2 v[16:17], v2, s[16:19], 0 offen
+    0xbf8c3f70,             // 0xac: s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000602, // 0xb0: buffer_store_dword v6, v2, s[0:3], 0 offen
+    0xe0701100, 0x80000a02, // 0xb8: buffer_store_dword v10, v2, s[0:3], 0 offen offset:256
+    0xe0701200, 0x80000b02, // 0xc0: buffer_store_dword v11, v2, s[0:3], 0 offen offset:512
+    0xe0701300, 0x80000e02, // 0xc8: buffer_store_dword v14, v2, s[0:3], 0 offen offset:768
+    0xe0701400, 0x80000f02, // 0xd0: buffer_store_dword v15, v2, s[0:3], 0 offen offset:1024
+    0xe0701500, 0x80001002, // 0xd8: buffer_store_dword v16, v2, s[0:3], 0 offen offset:1280
+    0xe0701600, 0x80001102, // 0xe0: buffer_store_dword v17, v2, s[0:3], 0 offen offset:1536
+    0xbf810000,             // 0xe8: s_endpgm
+};
+
+// Program Q: one console wave of 64 lanes, regions as in program A. Constant data in the code at code
+// addresses known only at run time. Region 0: a global load at a table's code address (s_getpc_b64 plus an
+// offset) plus (lane & 7) * 4. Regions 1 and 2: scalar buffer loads through a descriptor whose base is one
+// of two tables' code addresses, picked by a branch the translator can't decide (s6 is lane 0's index, 0,
+// at run time: the second table), at (3 & 7) * 4 (the fourth dword) and at 16, the descriptor's size
+// (zero).
+static const u32 k_code_data_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32 v2, 2, v1
+    0x36060287,             // 0x1c: v_and_b32 v3, 7, v1
+    0x34060682,             // 0x20: v_lshlrev_b32 v3, 2, v3
+    0xbe841f00,             // 0x24: s_getpc_b64 s[4:5]
+    0x8004ff04, 0x000000a0, // 0x28: s_add_u32 s4, s4, 0xa0 (table)
+    0x82058005,             // 0x30: s_addc_u32 s5, s5, 0
+    0xd70f6a06, 0x02000903, // 0x34: v_add_co_u32 v6, vcc_lo, v3, s4
+    0xd5286a07, 0x01a80a80, // 0x3c: v_add_co_ci_u32 v7, vcc_lo, 0, s5, vcc_lo
+    0xdc308000, 0x087d0006, // 0x44: global_load_dword v8, v[6:7], off
+    0x7e0c0501,             // 0x4c: v_readfirstlane_b32 s6, v1
+    0x4a160283,             // 0x50: v_add_nc_u32 v11, 3, v1
+    0x7e0e050b,             // 0x54: v_readfirstlane_b32 s7, v11
+    0xbf068006,             // 0x58: s_cmp_eq_u32 s6, 0
+    0xbf850004,             // 0x5c: s_cbranch_scc1 0x70
+    0xbe881f00,             // 0x60: s_getpc_b64 s[8:9]
+    0x8008ff08, 0x00000064, // 0x64: s_add_u32 s8, s8, 0x64 (table)
+    0xbf820003,             // 0x6c: s_branch 0x7c
+    0xbe881f00,             // 0x70: s_getpc_b64 s[8:9]
+    0x8008ff08, 0x00000074, // 0x74: s_add_u32 s8, s8, 0x74 (table 2)
+    0xbe890380,             // 0x7c: s_mov_b32 s9, 0
+    0xbe8a0390,             // 0x80: s_mov_b32 s10, 16
+    0xbe8b0380,             // 0x84: s_mov_b32 s11, 0
+    0x870c8707,             // 0x88: s_and_b32 s12, s7, 7
+    0x8f0c820c,             // 0x8c: s_lshl_b32 s12, s12, 2
+    0xf4200344, 0x18000000, // 0x90: s_buffer_load_dword s13, s[8:11], s12
+    0xf4200384, 0xfa000010, // 0x98: s_buffer_load_dword s14, s[8:11], 0x10
+    0xbf8c0070,             // 0xa0: s_waitcnt vmcnt(0) lgkmcnt(0)
+    0x7e12020d,             // 0xa4: v_mov_b32 v9, s13
+    0x7e14020e,             // 0xa8: v_mov_b32 v10, s14
+    0xe0701000, 0x80000802, // 0xac: buffer_store_dword v8, v2, s[0:3], 0 offen
+    0xe0701100, 0x80000902, // 0xb4: buffer_store_dword v9, v2, s[0:3], 0 offen offset:256
+    0xe0701200, 0x80000a02, // 0xbc: buffer_store_dword v10, v2, s[0:3], 0 offen offset:512
+    0xbf810000,             // 0xc4: s_endpgm
+    0x11111111, 0x22222222, 0x33333333, 0x44444444, // 0xc8: table
+    0x55555555, 0x66666666, 0x77777777, 0x88888888,
+    0xa1a1a1a1, 0xa2a2a2a2, 0xa3a3a3a3, 0xa4a4a4a4, // 0xe8: table 2
+    0xa5a5a5a5, 0xa6a6a6a6, 0xa7a7a7a7, 0xa8a8a8a8,
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
+
+// The memory program P reads through the address directory: two pages (DIRECTORY_MEMORY_BYTES), the dword
+// at byte m holding directory_memory(m). Title page 0x1_8001_0000 is its second page, the page after its
+// first; heap slots DIRECTORY_VIEW_BASE (the null view) and the one after (the memory) are the views.
+#define DIRECTORY_MEMORY_BYTES 0x20000u
+#define DIRECTORY_VIEW_BASE    4u
+#define DIRECTORY_FIRST_PAGE   0x180010000ull
+
+static u32 directory_memory(u64 m) {
+    return 0x40000000u + (u32)(m / 4);
+}
+
+// What a read of title GPU address `a` gives.
+static u32 directory_read(u64 a) {
+    u64 page = a >> 16;
+    if (page == DIRECTORY_FIRST_PAGE >> 16)
+        return directory_memory(0x10000 + (a & 0xFFFF));
+    if (page == (DIRECTORY_FIRST_PAGE >> 16) + 1)
+        return directory_memory(a & 0xFFFF);
+    return 0;
+}
+
+static u32 directory_expected(u32 r, u32 i) {
+    switch (r) {
+    case 0:
+        return directory_read(DIRECTORY_FIRST_PAGE + 4 * i);
+    case 1:
+    case 2:
+        return directory_read(DIRECTORY_FIRST_PAGE + 0xFFF0 + 4 * i + 4 * (r - 1));
+    case 3:
+        return 0;
+    case 4:
+        return i < 40 ? directory_read(DIRECTORY_FIRST_PAGE + 8 * i + 4) : 0;
+    case 5:
+    case 6: {
+        u32 k = r - 5;
+        return 4 * i + 4 * k + 4 <= 0x100 ? directory_read(DIRECTORY_FIRST_PAGE + 0xFFF8 + 4 * i + 4 * k) : 0;
+    }
+    default:
+        return UNWRITTEN;
+    }
+}
+
+static u32 code_data_expected(u32 r, u32 i) {
+    static const u32 k_table[8] = {0x11111111, 0x22222222, 0x33333333, 0x44444444,
+                                   0x55555555, 0x66666666, 0x77777777, 0x88888888};
+    switch (r) {
+    case 0:
+        return k_table[i & 7];
+    case 1:
+        return 0xa4a4a4a4u;
+    case 2:
+        return 0;
+    default:
+        return UNWRITTEN;
+    }
+}
 
 // What program A stores in region `r` for lane `i`.
 static u32 lanes_expected(u32 r, u32 i) {
@@ -989,6 +1146,12 @@ struct GpuBench {
     ID3D12Resource* output;   // UAV
     ID3D12Resource* upload;   // the initial contents
     ID3D12Resource* readback; // what the program stored
+    // The address directory (see program P): the directory, its miss record, the memory it maps and the
+    // heap holding the views.
+    ID3D12Resource* directory;
+    ID3D12Resource* misses;
+    ID3D12Resource* memory;
+    ID3D12DescriptorHeap* heap;
     IDxcCompiler3* compiler;
     ShaderTarget target;
 };
@@ -999,12 +1162,12 @@ static void release(IUnknown* object) {
 }
 
 static ID3D12Resource* make_buffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
-                                   D3D12_RESOURCE_STATES state) {
+                                   D3D12_RESOURCE_STATES state, u64 bytes = OUTPUT_BYTES) {
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = heap;
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = OUTPUT_BYTES;
+    desc.Width = bytes;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -1016,6 +1179,52 @@ static ID3D12Resource* make_buffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, D
                                                IID_PPV_ARGS(&r))))
         return nullptr;
     return r;
+}
+
+// The address directory program P reads (see there): block 1 for granule 3, its pages 1 and 2 mapped to
+// the memory's second and first page through view 1, the views from heap slot DIRECTORY_VIEW_BASE.
+static bool make_directory(GpuBench& b) {
+    u64 bytes = SHADER_DIRECTORY_BLOCKS_OFFSET + 2 * (u64)SHADER_DIRECTORY_BLOCK_BYTES;
+    b.directory = make_buffer(b.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, bytes);
+    b.memory = make_buffer(b.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                           D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
+    b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_COMMON, 256);
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, DIRECTORY_VIEW_BASE + 2,
+                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    u32* d = nullptr;
+    u32* m = nullptr;
+    if (!b.directory || !b.memory || !b.misses ||
+        FAILED(b.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&b.heap))) ||
+        FAILED(b.directory->Map(0, nullptr, (void**)&d)) || FAILED(b.memory->Map(0, nullptr, (void**)&m)))
+        return false;
+    memset(d, 0, bytes);
+    d[0] = DIRECTORY_VIEW_BASE;
+    u64 granule = DIRECTORY_FIRST_PAGE >> SHADER_DIRECTORY_GRANULE_SHIFT;
+    d[SHADER_DIRECTORY_GRANULES_OFFSET / 4 + granule] = 1;
+    u32* block = d + (SHADER_DIRECTORY_BLOCKS_OFFSET + SHADER_DIRECTORY_BLOCK_BYTES) / 4;
+    u32 page =
+        (u32)(DIRECTORY_FIRST_PAGE >> SHADER_DIRECTORY_PAGE_SHIFT) % (SHADER_DIRECTORY_BLOCK_BYTES / 4);
+    block[page] = 1u << 16 | 1u;
+    block[page + 1] = 1u << 16 | 0u;
+    b.directory->Unmap(0, nullptr);
+    for (u32 i = 0; i < DIRECTORY_MEMORY_BYTES / 4; i++)
+        m[i] = directory_memory(4ull * i);
+    b.memory->Unmap(0, nullptr);
+    u32 stride = b.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE at = b.heap->GetCPUDescriptorHandleForHeapStart();
+    at.ptr += (u64)DIRECTORY_VIEW_BASE * stride;
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
+    v.Format = DXGI_FORMAT_R32_TYPELESS;
+    v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    b.device->CreateShaderResourceView(nullptr, &v, at);
+    v.Buffer.NumElements = DIRECTORY_MEMORY_BYTES / 4;
+    at.ptr += stride;
+    b.device->CreateShaderResourceView(b.memory, &v, at);
+    return true;
 }
 
 // The device and what every run needs. False (and a reason) to skip.
@@ -1047,9 +1256,10 @@ static bool bench_init(GpuBench& b, const char** why) {
         return false;
     }
     // The translated programs' root signature: user data (root constants b0) and the root UAV u0, both
-    // in space 100, and the descriptor shadow t0 space 101 (see shader/translate.h), over the upload buffer
-    // (its contents don't matter to the programs that read it).
-    D3D12_ROOT_PARAMETER1 params[3] = {};
+    // in space 100, the descriptor shadow t0 space 101 (see shader/translate.h), over the upload buffer
+    // (its contents don't matter to the programs that read it), and the address directory with its miss
+    // record (t0 and u0 of their space); the resource heap is indexed directly.
+    D3D12_ROOT_PARAMETER1 params[5] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.RegisterSpace = 100;
@@ -1060,10 +1270,17 @@ static bool bench_init(GpuBench& b, const char** why) {
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[2].Descriptor.ShaderRegister = 0;
     params[2].Descriptor.RegisterSpace = SHADER_DESCRIPTOR_SHADOW_SPACE;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[3].Descriptor.ShaderRegister = 0;
+    params[3].Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[4].Descriptor.ShaderRegister = 0;
+    params[4].Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs = {};
     rs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rs.Desc_1_1.NumParameters = 3;
+    rs.Desc_1_1.NumParameters = 5;
     rs.Desc_1_1.pParameters = params;
+    rs.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
     ID3DBlob* blob = nullptr;
     if (FAILED(D3D12SerializeVersionedRootSignature(&rs, &blob, nullptr)) ||
         FAILED(b.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -1100,10 +1317,18 @@ static bool bench_init(GpuBench& b, const char** why) {
     for (u32 i = 0; i < OUTPUT_BYTES / 4; i++)
         p[i] = UNWRITTEN;
     b.upload->Unmap(0, nullptr);
+    if (!make_directory(b)) {
+        *why = "cannot create the address directory";
+        return false;
+    }
     return true;
 }
 
 static void bench_release(GpuBench& b) {
+    release(b.heap);
+    release(b.memory);
+    release(b.misses);
+    release(b.directory);
     release(b.compiler);
     release(b.readback);
     release(b.upload);
@@ -1200,11 +1425,14 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     b.list->CopyResource(b.output, b.upload);
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    b.list->SetDescriptorHeaps(1, &b.heap);
     b.list->SetComputeRootSignature(b.root);
     u32 user[4] = {}; // s[0:1]: the root UAV, at offset 0 without a stride; s2: the heap's base
     b.list->SetComputeRoot32BitConstants(0, 4, user, 0);
     b.list->SetComputeRootUnorderedAccessView(1, b.output->GetGPUVirtualAddress());
     b.list->SetComputeRootShaderResourceView(2, b.upload->GetGPUVirtualAddress());
+    b.list->SetComputeRootShaderResourceView(3, b.directory->GetGPUVirtualAddress());
+    b.list->SetComputeRootUnorderedAccessView(4, b.misses->GetGPUVirtualAddress());
     b.list->Dispatch(1, 1, 1);
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     b.list->CopyResource(b.readback, b.output);
@@ -1232,6 +1460,44 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     D3D12_RANGE none = {0, 0};
     b.readback->Unmap(0, &none);
     return true;
+}
+
+// The miss record after program P (its only user), whose both paths read the page without an entry and
+// past the granules: each noted once, in its slot (see shader/translate.h), the other slots empty.
+static u32 miss_slot(u32 page) {
+    return (page * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
+}
+
+static bool check_directory_misses(GpuBench& b) {
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyBufferRegion(b.readback, 0, b.misses, 0, SHADER_DIRECTORY_MISS_BYTES);
+    b.list->Close();
+    ID3D12CommandList* lists[] = {b.list};
+    b.queue->ExecuteCommandLists(1, lists);
+    b.queue->Signal(b.fence, ++b.fence_value);
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    b.fence->SetEventOnCompletion(b.fence_value, done);
+    WaitForSingleObject(done, 10000);
+    CloseHandle(done);
+    u32* p = nullptr;
+    D3D12_RANGE range = {0, SHADER_DIRECTORY_MISS_BYTES};
+    if (b.fence->GetCompletedValue() < b.fence_value || FAILED(b.readback->Map(0, &range, (void**)&p))) {
+        printf("FAIL shader lanes: the address directory's miss record could not be read\n");
+        return false;
+    }
+    u32 missing = (u32)((DIRECTORY_FIRST_PAGE >> SHADER_DIRECTORY_PAGE_SHIFT) + 2);
+    bool ok = true;
+    for (u32 i = 0; i < SHADER_DIRECTORY_MISS_SLOTS; i++) {
+        u32 expected = i == miss_slot(missing) ? missing : i == miss_slot(0xFFFFFFFFu) ? 0xFFFFFFFFu : 0;
+        if (p[i] != expected) {
+            printf("FAIL shader lanes: miss record slot %u holds 0x%x, expected 0x%x\n", i, p[i], expected);
+            ok = false;
+        }
+    }
+    D3D12_RANGE none = {0, 0};
+    b.readback->Unmap(0, &none);
+    return ok;
 }
 
 // HLSL path: translation, the expected texts, DXC, the run. `dispatched`: the translation dispatches
@@ -1460,6 +1726,12 @@ static u32 ray_tracing_at(const void*, u32 n) {
 }
 static u32 lds_signed_at(const void*, u32 n) {
     return lds_signed_expected(n / 64, n % 64);
+}
+static u32 directory_at(const void*, u32 n) {
+    return directory_expected(n / 64, n % 64);
+}
+static u32 code_data_at(const void*, u32 n) {
+    return code_data_expected(n / 64, n % 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -2525,6 +2797,8 @@ void test_shader_lanes() {
     traced.user_sgprs = 3;
     traced.resource_heap_sgpr = 2;
     static const char* const k_empty_structure[] = {"bool tri_ = ", nullptr};
+    // Program P: the straddling dwordx2 looks up the second page only where it straddles.
+    static const char* const k_directory[] = {"e1_ = directory_entry(bl_, bh_);", nullptr};
     const Fixed fixed[] = {
         {"program A", k_lanes_program, sizeof(k_lanes_program), compute_info(64, 1024), lanes_at, nullptr},
         {"program B", k_waves_program, sizeof(k_waves_program), compute_info(100, 0), waves_at, nullptr},
@@ -2545,6 +2819,10 @@ void test_shader_lanes() {
          lds_signed_at, nullptr},
         {"program O", k_ray_tracing_program, sizeof(k_ray_tracing_program), traced, ray_tracing_at,
          k_empty_structure},
+        {"program P", k_directory_program, sizeof(k_directory_program), compute_info(64, 0), directory_at,
+         k_directory},
+        {"program Q", k_code_data_program, sizeof(k_code_data_program), compute_info(64, 0), code_data_at,
+         nullptr},
     };
     for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
         const Fixed& f = fixed[i];
@@ -2553,6 +2831,8 @@ void test_shader_lanes() {
         if (!run_program(b, f.name, f.code, f.size, f.info, f.expected, nullptr, f.expect, options))
             g_failures++;
     }
+    if (!check_directory_misses(b))
+        g_failures++;
 
     // Programs F: the first GRAPH_PROGRAMS random graphs that end.
     static u32 code[16 + GRAPH_MAX_BLOCKS * GRAPH_BLOCK_WORDS + 8];
