@@ -520,6 +520,19 @@ static const wchar_t* profile_of(ShaderStage stage) {
     }
 }
 
+static const char* stage_name(ShaderStage stage) {
+    switch (stage) {
+    case SHADER_VERTEX:
+        return "vertex";
+    case SHADER_PIXEL:
+        return "pixel";
+    case SHADER_MESH:
+        return "mesh";
+    default:
+        return "compute";
+    }
+}
+
 static void dump_file(const ShaderProgram* p, const char* extension, const void* data, usize size) {
     char path[MAX_PATH + 64];
     snprintf(path, sizeof(path), "%s\\%016llx.%s", g_dump_dir, (unsigned long long)p->key, extension);
@@ -600,6 +613,7 @@ static bool make_binary(const TranslatedShader& t, const void* dxil, usize size,
     memcpy(out->samplers, t.samplers, sizeof(out->samplers));
     memcpy(out->table_reach, t.table_reach, sizeof(out->table_reach));
     out->vs_param_mask = t.vs_param_mask;
+    out->empty_acceleration_structure = t.empty_acceleration_structure;
     return true;
 }
 
@@ -647,6 +661,12 @@ static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedS
 
 // The program is built (or failed): waiters are woken and the jobs waiting for it queued.
 static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) {
+    // Once per program and run, built or from the cache: what it draws or computes lacks every hit.
+    if (ready && b.empty_acceleration_structure)
+        LOG_W("gpu",
+              "shader %016llx: %s program traces rays, which run against an empty acceleration structure "
+              "(every ray misses) until ray tracing is translated",
+              (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
     free(p->code);
     p->code = nullptr;
@@ -717,19 +737,6 @@ static u64 reason_kind(const char* reason) {
         previous = *c;
     }
     return h;
-}
-
-static const char* stage_name(ShaderStage stage) {
-    switch (stage) {
-    case SHADER_VERTEX:
-        return "vertex";
-    case SHADER_PIXEL:
-        return "pixel";
-    case SHADER_MESH:
-        return "mesh";
-    default:
-        return "compute";
-    }
 }
 
 // The DXIL backend refused `p` for `reason`: it takes the HLSL path.

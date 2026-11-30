@@ -27,6 +27,7 @@ struct ShaderBinary {
     InlineSampler samplers[SHADER_MAX_INLINE_SAMPLERS];
     u16 table_reach[SHADER_MAX_ROOT_PARAMETERS]; // see TranslatedShader
     u32 vs_param_mask;                           // vertex shaders: the parameters they export
+    bool empty_acceleration_structure;           // see TranslatedShader
 };
 
 // Uses (and creates) `root`\<generation>\ for programs and records. False if the folder can't be
