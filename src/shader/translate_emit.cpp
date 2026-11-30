@@ -1298,6 +1298,32 @@ static void write_declarations(Translator& t, Text& h) {
         h.put("uint shadow_at(uint a) { return a + a / %uu * %uu; }\n", SHADER_SHADOW_DESCRIPTOR_BYTES,
               SHADER_SHADOW_RECORD_BYTES - SHADER_SHADOW_DESCRIPTOR_BYTES);
     }
+    if (t.out->uses_address_directory) {
+        // See translate.h. Addresses past the granules take the extra granule dword, which is 0: entry
+        // reads stay inside the directory (a root view has no bounds) and give the null view.
+        h.put("ByteAddressBuffer g_directory : register(t0, space%d);\n", SHADER_DIRECTORY_SPACE);
+        h.put("RWByteAddressBuffer g_directory_misses : register(u0, space%d);\n", SHADER_DIRECTORY_SPACE);
+        h.put("uint directory_entry(uint lo, uint hi) {\n"
+              "    uint granule = hi < %uu ? (hi << 1) | (lo >> 31) : %uu;\n"
+              "    uint block = g_directory.Load(%uu + granule * 4u);\n"
+              "    return g_directory.Load(%uu + block * %uu + ((lo >> 14) & 0x1fffcu));\n"
+              "}\n",
+              SHADER_DIRECTORY_GRANULES / 2, SHADER_DIRECTORY_GRANULES, SHADER_DIRECTORY_GRANULES_OFFSET,
+              SHADER_DIRECTORY_BLOCKS_OFFSET, SHADER_DIRECTORY_BLOCK_BYTES);
+        h.put("void directory_miss(uint lo, uint hi) {\n"
+              "    uint n;\n"
+              "    g_directory_misses.InterlockedAdd(0, 1u, n);\n"
+              "    g_directory_misses.Store(4u + 4u * min(n, %uu), hi < %uu ? (hi << 16) | (lo >> 16) : "
+              "0xffffffffu);\n"
+              "}\n",
+              SHADER_DIRECTORY_MISS_PAGES, SHADER_DIRECTORY_GRANULES / 2);
+        h.put("uint directory_read(uint e, uint a) {\n"
+              "    ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(g_directory.Load(0) "
+              "+ (e "
+              ">> 16))];\n"
+              "    return b.Load(((e & 0xffffu) << 16) | (a & 0xfffcu));\n"
+              "}\n");
+    }
     for (u32 i = 0; i < t.out->sampler_count; i++)
         h.put("%s g_sampler%u : register(s%u, space%d);\n",
               t.sampler_compare & (1u << i) ? "SamplerComparisonState" : "SamplerState", i, i,
