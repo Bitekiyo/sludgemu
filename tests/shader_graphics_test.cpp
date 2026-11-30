@@ -11,7 +11,8 @@
 // interpolated, flat, and both (declared flat, interpolated with the barycentrics), linear and centroid,
 // linked to other exports with placeholders, as 16-bit halves (both halves, clamp, the high half of the
 // destination); the pixel position and facing; discards by the valid mask, depth export, compressed
-// exports; helper lanes under WQM, derivatives through DPP quad permutes, whole-mask branches, mbcnt; the
+// exports; helper lanes under WQM, derivatives through DPP quad permutes, whole-mask branches, mbcnt, wave64
+// reductions read from lanes of both halves; the
 // driver's fetch subroutine, flat_remap, sample interpolation, coverage, the fixed-point position, a pixel
 // shader without outputs; and a geometry shader compiled by DXC between the stages (rectangle lists).
 //
@@ -247,6 +248,43 @@ static const u32 k_ps6[] = {
 static const u32 k_ps7[] = {
     0x7e020300, // v_mov_b32_e32 v1, v0
     0xbf810000, // s_endpgm
+};
+
+// PS8 (wave64, persp center, position x/y): whole-wave reductions as compilers emit them (WaveActiveMin of
+// the pixel's x, WaveActiveMax of its y), read from an upper lane; the low half's minimum read from lane 0.
+static const u32 k_ps8[] = {
+    0x7e080f02,             // v_cvt_u32_f32_e32 v4, v2
+    0x7e0a0f03,             // v_cvt_u32_f32_e32 v5, v3
+    0xbe8a25c1,             // s_or_saveexec_b64 s[10:11], -1
+    0xd5010006, 0x002a08c1, // v_cndmask_b32_e64 v6, -1, v4, s[10:11]
+    0x260c0cfa, 0xff04b106, // v_min_u32_dpp v6, v6, v6 quad_perm:[1,0,3,2] fi:1
+    0x260c0cfa, 0xff044e06, // v_min_u32_dpp v6, v6, v6 quad_perm:[2,3,0,1] fi:1
+    0x260c0cfa, 0xff054106, // v_min_u32_dpp v6, v6, v6 row_half_mirror fi:1
+    0x260c0cfa, 0xff054006, // v_min_u32_dpp v6, v6, v6 row_mirror fi:1
+    0xd7780007, 0x02010106, // v_permlanex16_b32 v7, v6, 0, 0
+    0x260c0f06,             // v_min_u32_e32 v6, v6, v7
+    0xd760000c, 0x02010106, // v_readlane_b32 s12, v6, 0
+    0x260c0c0c,             // v_min_u32_e32 v6, s12, v6
+    0xbefe040a,             // s_mov_b64 exec, s[10:11]
+    0xd760000d, 0x02017f06, // v_readlane_b32 s13, v6, 63
+    0xbe8a25c1,             // s_or_saveexec_b64 s[10:11], -1
+    0xd5010008, 0x002a0a80, // v_cndmask_b32_e64 v8, 0, v5, s[10:11]
+    0x281010fa, 0xff04b108, // v_max_u32_dpp v8, v8, v8 quad_perm:[1,0,3,2] fi:1
+    0x281010fa, 0xff044e08, // v_max_u32_dpp v8, v8, v8 quad_perm:[2,3,0,1] fi:1
+    0x281010fa, 0xff054108, // v_max_u32_dpp v8, v8, v8 row_half_mirror fi:1
+    0x281010fa, 0xff054008, // v_max_u32_dpp v8, v8, v8 row_mirror fi:1
+    0xd7780009, 0x02010108, // v_permlanex16_b32 v9, v8, 0, 0
+    0x28101308,             // v_max_u32_e32 v8, v8, v9
+    0xd760000e, 0x02010108, // v_readlane_b32 s14, v8, 0
+    0x2810100e,             // v_max_u32_e32 v8, s14, v8
+    0xbefe040a,             // s_mov_b64 exec, s[10:11]
+    0xd760000f, 0x02014108, // v_readlane_b32 s15, v8, 32
+    0x7e140c0d,             // v_cvt_f32_u32_e32 v10, s13
+    0x7e160c0f,             // v_cvt_f32_u32_e32 v11, s15
+    0x7e180c0c,             // v_cvt_f32_u32_e32 v12, s12
+    0x7e1a0d04,             // v_cvt_f32_u32_e32 v13, v4
+    0xf800180f, 0x0d0c0b0a, // exp mrt0, v10, v11, v12, v13 done vm
+    0xbf810000,             // s_endpgm
 };
 
 // The rectangle list geometry shader the emulator compiles for exports P0 and P1 (shader_rect_list_gs).
@@ -607,7 +645,7 @@ static void test_pair3(Paths& p, Built& vs1) {
     ShaderInfo vs_info = vertex_info(0);
     vs_info.element_count = 1;
     vs_info.elements[0] = {0, 0, DXGI_FORMAT_R32G32_FLOAT};
-    Built vs3, ps3, ps4;
+    Built vs3, ps3, ps4, ps8;
     bool ok = build(p, "vs3", k_vs3, sizeof(k_vs3), vs_info, &vs3) &&
               build(p, "ps3", k_ps3, sizeof(k_ps3), pixel_info(PS_IN_PERSP_CENTER, 64), &ps3);
     CHECK(ok);
@@ -645,9 +683,34 @@ static void test_pair3(Paths& p, Built& vs1) {
         d.targets = 1;
         draw_pairs(p, "vs1 + ps4", vs1_info, vs1, ps4, d);
     }
+    ok = build(p, "ps8", k_ps8, sizeof(k_ps8), pixel_info(PS_IN_PERSP_CENTER | PS_IN_POS_X | PS_IN_POS_Y, 64),
+               &ps8);
+    CHECK(ok);
+    if (ok) {
+        CHECK(same_signatures("ps8", ps8));
+        ShaderInfo vs1_info = vertex_info(12);
+        vs1_info.element_count = 3;
+        vs1_info.elements[0] = {0, 0, DXGI_FORMAT_R32G32B32_FLOAT};
+        vs1_info.elements[1] = {0, 12, DXGI_FORMAT_R8G8B8A8_UNORM};
+        vs1_info.elements[2] = {1, 0, DXGI_FORMAT_R32_UINT};
+        DrawSetup d = {};
+        d.vertices[0] = k_vertices1;
+        d.vertex_bytes[0] = sizeof(k_vertices1);
+        d.strides[0] = sizeof(Vertex1);
+        d.vertices[1] = k_dwords1;
+        d.vertex_bytes[1] = sizeof(k_dwords1);
+        d.strides[1] = 4;
+        d.vertex_count = 6;
+        static const u32 k_user[12] = {};
+        d.constants = k_user;
+        d.constant_count = 12;
+        d.targets = 1;
+        draw_pairs(p, "vs1 + ps8", vs1_info, vs1, ps8, d);
+    }
     built_release(vs3);
     built_release(ps3);
     built_release(ps4);
+    built_release(ps8);
 }
 
 struct Vertex4 {

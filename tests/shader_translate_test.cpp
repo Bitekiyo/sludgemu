@@ -1703,6 +1703,36 @@ static void put_words(Asm& a, const u32* w, u32 count) {
         a.put(w[i]);
 }
 
+// v_readlane_b32 in a wave64 pixel shader (no exact lanes): a low lane is the desktop lane; an upper one
+// only a reduction's result (shader_graphics_test draws one), a lane chosen at run time neither.
+static void test_wave64_lane_reads() {
+    ShaderInfo info = pixel_info();
+    {
+        Asm a = {};
+        a.vop3(VOP3_READLANE, 4, V0 + 2, ZERO + 3);
+        a.vop1(VOP1_MOV_B32, 3, 4);
+        a.end();
+        CHECK(translate(a, info));
+        CHECK(hlsl_has("WaveReadLaneAt(v2, 3u)"));
+    }
+    {
+        Asm a = {};
+        a.vop3(VOP3_READLANE, 4, V0 + 2, ZERO + 40);
+        a.vop1(VOP1_MOV_B32, 3, 4);
+        a.end();
+        CHECK(!translate(a, info));
+        CHECK(error_has("v_readlane_b32 of lane 40 in a wave64 program at 0x0: not a reduction's result"));
+    }
+    {
+        Asm a = {};
+        a.vop3(VOP3_READLANE, 4, V0 + 2, 5);
+        a.vop1(VOP1_MOV_B32, 3, 4);
+        a.end();
+        CHECK(!translate(a, info));
+        CHECK(error_has("v_readlane_b32 of a lane chosen at run time in a wave64 program at 0x0"));
+    }
+}
+
 // Attributes holding two 16-bit values per dword: each half is interpolated from the vertices' values
 // (the attribute is declared flat), next to an attribute interpolated as 32-bit floats as declared.
 static void test_half_interpolation() {
@@ -2125,6 +2155,7 @@ void test_shader_translate() {
     test_stale_vcc_constants();
     test_sampler_decoding();
     test_swapped_heap_sampler();
+    test_wave64_lane_reads();
     test_changed_descriptors();
     test_view_kinds();
     test_descriptor_values();

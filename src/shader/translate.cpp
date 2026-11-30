@@ -1722,6 +1722,182 @@ static bool demote_swaps(Translator& t) {
     return any;
 }
 
+// --- whole-wave reductions in wave64 programs without exact lanes -------------------------------------
+
+// The registers a step of a reduction must leave alone: up to two VGPRs (~0u: none), SGPRs [sgpr, sgpr +
+// sgpr_count), and EXEC if `exec`.
+struct ReductionRegs {
+    u32 vgpr[2];
+    u32 sgpr, sgpr_count;
+    bool exec;
+};
+
+static bool writes_reduction_regs(const RdnaInst& in, const ReductionRegs& r) {
+    if (r.exec && writes_exec(in))
+        return true;
+    for (u32 d = 0; d < 2; d++) {
+        const RdnaOperand& o = in.dst[d];
+        if (o.kind == OPND_VGPR) {
+            u32 count = o.count ? o.count : 1u;
+            for (u32 k = 0; k < 2; k++)
+                if (r.vgpr[k] != ~0u && o.reg <= r.vgpr[k] && r.vgpr[k] < o.reg + count)
+                    return true;
+        } else if (r.sgpr_count && overlaps(o, r.sgpr, r.sgpr_count)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The last instruction in [first, at) that writes one of `r`, or -1.
+static s32 previous_write(const Program& p, u32 first, u32 at, const ReductionRegs& r) {
+    while (at > first)
+        if (writes_reduction_regs(p.insts[--at], r))
+            return (s32)at;
+    return -1;
+}
+
+// A VALU instruction without modifiers (DPP only if `dpp`).
+static bool plain_valu(const RdnaInst& in, bool dpp) {
+    if (in.has_sdwa || in.clamp || in.omod || in.has_dpp != dpp || in.dst[0].kind != OPND_VGPR)
+        return false;
+    for (u32 i = 0; i < in.num_src; i++)
+        if (in.src[i].abs || in.src[i].neg)
+            return false;
+    return true;
+}
+
+static bool is_vgpr(const RdnaOperand& o, u32 reg) {
+    return o.kind == OPND_VGPR && (o.reg & 255) == reg;
+}
+
+// An integer the operand holds in the instruction itself (a literal or an inline integer).
+static bool immediate_value(const RdnaOperand& o, u32* value) {
+    if (o.kind == OPND_LITERAL) {
+        *value = o.value;
+        return true;
+    }
+    if (o.kind != OPND_INLINE || o.reg < SRC_ZERO || o.reg > SRC_INT_NEG_MAX)
+        return false;
+    *value = o.reg <= SRC_INT_MAX ? o.reg - SRC_ZERO : (u32)(SRC_INT_MAX - (s32)o.reg);
+    return true;
+}
+
+// The operations reductions combine lanes with, and their identities. Only idempotent ones: the low half
+// of the result combines the low half's reduction with itself (see wave64_reduction_read).
+static bool reduction_identity(RdnaOp op, u32* identity) {
+    switch (op) {
+    case OP_V_MIN_U32:
+    case OP_V_AND_B32:
+        *identity = 0xFFFFFFFFu;
+        return true;
+    case OP_V_MAX_U32:
+    case OP_V_OR_B32:
+        *identity = 0;
+        return true;
+    case OP_V_MIN_I32:
+        *identity = 0x7FFFFFFFu;
+        return true;
+    case OP_V_MAX_I32:
+        *identity = 0x80000000u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Compilers reduce over a wave64 (WaveActiveMin and the like) with these steps, in one block, others
+// between them leaving their registers (and until the last op, EXEC) alone:
+//   s_or_saveexec_b64 sX, -1                    every lane takes part
+//   v_cndmask_b32 vA, identity, vS, sX          the lanes that were off hold the identity
+//   op vA, vA, vA quad_perm:[1,0,3,2]           each row reduced (with quad_perm:[2,3,0,1],
+//   ...                                         row_half_mirror and row_mirror)
+//   v_permlanex16_b32 vB, vA, 0, 0              lane 0 of the other row of the half
+//   op vA, vA, vB                               each half reduced
+//   v_readlane_b32 sR, vA, 0                    the low half's
+//   op vA, sR, vA                               the upper half: the whole wave's; the low half: its own
+//   ... v_readlane_b32 sD, vA, <upper lane>     the whole wave's reduction
+// Whether the v_readlane_b32 at instruction `index` is the last step: `*combine` is the operation.
+bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine) {
+    const Program& p = t.program;
+    const RdnaInst& read = p.insts[index];
+    u32 first = p.blocks[p.block_of[index]].first, lane = 0;
+    if (read.src[0].kind != OPND_VGPR || !constant_lane(t, read.src[1], &lane) || lane < 32)
+        return false;
+    u32 a = read.src[0].reg & 255, identity = 0;
+    // op vA, sR, vA (sources either way round).
+    s32 i = previous_write(p, first, index, ReductionRegs{{a, ~0u}, 0, 0, false});
+    if (i < 0)
+        return false;
+    const RdnaInst* in = &p.insts[i];
+    RdnaOp op = in->op;
+    u32 scalar = in->src[0].kind == OPND_SGPR ? 0u : 1u;
+    if (!reduction_identity(op, &identity) || !plain_valu(*in, false) || !is_vgpr(in->dst[0], a) ||
+        in->num_src != 2 || in->src[scalar].kind != OPND_SGPR || !is_vgpr(in->src[scalar ^ 1], a))
+        return false;
+    u32 sr = in->src[scalar].reg;
+    // v_readlane_b32 sR, vA, 0
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, sr, 1, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    if (in->op != OP_V_READLANE_B32 || in->has_dpp || in->dst[0].kind != OPND_SGPR || in->dst[0].reg != sr ||
+        !is_vgpr(in->src[0], a) || !constant_lane(t, in->src[1], &lane) || lane != 0)
+        return false;
+    // op vA, vA, vB
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, 0, 0, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    u32 other = is_vgpr(in->src[0], a) ? 1u : 0u;
+    if (in->op != op || !plain_valu(*in, false) || !is_vgpr(in->dst[0], a) || in->num_src != 2 ||
+        !is_vgpr(in->src[other ^ 1], a) || in->src[other].kind != OPND_VGPR ||
+        (in->src[other].reg & 255) == a)
+        return false;
+    u32 b = in->src[other].reg & 255, zero = 1;
+    // v_permlanex16_b32 vB, vA, 0, 0
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, b}, 0, 0, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    if (in->op != OP_V_PERMLANEX16_B32 || !is_vgpr(in->dst[0], b) || !is_vgpr(in->src[0], a) ||
+        !immediate_value(in->src[1], &zero) || zero != 0 || !immediate_value(in->src[2], &zero) || zero != 0)
+        return false;
+    // The rows, last step first.
+    static const u16 k_row_steps[4] = {0x140, 0x141, 0x4E, 0xB1}; // row_mirror, row_half_mirror, quad_perms
+    for (u32 k = 0; k < 4; k++) {
+        i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, 0, 0, true});
+        if (i < 0)
+            return false;
+        in = &p.insts[i];
+        if (in->op != op || !plain_valu(*in, true) || in->dpp.dpp8 || in->dpp.ctrl != k_row_steps[k] ||
+            in->dpp.row_mask != 0xF || in->dpp.bank_mask != 0xF || !is_vgpr(in->dst[0], a) ||
+            !is_vgpr(in->src[0], a) || !is_vgpr(in->src[1], a))
+            return false;
+    }
+    // v_cndmask_b32 vA, identity, vS, sX
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, 0, 0, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    u32 value = 0;
+    const RdnaOperand& saved = in->src[2];
+    if (in->op != OP_V_CNDMASK_B32 || !plain_valu(*in, false) || !is_vgpr(in->dst[0], a) ||
+        !immediate_value(in->src[0], &value) || value != identity ||
+        !(saved.kind == OPND_SGPR || (saved.kind == OPND_SPECIAL && saved.reg == SRC_VCC_LO)))
+        return false;
+    // s_or_saveexec_b64 sX, -1
+    i = previous_write(p, first, (u32)i, ReductionRegs{{~0u, ~0u}, saved.reg, 2, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    if (in->op != OP_S_OR_SAVEEXEC_B64 || in->dst[0].reg != saved.reg ||
+        !immediate_value(in->src[0], &value) || value != 0xFFFFFFFFu)
+        return false;
+    *combine = op;
+    return true;
+}
+
 // A bit per vector register.
 struct VgprSet {
     u64 w[4];

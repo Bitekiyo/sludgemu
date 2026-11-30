@@ -949,12 +949,67 @@ static bool emit_compare(Translator& t, const RdnaInst& in) {
 
 // Access to one particular lane. Without exact lanes (graphics) the desktop wave size is not known, and
 // where desktop waves are 32 wide a wave64 program's wave spans two of them: either half may name a
-// lane of the other, so this is only exact for wave32 programs.
+// lane of the other, so this is only exact for wave32 programs (but see emit_readlane_wave64).
 static bool lane_in_desktop_wave(Translator& t, const RdnaInst& in) {
     if (!t.exact && !t.wave32) {
         translator_fail(t, "%s in a wave64 program at 0x%x", rdna_op_name(in.op), in.offset);
         return false;
     }
+    return true;
+}
+
+// v_readlane_b32 in a wave64 program without exact lanes. A desktop wave of 64 lanes runs as the console
+// wave, lane for lane. One of 32 runs as a console wave whose pixels are all in the low half (console
+// waves fill from lane 0): the low lanes are the desktop ones, and the upper ones hold no pixel, only what
+// code running in every lane put there. So a low lane reads the desktop lane, and an upper one only the
+// result of a whole-wave reduction (wave64_reduction_read): the desktop wave's reduction of the register.
+// On a desktop wave of 64 its upper lanes hold the whole wave's result and the low ones the low half's,
+// which is part of it; on one of 32 every lane holds the low half's, which is the whole wave's, the upper
+// half having added the identity. The operations are idempotent.
+static bool emit_readlane_wave64(Translator& t, const RdnaInst& in) {
+    u32 lane;
+    RdnaOp combine = OP_INVALID;
+    if (!constant_lane(t, in.src[1], &lane)) {
+        translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
+                        in.offset);
+        return false;
+    }
+    if (in.src[0].kind != OPND_VGPR) {
+        write_sgpr(t, in.dst[0], 0, u(t, in, 0)); // the same in every lane
+        return true;
+    }
+    if (lane < 32) {
+        write_sgpr(t, in.dst[0], 0, fmt(t, "WaveReadLaneAt(%s, %uu)", u(t, in, 0), lane));
+        return true;
+    }
+    if (!wave64_reduction_read(t, t.inst_index, &combine)) {
+        translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
+                        rdna_op_name(in.op), lane, in.offset);
+        return false;
+    }
+    const char* v = u(t, in, 0);
+    const char* value = nullptr;
+    switch (combine) {
+    case OP_V_MIN_U32:
+        value = fmt(t, "WaveActiveMin(%s)", v);
+        break;
+    case OP_V_MAX_U32:
+        value = fmt(t, "WaveActiveMax(%s)", v);
+        break;
+    case OP_V_MIN_I32:
+        value = fmt(t, "asuint(WaveActiveMin(asint(%s)))", v);
+        break;
+    case OP_V_MAX_I32:
+        value = fmt(t, "asuint(WaveActiveMax(asint(%s)))", v);
+        break;
+    case OP_V_OR_B32:
+        value = fmt(t, "WaveActiveBitOr(%s)", v);
+        break;
+    default: // OP_V_AND_B32
+        value = fmt(t, "WaveActiveBitAnd(%s)", v);
+        break;
+    }
+    write_sgpr(t, in.dst[0], 0, value);
     return true;
 }
 
@@ -1009,8 +1064,8 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
             t.exec_bits = false;
             return true;
         }
-        if (!lane_in_desktop_wave(t, in))
-            return false;
+        if (!t.exact && !t.wave32)
+            return emit_readlane_wave64(t, in);
         t.exec_bits = t.exact;
         if (t.lanes == 2 && in.src[0].kind == OPND_VGPR) {
             // The lane is the same in every thread: so is the half it is in.
