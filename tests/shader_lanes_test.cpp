@@ -4,7 +4,7 @@
 // (see shader/translate.h): cross-lane reads and writes across the halves, whole-mask queries, masks
 // written as data, DPP row masks, LDS append and atomics, 16-bit three-operand minimum, maximum and
 // median, spill VGPRs reused for ordinary values, console wave numbering in groups of several waves,
-// 64-bit bit reverses. And
+// 64-bit bit reverses, a descriptor dword copied where a loop ends. And
 // control flow as the translator structures it: EXEC skip-overs, if/else on EXEC, scalar loops,
 // waterfall loops, loops lanes leave one by one, jumps out of several loops, and the dispatcher that
 // takes the graphs it can't structure; random graphs of scalar jumps against a walk on the CPU. And the
@@ -748,6 +748,72 @@ static const u32 k_brev64_program[] = {
     0xbf810000,             // 0x94: s_endpgm
 };
 
+// Program R: one console wave of 64 lanes, regions as in program A. Three loops whose counter takes the
+// first dword of a descriptor loaded from the heap (s2: the heap's base), and whose second dword they
+// change: when the loop ends, v3 copies it, a descriptor dword if the loop never ran; when it is left
+// early, a value. v3 + 7 is stored. The loops run 0 times, 3 times, and 3 times left in the second.
+static const u32 k_loop_descriptor_program[] = {
+    0xbe880400,             // 0x0: s_mov_b64 s[8:9], s[0:1]
+    0xbe8a03c1,             // 0x4: s_mov_b32 s10, -1
+    0xbe8b0380,             // 0x8: s_mov_b32 s11, 0
+    0xbe830380,             // 0xc: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x10: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x18: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x20: v_lshlrev_b32_e32 v2, 2, v1
+    0xf4080301, 0xfa000000, // 0x24: s_load_dwordx4 s[12:15], s[2:3], 0x0
+    0xbf8cc07f,             // 0x2c: s_waitcnt lgkmcnt(0)
+    0xb0100000,             // 0x30: s_movk_i32 s16, 0x0
+    0xb0110063,             // 0x34: s_movk_i32 s17, 0x63
+    0xbe8c0380,             // 0x38: s_mov_b32 s12, 0
+    0xbf820001,             // 0x3c: s_branch head0
+    0x800c810c,             // 0x40: s_add_u32 s12, s12, 1
+    0xbf09100c,             // 0x44: s_cmp_ge_u32 s12, s16
+    0xbf840002,             // 0x48: s_cbranch_scc0 body0
+    0x7e06020d,             // 0x4c: v_mov_b32_e32 v3, s13
+    0xbf820005,             // 0x50: s_branch exit0
+    0x800dff0c, 0x00000064, // 0x54: s_add_u32 s13, s12, 0x64
+    0xbf06110c,             // 0x5c: s_cmp_eq_u32 s12, s17
+    0xbf84fff7,             // 0x60: s_cbranch_scc0 back0
+    0x7e06020d,             // 0x64: v_mov_b32_e32 v3, s13
+    0x4a080687,             // 0x68: v_add_nc_u32_e32 v4, 7, v3
+    0xe0701000, 0x80020402, // 0x6c: buffer_store_dword v4, v2, s[8:11], 0 offen
+    0xf4080301, 0xfa000000, // 0x74: s_load_dwordx4 s[12:15], s[2:3], 0x0
+    0xbf8cc07f,             // 0x7c: s_waitcnt lgkmcnt(0)
+    0xb0100003,             // 0x80: s_movk_i32 s16, 0x3
+    0xb0110063,             // 0x84: s_movk_i32 s17, 0x63
+    0xbe8c0380,             // 0x88: s_mov_b32 s12, 0
+    0xbf820001,             // 0x8c: s_branch head1
+    0x800c810c,             // 0x90: s_add_u32 s12, s12, 1
+    0xbf09100c,             // 0x94: s_cmp_ge_u32 s12, s16
+    0xbf840002,             // 0x98: s_cbranch_scc0 body1
+    0x7e06020d,             // 0x9c: v_mov_b32_e32 v3, s13
+    0xbf820005,             // 0xa0: s_branch exit1
+    0x800dff0c, 0x00000064, // 0xa4: s_add_u32 s13, s12, 0x64
+    0xbf06110c,             // 0xac: s_cmp_eq_u32 s12, s17
+    0xbf84fff7,             // 0xb0: s_cbranch_scc0 back1
+    0x7e06020d,             // 0xb4: v_mov_b32_e32 v3, s13
+    0x4a080687,             // 0xb8: v_add_nc_u32_e32 v4, 7, v3
+    0xe0701100, 0x80020402, // 0xbc: buffer_store_dword v4, v2, s[8:11], 0 offen offset:256
+    0xf4080301, 0xfa000000, // 0xc4: s_load_dwordx4 s[12:15], s[2:3], 0x0
+    0xbf8cc07f,             // 0xcc: s_waitcnt lgkmcnt(0)
+    0xb0100003,             // 0xd0: s_movk_i32 s16, 0x3
+    0xb0110001,             // 0xd4: s_movk_i32 s17, 0x1
+    0xbe8c0380,             // 0xd8: s_mov_b32 s12, 0
+    0xbf820001,             // 0xdc: s_branch head2
+    0x800c810c,             // 0xe0: s_add_u32 s12, s12, 1
+    0xbf09100c,             // 0xe4: s_cmp_ge_u32 s12, s16
+    0xbf840002,             // 0xe8: s_cbranch_scc0 body2
+    0x7e06020d,             // 0xec: v_mov_b32_e32 v3, s13
+    0xbf820005,             // 0xf0: s_branch exit2
+    0x800dff0c, 0x00000064, // 0xf4: s_add_u32 s13, s12, 0x64
+    0xbf06110c,             // 0xfc: s_cmp_eq_u32 s12, s17
+    0xbf84fff7,             // 0x100: s_cbranch_scc0 back2
+    0x7e06020d,             // 0x104: v_mov_b32_e32 v3, s13
+    0x4a080687,             // 0x108: v_add_nc_u32_e32 v4, 7, v3
+    0xe0701200, 0x80020402, // 0x10c: buffer_store_dword v4, v2, s[8:11], 0 offen offset:512
+    0xbf810000,             // 0x114: s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -988,6 +1054,13 @@ static u32 reverse_bits(u32 v) {
 static u32 brev64_expected(u32 r) {
     static const u32 k_reversed[6] = {0x9abcdef0u, 0x12345678u, 0, 0x50ebc4bcu, 40, 5};
     return r < 6 ? reverse_bits(k_reversed[r]) : UNWRITTEN;
+}
+
+// What program R stores in region `r`: the descriptor dword (as the descriptor shadow holds it: the bench's
+// shadow is the output's initial contents), then what the loops last wrote, each + 7.
+static u32 loop_descriptor_expected(u32 r) {
+    static const u32 k_copied[3] = {UNWRITTEN, 100 + 2, 100 + 1};
+    return r < 3 ? k_copied[r] + 7 : UNWRITTEN;
 }
 
 // What program O stores in region `r` for lane `i`: what an empty acceleration structure gives.
@@ -1507,6 +1580,9 @@ static u32 lds_signed_at(const void*, u32 n) {
 }
 static u32 brev64_at(const void*, u32 n) {
     return brev64_expected(n / 64);
+}
+static u32 loop_descriptor_at(const void*, u32 n) {
+    return loop_descriptor_expected(n / 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -2572,6 +2648,8 @@ void test_shader_lanes() {
     traced.user_sgprs = 3;
     traced.resource_heap_sgpr = 2;
     static const char* const k_empty_structure[] = {"bool tri_ = ", nullptr};
+    // Program R's descriptor dword is read from the shadow where the loop is entered, not where v3 is.
+    static const char* const k_loop_descriptor[] = {"s13 = g_descriptor_info.Load(shadow_at(s13));", nullptr};
     const Fixed fixed[] = {
         {"program A", k_lanes_program, sizeof(k_lanes_program), compute_info(64, 1024), lanes_at, nullptr},
         {"program B", k_waves_program, sizeof(k_waves_program), compute_info(100, 0), waves_at, nullptr},
@@ -2593,6 +2671,8 @@ void test_shader_lanes() {
         {"program O", k_ray_tracing_program, sizeof(k_ray_tracing_program), traced, ray_tracing_at,
          k_empty_structure},
         {"program P", k_brev64_program, sizeof(k_brev64_program), compute_info(64, 0), brev64_at, nullptr},
+        {"program R", k_loop_descriptor_program, sizeof(k_loop_descriptor_program), traced,
+         loop_descriptor_at, k_loop_descriptor},
     };
     for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
         const Fixed& f = fixed[i];
