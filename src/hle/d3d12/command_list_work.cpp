@@ -99,6 +99,9 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     view.Format = format;
     self->desktop->IASetIndexBuffer(&view);
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
+    // The index buffer is the draw's alone: later draws use the list's again, as they do after a split
+    // (which sets the list's state on the new desktop list).
+    self->desktop->IASetIndexBuffer(self->state.has_index_buffer ? &self->state.index_buffer : nullptr);
 }
 
 static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT z) {
