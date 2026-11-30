@@ -51,6 +51,41 @@ bool dxil_validate(IDxcValidator* validator, const char* what, DxilBytes& contai
     return SUCCEEDED(status);
 }
 
+void signature_text(const void* container, usize size, const char* part, char* out, usize out_size) {
+    const u8* c = (const u8*)container;
+    out[0] = 0;
+    if (size < 32 || memcmp(c, "DXBC", 4) != 0)
+        return;
+    u32 count = 0;
+    memcpy(&count, c + 28, 4);
+    for (u32 i = 0; i < count && 32 + i * 4 + 4 <= size; i++) {
+        u32 offset = 0, part_size = 0;
+        memcpy(&offset, c + 32 + i * 4, 4);
+        if (offset + 8 > size || memcmp(c + offset, part, 4) != 0)
+            continue;
+        memcpy(&part_size, c + offset + 4, 4);
+        const u8* p = c + offset + 8;
+        if (offset + 8 + part_size > size || part_size < 8)
+            return;
+        u32 rows = 0, first = 0;
+        memcpy(&rows, p, 4);
+        memcpy(&first, p + 4, 4);
+        usize n = 0;
+        for (u32 r = 0; r < rows && first + r * 32 + 32 <= part_size; r++) {
+            const u8* e = p + first + r * 32;
+            u32 f[6];
+            memcpy(f, e, 24);
+            const char* name = f[1] < part_size ? (const char*)p + f[1] : "?";
+            int w = snprintf(out + n, out_size - n, "%s%u sv%u t%u r%u m%x rw%x\n", name, f[2], f[3], f[4],
+                             f[5], e[24], e[25]);
+            if (w < 0 || (usize)w >= out_size - n)
+                return;
+            n += (usize)w;
+        }
+        return;
+    }
+}
+
 void dxil_dump(const char* name, const DxilBytes& code) {
     char dir[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("SLUDGE_DXIL_TEST_DUMP", dir, sizeof(dir));
@@ -343,8 +378,9 @@ bool make_graphics_pipeline(Gpu& g, const DxilBytes& vs, const DxilBytes& ps, bo
 }
 
 // A mesh + pixel pipeline with one render target of `format`; null if the runtime refuses it.
-static ID3D12PipelineState* create_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps,
-                                                 ID3D12RootSignature* root, DXGI_FORMAT format) {
+static ID3D12PipelineState* create_mesh_pipeline(Gpu& g, const void* ms, usize ms_size, const void* ps,
+                                                 usize ps_size, ID3D12RootSignature* root,
+                                                 DXGI_FORMAT format) {
     ID3D12Device2* device2 = nullptr;
     if (FAILED(g.device->QueryInterface(IID_PPV_ARGS(&device2))))
         return nullptr;
@@ -375,9 +411,9 @@ static ID3D12PipelineState* create_mesh_pipeline(Gpu& g, const DxilBytes& ms, co
     stream.root.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
     stream.root.root = root;
     stream.ms.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
-    stream.ms.code = {ms.data, ms.size};
+    stream.ms.code = {ms, ms_size};
     stream.ps.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
-    stream.ps.code = {ps.data, ps.size};
+    stream.ps.code = {ps, ps_size};
     stream.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
     stream.targets.formats.NumRenderTargets = 1;
     stream.targets.formats.RTFormats[0] = format;
@@ -396,7 +432,8 @@ static ID3D12PipelineState* create_mesh_pipeline(Gpu& g, const DxilBytes& ms, co
 
 bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps) {
     ID3D12RootSignature* root = make_root(g, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_NONE);
-    ID3D12PipelineState* pso = create_mesh_pipeline(g, ms, ps, root, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12PipelineState* pso =
+        create_mesh_pipeline(g, ms.data, ms.size, ps.data, ps.size, root, DXGI_FORMAT_R8G8B8A8_UNORM);
     bool ok = pso != nullptr;
     release(pso);
     release(root);
@@ -404,10 +441,27 @@ bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps) {
 }
 
 bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps, f32* pixels) {
-    const u32 size = MESH_TARGET_SIZE;
-    const u32 pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT; // 256 >= size * 16 bytes
-    ID3D12RootSignature* root = make_root(g, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_NONE);
-    ID3D12PipelineState* pso = create_mesh_pipeline(g, ms, ps, root, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    MeshDraw d = {};
+    d.ms = ms.data;
+    d.ms_size = ms.size;
+    d.ps = ps.data;
+    d.ps_size = ps.size;
+    d.groups = 1;
+    d.size = MESH_TARGET_SIZE;
+    return draw_mesh(g, what, d, pixels);
+}
+
+bool draw_mesh(Gpu& g, const char* what, const MeshDraw& d, f32* pixels) {
+    const u32 size = d.size;
+    const u32 pitch = ALIGN_UP(size * 16, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    D3D12_ROOT_PARAMETER1 user = {};
+    user.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    user.Constants.Num32BitValues = d.user_dwords;
+    user.Constants.RegisterSpace = 100;
+    user.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    ID3D12RootSignature* root = make_root(g, &user, d.user_dwords ? 1 : 0, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    ID3D12PipelineState* pso =
+        create_mesh_pipeline(g, d.ms, d.ms_size, d.ps, d.ps_size, root, DXGI_FORMAT_R32G32B32A32_FLOAT);
     ID3D12GraphicsCommandList6* list6 = nullptr;
     ID3D12Resource* target = nullptr;
     ID3D12Resource* readback = make_buffer(g.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
@@ -427,7 +481,8 @@ bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     hd.NumDescriptors = 1;
-    bool ok = pso && readback && SUCCEEDED(g.list->QueryInterface(IID_PPV_ARGS(&list6))) &&
+    bool ok = pso && readback && size <= 64 && d.user_dwords <= 64 &&
+              SUCCEEDED(g.list->QueryInterface(IID_PPV_ARGS(&list6))) &&
               SUCCEEDED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
                                                           D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                                           IID_PPV_ARGS(&target))) &&
@@ -440,6 +495,8 @@ bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps
         g.allocator->Reset();
         g.list->Reset(g.allocator, pso);
         g.list->SetGraphicsRootSignature(root);
+        if (d.user_dwords)
+            g.list->SetGraphicsRoot32BitConstants(0, d.user_dwords, d.user, 0);
         static const f32 k_clear[4] = {};
         g.list->ClearRenderTargetView(rtv, k_clear, 0, nullptr);
         g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -447,7 +504,7 @@ bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps
         D3D12_RECT scissor = {0, 0, (LONG)size, (LONG)size};
         g.list->RSSetViewports(1, &viewport);
         g.list->RSSetScissorRects(1, &scissor);
-        list6->DispatchMesh(1, 1, 1);
+        list6->DispatchMesh(d.groups, 1, 1);
         barrier(g.list, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION dst = {};
         dst.pResource = readback;
