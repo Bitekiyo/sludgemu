@@ -4,7 +4,7 @@
 // The IR front end shares everything before emission with the HLSL one (decoding, blocks, wave size and
 // lanes, the tag, liveness and lane analyses, slot uses) and gives the same results instruction by
 // instruction. It covers what has been ported so far; anything else fails translation with the reason,
-// and the caller takes the HLSL path for that program. Compute programs only for now.
+// and the caller takes the HLSL path for that program. Compute and mesh programs for now.
 
 #pragma once
 
@@ -17,11 +17,18 @@
 // shadow, a raw view per root descriptor and the inline samplers.
 #define IR_SHADER_MAX_RESOURCES (2 + SHADER_MAX_ROOT_PARAMETERS + SHADER_MAX_INLINE_SAMPLERS)
 
-// What the DXIL writer needs besides the module. desc.resources points into `resources`: the struct
-// must stay where shader_translate_ir filled it (or the caller points desc.resources at the copy).
+// Mesh shader outputs: the position, two arrays each of clip and cull distances and 32 parameters.
+#define IR_SHADER_MAX_OUTPUTS (1 + 2 + 2 + 32)
+
+// What the DXIL writer needs besides the module. desc.resources and desc.outputs point into `resources`
+// and `outputs`: the struct must stay where shader_translate_ir filled it (or the caller points them at
+// the copy).
 struct IrShaderDesc {
     DxilShaderDesc desc;
     DxilResource resources[IR_SHADER_MAX_RESOURCES];
+    // A mesh shader's vertex outputs: what DXC gives the HLSL front end's declarations (names, rows,
+    // columns, interpolation), so that a pixel shader compiled by either path links with either.
+    DxilSigElement outputs[IR_SHADER_MAX_OUTPUTS];
     // Instructions in the module as built (folded and numbered within blocks while building) and after
     // ir_optimize, for reports.
     u32 insts_built;
