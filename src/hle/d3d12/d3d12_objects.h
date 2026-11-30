@@ -720,6 +720,7 @@ struct ConsolePipelineState {
     ConsolePipelineState* twin;
     ConsolePipelineState* next_listed; // in the list of pipelines later ones can be twins of
     bool listed;
+    u64 created_us; // shader_wait_now_us() at creation, for the log of long waits
 
     // Variants are only added (under the lock), each filled in before the count that publishes it:
     // draws find theirs without locking.

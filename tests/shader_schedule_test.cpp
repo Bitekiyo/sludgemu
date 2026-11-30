@@ -14,8 +14,12 @@ static void test_schedule_for_machine() {
     CHECK(s.workers == SHADER_MAX_WORKERS);
     CHECK(s.background_slots == 2);
     CHECK(s.compile_budget == GiB(2));
+    // Bursts: all cores but two, workers included, at most SHADER_MAX_THREADS.
+    CHECK(s.burst_workers == SHADER_MAX_THREADS - SHADER_MAX_WORKERS);
+    CHECK(shader_schedule_for(14, GiB(16)).burst_workers == 8);
     s = shader_schedule_for(6, GiB(16));
     CHECK(s.workers == 3 && s.background_slots == 1);
+    CHECK(s.burst_workers == 1);
     CHECK(s.compile_budget == GiB(1));
     // Few cores: still two workers, one of them always free of background work.
     for (u32 cores = 0; cores <= 4; cores++) {
@@ -27,6 +31,8 @@ static void test_schedule_for_machine() {
         s = shader_schedule_for(cores, GiB(16));
         CHECK(s.workers >= 2 && s.workers <= SHADER_MAX_WORKERS);
         CHECK(s.background_slots >= 1 && s.background_slots < s.workers);
+        CHECK(s.workers + s.burst_workers <= SHADER_MAX_THREADS);
+        CHECK(cores < 4 || s.workers + s.burst_workers <= cores - 2 || s.burst_workers == 0);
     }
     // The budget has a floor (memory unknown or a small machine) and a ceiling.
     CHECK(shader_schedule_for(8, 0).compile_budget == MiB(512));
@@ -104,9 +110,12 @@ static void test_job_heap_order() {
     CHECK(!shader_job_heap_push(&heap, job_with(99), 1)); // full
     const uintptr_t expected[8] = {1, 3, 6, 0, 5, 4, 2, 7};
     CHECK(shader_job_heap_peek(&heap, &job) && (uintptr_t)job.context == 1);
-    for (u32 i = 0; i < 8; i++)
+    for (u32 i = 0; i < 8; i++) {
+        CHECK(shader_job_heap_top_cost(&heap) == costs[expected[i]]);
         CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == expected[i]);
+    }
     CHECK(heap.count == 0);
+    CHECK(shader_job_heap_top_cost(&heap) == ~0ull);
     // Costs past the order's range only tie with each other.
     CHECK(shader_job_heap_push(&heap, job_with(1), u64(1) << 40));
     CHECK(shader_job_heap_push(&heap, job_with(2), u64(1) << 41));
@@ -158,6 +167,7 @@ static ShaderQueueState idle_queues() {
     ShaderQueueState s;
     memset(&s, 0, sizeof(s));
     s.background_slots = 2;
+    s.workers = 4;
     s.compile_budget = GiB(1);
     s.commit_room = ROOM;
     return s;
@@ -200,15 +210,43 @@ static void test_pick() {
     // No slot: still nothing, even for a compile that fits.
     s.background_running = 2;
     CHECK(shader_pick(s) == PICK_NOTHING);
-    // A title thread waiting: urgent work only, whatever slots are free.
-    s.background_running = 0;
+    // A title thread waiting: background work on every worker but one, urgent work first.
     s.title_waiting = true;
+    CHECK(shader_pick(s) == PICK_COMPILE);
+    s.background_running = 3;
     CHECK(shader_pick(s) == PICK_NOTHING);
     s.urgent_queued = 1;
     CHECK(shader_pick(s) == PICK_URGENT);
     s.urgent_queued = 0;
+    // Two workers: one stays free of background work all the same.
+    s.workers = 2;
+    s.background_slots = 1;
+    s.background_running = 1;
+    CHECK(shader_pick(s) == PICK_NOTHING);
+    s.workers = 4;
+    s.background_slots = 2;
+    s.background_running = 0;
     s.title_waiting = false;
     CHECK(shader_pick(s) == PICK_COMPILE);
+    // Burst workers: urgent jobs, and background compute work only while a title thread waits; never
+    // compiles that waited for memory or graphics work.
+    s.burst_worker = true;
+    s.background_queued = 1;
+    CHECK(shader_pick(s) == PICK_NOTHING);
+    s.title_waiting = true;
+    CHECK(shader_pick(s) == PICK_NOTHING);
+    s.background_compute = true;
+    CHECK(shader_pick(s) == PICK_BACKGROUND);
+    s.background_running = 3; // the workers' slots don't hold them back
+    CHECK(shader_pick(s) == PICK_BACKGROUND);
+    s.urgent_queued = 1;
+    CHECK(shader_pick(s) == PICK_URGENT);
+    s.urgent_queued = 0;
+    s.title_waiting = false;
+    CHECK(shader_pick(s) == PICK_NOTHING);
+    s.burst_worker = false;
+    s.background_compute = false;
+    s.background_running = 0;
 }
 
 #define BURST SHADER_WAIT_BURST_US
