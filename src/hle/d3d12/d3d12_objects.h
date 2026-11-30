@@ -339,7 +339,7 @@ struct ConsoleResource {
     // Render target, depth and UAV textures: the desktop texture is reserved, its tiles shared with
     // textures over the same title memory (hle/d3d12/target_tiles.h).
     struct TargetTexture* target;
-    GpuSlots slots;          // the desktop texture is small, placed in these slots of the tile pool
+    GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
     // The console mip the desktop texture's first mip is (textures of placed memory only): titles
     // streaming textures view only the mips they have loaded, and the desktop texture holds just those.
     u32 first_mip;
@@ -720,7 +720,8 @@ struct ConsolePipelineState {
     ConsolePipelineState* twin;
     ConsolePipelineState* next_listed; // in the list of pipelines later ones can be twins of
     bool listed;
-    u64 created_us; // shader_wait_now_us() at creation, for the log of long waits
+    u64 created_us;                    // shader_wait_now_us() at creation, for the log of long waits
+    volatile long dispatch_remembered; // compute: dispatched, and remembered for later runs
 
     // Variants are only added (under the lock), each filled in before the count that publishes it:
     // draws find theirs without locking.
