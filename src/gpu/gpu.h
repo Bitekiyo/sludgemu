@@ -13,6 +13,7 @@ struct GpuOptions {
     bool warp;        // use the software rasterizer instead of the GPU
     bool serialize;   // every title submission waits for the GPU to finish it (diagnostics)
     bool frame_stats; // log presents per second and the longest frame interval (diagnostics)
+    bool device_only; // the device alone: no shader workers or cache, no removal watch (warm-up helpers)
 };
 
 void gpu_set_options(const GpuOptions& options);
@@ -24,6 +25,12 @@ ID3D12Device13* gpu_device();
 IDXGIFactory6* gpu_factory();
 // Whether the device does 64-bit atomics on typed views in the descriptor heap (after gpu_device()).
 bool gpu_int64_image_atomics();
+
+// The device's driver: a hash of the adapter's model (vendor, device, subsystem, revision) and the user
+// mode driver's version, which changes with every driver update (after gpu_device(); 0 without one).
+// Drivers throw their pipeline caches away when they change. Not the adapter's LUID: Windows assigns it
+// anew at every boot, while driver caches last.
+u64 gpu_driver_fingerprint();
 
 // The adapter's memory as the OS accounts it to this process: `local` is the GPU's own (VRAM),
 // `shared` system memory it uses. Budgets are what the OS lets the process keep resident.

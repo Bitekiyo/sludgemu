@@ -30,12 +30,16 @@ struct ShaderBinary {
 };
 
 // Uses (and creates) `root`\<generation>\ for programs and records. False if the folder can't be
-// made; the cache then stays closed and every call misses.
-bool shader_cache_open(const wchar_t* root, u64 generation);
+// made; the cache then stays closed and every call misses. Without `records`, the record log isn't
+// opened (processes that only load programs leave it to the one running the title).
+bool shader_cache_open(const wchar_t* root, u64 generation, bool records = true);
 void shader_cache_close();
 
-// The folder in use (with a trailing backslash), or an empty string while closed.
+// The folder in use (with a trailing backslash), or an empty string while closed; the root it is in
+// (with a trailing backslash), and the generation.
 const wchar_t* shader_cache_folder();
+const wchar_t* shader_cache_root();
+u64 shader_cache_generation();
 
 // The program with `key` (and `code_size` bytes of console code), if this generation has it. Fills
 // `out`, its DXIL newly allocated.

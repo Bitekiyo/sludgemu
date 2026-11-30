@@ -275,6 +275,8 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     }
     if (g_options.debug_layer)
         route_debug_messages(g_device);
+    if (g_options.device_only)
+        return TRUE;
     watch_for_removal(g_device);
     // Translated shaders are kept with the title's other data (%LOCALAPPDATA%\sludgemu\<title id>\).
     wchar_t cache_root[MAX_PATH];
@@ -288,6 +290,26 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
 ID3D12Device13* gpu_device() {
     InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
     return g_device;
+}
+
+u64 gpu_driver_fingerprint() {
+    if (!g_adapter)
+        return 0;
+    DXGI_ADAPTER_DESC1 desc = {};
+    g_adapter->GetDesc1(&desc);
+    LARGE_INTEGER umd = {};
+    // The user mode driver's version: asked through the DXGI device interface, the one way DXGI reports it.
+    if (FAILED(g_adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
+        LOG_W("gpu",
+              "the driver doesn't tell its version: driver updates go unnoticed by the pipeline warm-up");
+    u32 model[4] = {desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision};
+    u64 h = 0xcbf29ce484222325ull;
+    const u8* bytes[2] = {(const u8*)model, (const u8*)&umd.QuadPart};
+    usize sizes[2] = {sizeof(model), sizeof(umd.QuadPart)};
+    for (u32 k = 0; k < 2; k++)
+        for (usize i = 0; i < sizes[k]; i++)
+            h = (h ^ bytes[k][i]) * 0x100000001b3ull;
+    return h;
 }
 
 IDXGIFactory6* gpu_factory() {

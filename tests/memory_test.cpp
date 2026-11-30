@@ -835,6 +835,7 @@ void test_shader_lanes();
 void test_shader_cache();
 void test_shader_schedule();
 void test_pipeline_book();
+void test_warm_pool();
 void test_submission();
 void test_command_args();
 void test_shared_tiles();
@@ -881,6 +882,7 @@ int main() {
     test_shader_cache();
     test_shader_schedule();
     test_pipeline_book();
+    test_warm_pool();
     test_submission();
     test_command_args();
     test_dxil_writer();

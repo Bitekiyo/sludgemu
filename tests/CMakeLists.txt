@@ -15,6 +15,7 @@ add_executable(sludgemu_tests
     shader_cache_test.cpp
     shader_schedule_test.cpp
     pipeline_book_test.cpp
+    warm_pool_test.cpp
     submission_test.cpp
     command_args_test.cpp
     shared_tiles_test.cpp
@@ -33,6 +34,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_schedule.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_book.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/warm_pool.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/reuse_order.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/ring_space.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/queue_backlog.cpp
@@ -47,5 +49,5 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp
 )
 target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12)
+target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi)
 add_test(NAME memory COMMAND sludgemu_tests)

@@ -1,0 +1,65 @@
+// Desktop pipelines made in helper processes, to fill the driver's disk cache (gpu/pipeline_warmup.h).
+//
+// The helpers are the same executable started again (`--warm-pipelines <list>`): drivers key their
+// caches by executable path too, so pipelines another program makes would be no use to the title. Each
+// creates its D3D12 device as the title's process does, reads the list (the shader cache folder to load
+// programs from, the adapter, and per pipeline its program and serialized root signature), then makes
+// the pipelines it is handed one at a time over a pipe, replying to each, and ends when the pipe closes.
+// The parent hands each helper a batch, then closes its pipe: a helper's end gives back what the
+// compiler holds. Pipelines are handed out in list order to whichever helper is free, so the first in
+// the list start first whatever their number.
+//
+// A helper silent for too long on one pipeline is stopped, and that pipeline reported hung; one that
+// crashes reports its pipeline lost. Helpers run below normal priority and die with the parent (a job
+// object). Pipelines are released as soon as they are made: only the driver's cache is wanted.
+
+#pragma once
+
+#include <windows.h>
+#include <d3d12.h>
+
+#include "common/types.h"
+
+struct WarmListEntry {
+    u64 program;           // the compute program's key in the shader cache
+    u32 code_size;         // its console code size
+    const void* signature; // the serialized desktop root signature
+    u32 signature_size;
+};
+
+// Writes the list the helpers read: programs come from the shader cache under `cache_root` of
+// `generation`, pipelines are made on the adapter `adapter` only. False if it can't be written.
+bool warm_list_write(const wchar_t* path, const wchar_t* cache_root, u64 generation, LUID adapter,
+                     const WarmListEntry* entries, u32 count);
+
+enum WarmStatus : u32 {
+    WARM_MADE,
+    WARM_NO_PROGRAM,    // the program isn't in the shader cache
+    WARM_BAD_SIGNATURE, // the root signature isn't accepted
+    WARM_FAILED,        // the pipeline isn't accepted
+    WARM_LOST,          // the helper ended (crashed) while making it
+    WARM_HUNG,          // the helper was silent too long while making it, and was stopped
+};
+
+struct WarmPool {
+    const wchar_t* exe;  // this executable
+    const wchar_t* list; // written by warm_list_write
+    u32 count;           // entries in the list, handed out in list order
+    u32 processes;       // helpers at once
+    u32 batch;           // pipelines per helper
+    u32 silence_ms;      // a helper silent this long on one pipeline (or starting) is stopped
+    u64 commit_headroom; // no new helper while the system has less commit to spare (one still runs)
+    // On the calling thread: an entry's outcome, with the driver's time over it.
+    void (*done)(void* context, u32 entry, WarmStatus status, u32 ms);
+    // On the calling thread, about every 100 ms and whenever its messages arrive; false stops early.
+    bool (*tick)(void* context);
+    void* context;
+};
+
+// Runs helpers until every entry has an outcome (or `tick` stops it). Returns false, logged, when no
+// helper started; the entries left have no outcome then.
+bool warm_pool_run(const WarmPool& pool);
+
+// The helper: `list` from the command line, on `device` (nullptr: none could be made). Returns the
+// process exit code.
+int warm_helper_main(const wchar_t* list, ID3D12Device* device);
