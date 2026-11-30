@@ -312,10 +312,17 @@ static const u32 k_count_exec[] = {
     STORE_V4,   END,
 };
 
+// A product with a zero factor: fast math folds it to 0, precise math keeps it (-0 for a negative v0).
+static const u32 k_mul_zero[] = {
+    0x10080080, // v_mul_f32_e32 v4, 0, v0
+    STORE_V4,   END,
+};
+
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
-                           IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+                           IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false) {
     IrTranslateOptions options = {};
     options.stub_memory = stub_memory;
+    options.precise = precise;
     bool ok = shader_translate_ir(code, size, info, {32, 32}, ir, desc, out, &options);
     if (!ok)
         return false;
@@ -491,6 +498,11 @@ void test_shader_translate_ir() {
     CHECK(declares(desc, DXIL_CLASS_UAV, 100));
     test_memory(ir, desc, out, dump);
     test_cross_lane(ir, &desc, &out, &dump);
+
+    CHECK(translate(ir, k_mul_zero, sizeof(k_mul_zero), true, &desc, &out, &dump));
+    CHECK(strstr(dump.data, "fmul") == nullptr);
+    CHECK(translate_with(ir, k_mul_zero, sizeof(k_mul_zero), wave64_info(), true, &desc, &out, &dump, true));
+    CHECK(strstr(dump.data, "fmul") != nullptr);
 
     // Only compute programs so far.
     ShaderInfo info = wave64_info();

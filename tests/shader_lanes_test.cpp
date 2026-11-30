@@ -1138,7 +1138,9 @@ static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, co
                     bool dispatched, bool precise, u32* out) {
     static IrShaderDesc desc; // desc.desc.resources points into it
     TranslatedShader t = {};
-    if (!shader_translate_ir(code, size, info, b.target, g_ir, &desc, &t)) {
+    IrTranslateOptions options = {};
+    options.precise = precise; // the IR folds as the precise lowering computes
+    if (!shader_translate_ir(code, size, info, b.target, g_ir, &desc, &t, &options)) {
         if (dispatched && strstr(t.error, "IR: control flow") != nullptr) {
             g_tally.refused++;
             tally_reason("refused", t.error);
