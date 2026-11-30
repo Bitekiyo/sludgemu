@@ -51,7 +51,7 @@ static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_D
         return nullptr;
     D3D12_INDIRECT_ARGUMENT_DESC argument = {};
     u32 type = (u32)desc->pArgumentDescs[0].Type;
-    u32 stride = desc->ByteStride;
+    u32 stride = desc->ByteStride; // the desktop signature's
     switch (type) {
     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
         argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
@@ -76,6 +76,10 @@ static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_D
     default:
         return nullptr;
     }
+    // Checked records are read at the title's stride by the check, which needs what a desktop signature
+    // of that stride would: dword-aligned records that don't overlap.
+    if (desc->ByteStride % 4 || desc->ByteStride < stride)
+        return nullptr;
     D3D12_COMMAND_SIGNATURE_DESC d = {};
     d.ByteStride = stride;
     d.NumArgumentDescs = 1;
