@@ -140,6 +140,7 @@ enum IrAtomicOp : u8 {
 enum IrArrayKind : u8 {
     IR_ARRAY_GROUPSHARED, // addrspace(3) global
     IR_ARRAY_LOCAL,       // a function-local alloca (indexed registers)
+    IR_ARRAY_CONSTANT,    // read-only data (ir_array_constant): an internal constant global
 };
 
 // What a dx.op call does, from the op table (shader/dxil_ops.inc), which drives folding, value numbering
@@ -162,6 +163,14 @@ void ir_reset(IrModule* m);
 // The first building error (wrong operand types, an instruction after a terminator, ...), or nullptr.
 // Building goes on after one (results are undef), so a front end can check once at the end.
 const char* ir_error(const IrModule* m);
+// Float folding with fast-math assumptions (no NaNs, infinities or signed zeros), which is what the DXIL
+// backend's default float flags declare: x + 0 is x, x * 0 and mad(0, y, z)'s product are 0. Off by default
+// (only exact identities are folded); a setting of the module that ir_reset keeps.
+void ir_set_fast_math(IrModule* m, bool fast);
+// The number of lanes every wave of the program has (a WaveSize the DXIL declares), 0 if unknown (the
+// default): compares of values derived from the lane index fold where the range decides them. A setting
+// of the module that ir_reset keeps.
+void ir_set_wave_lanes(IrModule* m, u32 lanes);
 
 // --- constants and types ----------------------------------------------------------------------------------
 
@@ -224,9 +233,16 @@ IrVal ir_extract(IrModule* m, IrVal aggregate, u32 index);
 // the only overload of ops that have exactly one (threadId is i32), and integer constant arguments are
 // converted to the parameter's type (an i32 constant passed for an i8 column index becomes i8).
 IrVal ir_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count);
+// ir_dxop for a readonly op reading memory that nothing writes while the program runs (a buffer only the
+// host fills): numbered like a pure value, across blocks along the dominator tree, instead of only between
+// side effects in one block. The caller vouches for the memory; any other op is an error.
+IrVal ir_dxop_invariant(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count);
 
 // Arrays of i32, addressed by element index (an i32 value).
 IrArray ir_array(IrModule* m, IrArrayKind kind, u32 elements);
+// A constant array holding `values` (copied): data embedded in a program. Loads of a constant index fold to
+// the element, others are numbered as pure values; writing to it is a building error.
+IrArray ir_array_constant(IrModule* m, const u32* values, u32 elements);
 IrVal ir_load(IrModule* m, IrArray array, IrVal index);
 void ir_store(IrModule* m, IrArray array, IrVal index, IrVal value);
 IrVal ir_atomic(IrModule* m, IrAtomicOp op, IrArray array, IrVal index, IrVal value);  // the old value
@@ -297,7 +313,11 @@ u32 ir_value_count(const IrModule* m); // values are 1..count-1
 IrValueKind ir_value_kind(const IrModule* m, IrVal v);
 u32 ir_array_count(const IrModule* m);
 void ir_array_info(const IrModule* m, IrArray a, IrArrayKind* kind, u32* elements);
+// A constant array's values (`elements` of them), nullptr for other arrays.
+const u32* ir_array_values(const IrModule* m, IrArray a);
 // The field types of a DXIL aggregate type (`fields` has room for 8); returns the count, 0 for scalars.
 u32 ir_aggregate_fields(IrType type, IrType* fields);
 // ir_optimize ran (and succeeded): the module is final and numbered for reading.
 bool ir_is_optimized(const IrModule* m);
+// After ir_optimize: whether block `a` dominates block `b` (every block dominates itself).
+bool ir_dominates(const IrModule* m, IrBlock a, IrBlock b);

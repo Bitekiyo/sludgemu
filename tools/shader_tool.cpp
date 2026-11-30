@@ -17,6 +17,10 @@
 //                                                    timing, instruction and wave operation counts
 //                                                    (-o: a CSV row per program)
 //   shader_tool ir-dump <dir> <key> [--stub-memory]  one program's IR as text
+//   shader_tool dxil-all <dir> [out] [--dxc] [--pso]  the direct DXIL path over a runtime dump's compute
+//                                                    programs: dxil.dll validation, timing and sizes,
+//                                                    against HLSL + DXC and in the driver (see
+//                                                    shader_tool_dxil.cpp)
 //
 // Translations are for a desktop device running compute waves of 32 lanes; --wave <min> <max> (before
 // the command) names another range of wave sizes.
@@ -40,6 +44,8 @@
 #include "shader/translate_ir.h"
 
 static ShaderTarget g_target = {32, 32};
+
+int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
 
 static u8* read_file(const char* path, u32* size) {
     FILE* f = fopen(path, "rb");
@@ -1013,9 +1019,12 @@ int main(int argc, char** argv) {
     }
     if (argc >= 4 && strcmp(argv[1], "ir-dump") == 0)
         return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
+    if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0)
+        return dxil_all_command(argc, argv, g_target);
     fprintf(stderr,
             "usage: shader_tool [--wave <min> <max>] disasm <code.bin> | stats <dir> [filter] | "
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
-            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory]\n");
+            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory] | "
+            "dxil-all <dir> [out] [--dxc] [--pso] [-r <runs>]\n");
     return 1;
 }

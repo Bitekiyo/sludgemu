@@ -484,9 +484,16 @@ IrVal ti_shadow_at(IrTranslator& x, IrVal address) {
     return x.add(address, x.shli(x.lshri(address, 5u), 2u));
 }
 
-IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
+// The shadow is filled by the host only: its reads are numbered across blocks (ir_dxop_invariant), so a
+// descriptor's dwords and kind are read once where every use is dominated.
+static IrVal shadow_raw_load(IrTranslator& x, IrVal offset, u32 mask) {
     x.uses_shadow = true;
-    return ir_extract(x.m, ti_raw_load(x, binding_handle(x, shadow_resource()), offset, 1), 0);
+    IrVal args[5] = {binding_handle(x, shadow_resource()), offset, ir_undef(x.m, IR_I32), x.k(mask), x.k(4)};
+    return ir_dxop_invariant(x.m, DXOP_RawBufferLoad, IR_I32, args, 5);
+}
+
+IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
+    return ir_extract(x.m, shadow_raw_load(x, offset, 1), 0);
 }
 
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
@@ -494,8 +501,7 @@ IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
 }
 
 IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask) {
-    x.uses_shadow = true;
-    return ti_raw_load(x, binding_handle(x, shadow_resource()), ti_shadow_at(x, address), mask);
+    return shadow_raw_load(x, ti_shadow_at(x, address), mask);
 }
 
 IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
@@ -1262,6 +1268,11 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     out->hlsl.clear();
     memset(desc, 0, sizeof(*desc));
     ir_reset(ir);
+    // The float math of translated programs is fast math, as the HLSL path's (DXC without `precise`) and
+    // as dxil_from_ir declares it by default: the IR may fold with the same assumptions.
+    ir_set_fast_math(ir, true);
+    // Compute waves are pinned to 32 lanes (describe: wave_size).
+    ir_set_wave_lanes(ir, 32);
     *recheck = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
     if (!x) {
