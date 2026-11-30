@@ -1567,11 +1567,12 @@ static bool overlaps(const RdnaOperand& o, u32 reg, u32 width, u32 count = 0) {
     return first < reg + width && reg < first + count;
 }
 
-// Whether an instruction writes any of the scalar registers [reg, reg + width). Wave32 lane mask results
-// are one dword, whatever the operand names.
+// Whether an instruction writes any of the scalar registers [reg, reg + width). Wave32 lane mask results of
+// vector instructions are one dword, whatever the operand names (a 64-bit saveexec writes two in any wave).
 static bool writes_any(const Translator& t, const RdnaInst& in, u32 reg, u32 width) {
+    bool valu_mask = t.wave32 && rdna_op_encoding(in.op) != ENC_SOP1;
     for (u32 d = 0; d < 2; d++)
-        if (overlaps(in.dst[d], reg, width, t.wave32 && writes_lane_mask(in, d) ? 1u : 0u))
+        if (overlaps(in.dst[d], reg, width, valu_mask && writes_lane_mask(in, d) ? 1u : 0u))
             return true;
     return false;
 }
