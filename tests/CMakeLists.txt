@@ -25,6 +25,7 @@ add_executable(sludgemu_tests
     dxil_test_gpu.cpp
     shader_ir_test.cpp
     shader_translate_ir_test.cpp
+    indirect_check_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
@@ -47,7 +48,12 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma_decoder.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/indirect_check.cpp
 )
-target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
+sludge_shader(sludgemu_tests shaders/indirect_test.hlsl cs_main cs_6_0 indirect_test_cs)
+sludge_shader(sludgemu_tests shaders/indirect_test.hlsl ms_main ms_6_5 indirect_test_ms)
+sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_test_vs)
+target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi)
 add_test(NAME memory COMMAND sludgemu_tests)
