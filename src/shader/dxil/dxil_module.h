@@ -16,7 +16,8 @@
 //     creation order, the first one is the entry. Phis must come first in their block; their incoming
 //     values are set separately (dxil_phi_incoming) since they may refer to values defined later.
 //     Operands may be defined later in the block order (forward references, legal in bitcode).
-//   - Metadata: strings, value references, nodes and named nodes, numbered in creation order.
+//   - Metadata: strings, value references, nodes and named nodes, numbered in creation order; nodes
+//     attached to instructions by kind name.
 //
 // Errors (a wrong operand type, an unknown handle, out of memory) do not stop building: the first one
 // is recorded and dxil_module_write fails with it, so callers check once at the end.
@@ -277,6 +278,9 @@ DxilMd dxil_md_value(DxilModule* m, DxilValue v); // a constant or global/functi
 DxilMd dxil_md_node(DxilModule* m, const DxilMd* ops, u32 count);
 // A named metadata list (`!name = !{...}`); operands must not be null.
 void dxil_md_named(DxilModule* m, const char* name, const DxilMd* ops, u32 count);
+// Instruction metadata: `inst` (an instruction's result) gets `node` under the kind named `kind`, e.g.
+// "dx.precise" with !{i32 1}. One node per kind and instruction.
+void dxil_md_attach(DxilModule* m, DxilValue inst, const char* kind, DxilMd node);
 // Shorthands for constants in metadata.
 DxilMd dxil_md_i1(DxilModule* m, bool v);
 DxilMd dxil_md_i8(DxilModule* m, u8 v);

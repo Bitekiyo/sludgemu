@@ -1632,6 +1632,38 @@ static IrVal simplify_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b, bool crea
     return IR_NONE;
 }
 
+// Whether `v` can't be a NaN: a constant that isn't, an integer converted, or the negation, absolute
+// value or rounding of such a value (what LLVM's isKnownNeverNaN sees through, as far as translated
+// programs need it). `depth` bounds the walk.
+static bool never_nan(const IrModule* m, IrVal v, u32 depth) {
+    v = resolve(m, v); // operands may name values ir_optimize replaced
+    IrType t = ir_type(m, v);
+    if (is_const(m, v)) {
+        f64 x;
+        return float_value(t, const_bits(m, v), &x) && !isnan(x);
+    }
+    const Inst* in = def_of(m, v);
+    if (!in || depth == 0)
+        return false;
+    const IrVal* args = &m->operands.data[in->args];
+    switch (in->opcode) {
+    case IR_OP_CAST:
+        return in->sub == IR_SITOFP || in->sub == IR_UITOFP;
+    case IR_OP_BINOP: // fsub -0.0, x: the negation
+        if (in->sub != IR_FSUB || !is_const(m, args[0]))
+            return false;
+        return const_bits(m, args[0]) == (t == IR_F32 ? 0x80000000ull : 0x8000000000000000ull) &&
+               never_nan(m, args[1], depth - 1);
+    case IR_OP_DXOP:
+        if (in->aux != DXOP_FAbs && in->aux != DXOP_Round_ne && in->aux != DXOP_Round_ni &&
+            in->aux != DXOP_Round_pi && in->aux != DXOP_Round_z)
+            return false;
+        return never_nan(m, args[1], depth - 1);
+    default:
+        return false;
+    }
+}
+
 static IrVal simplify_fcmp(IrModule* m, IrPred pred, IrVal a, IrVal b) {
     if (pred == IR_FCMP_FALSE || pred == IR_FCMP_TRUE)
         return ir_const_bool(m, pred == IR_FCMP_TRUE);
@@ -1640,6 +1672,9 @@ static IrVal simplify_fcmp(IrModule* m, IrPred pred, IrVal a, IrVal b) {
     if (is_const(m, a) && is_const(m, b) && float_value(t, const_bits(m, a), &x) &&
         float_value(t, const_bits(m, b), &y))
         return ir_const_bool(m, eval_fcmp(pred, x, y));
+    // Ordered or not, of values that are never NaN.
+    if ((pred == IR_FCMP_ORD || pred == IR_FCMP_UNO) && never_nan(m, a, 4) && never_nan(m, b, 4))
+        return ir_const_bool(m, pred == IR_FCMP_ORD);
     return IR_NONE;
 }
 
@@ -1851,8 +1886,64 @@ static IrVal simplify_extract(IrModule* m, IrVal agg, u32 index, IrType field) {
     return IR_NONE;
 }
 
+// Round to nearest, ties to even, without depending on the host's rounding mode. `x` is finite.
+static f32 round_even(f32 x) {
+    f32 a = fabsf(x);
+    if (a >= 8388608.0f) // 2^23 and above are whole numbers
+        return x;
+    f32 r = floorf(a);
+    f32 fraction = a - r; // exact
+    if (fraction > 0.5f || (fraction == 0.5f && fmodf(r, 2.0f) != 0.0f))
+        r += 1.0f;
+    return copysignf(r, x); // -0.4 and -0.5 round to -0
+}
+
+// Float operations of a constant, as DXC's constant folder does them: the roundings (Round_ne, Round_ni,
+// Round_pi, Round_z), FAbs, and Frc where it is exact (x >= 0). Not only better code: a desktop compiler
+// (seen on NVIDIA) folds Round_ne of a constant as rounding half away from zero (-0.5 to -1, 2.5 to 3),
+// while it rounds values computed at run time to even; whatever it can fold to a constant on its own
+// still meets that, so the less is left for it to fold, the better. Denormals, infinities and NaNs stay
+// with the GPU (its denormal mode decides them).
+static IrVal simplify_float_dxop(IrModule* m, u32 opcode, IrVal arg) {
+    u32 bits = (u32)const_bits(m, arg);
+    u32 exponent = (bits >> 23) & 0xFF;
+    if (exponent == 0xFF || (exponent == 0 && (bits & 0x7FFFFF) != 0))
+        return IR_NONE;
+    f32 x;
+    memcpy(&x, &bits, 4);
+    f32 r;
+    switch (opcode) {
+    case DXOP_Round_ne:
+        r = round_even(x);
+        break;
+    case DXOP_Round_ni:
+        r = floorf(x);
+        break;
+    case DXOP_Round_pi:
+        r = ceilf(x);
+        break;
+    case DXOP_Round_z:
+        r = truncf(x);
+        break;
+    case DXOP_FAbs:
+        r = fabsf(x);
+        break;
+    case DXOP_Frc:
+        if (x < 0.0f) // x + n may round (to 1.0 for a tiny negative x)
+            return IR_NONE;
+        r = x - floorf(x); // exact for x >= 0
+        break;
+    default:
+        return IR_NONE;
+    }
+    memcpy(&bits, &r, 4);
+    return get_const(m, IR_F32, bits);
+}
+
 // The bit counts of a constant (what DXC's constant folder does with them): Countbits, FirstbitLo (~0 for
-// 0) and FirstbitHi (the first set bit counted from the top, ~0 for 0). `args` follow the opcode.
+// 0), FirstbitHi (the first set bit counted from the top, ~0 for 0) and FirstbitSHi (the same of the bits
+// that differ from the sign bit); the float operations above; and, with fast math, FMad/Fma with a zero
+// factor. `args` follow the opcode.
 static IrVal simplify_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count) {
     if ((opcode == DXOP_FMad || opcode == DXOP_Fma) && count == 3 && m->fast_math &&
         (overload == IR_F32 || overload == IR_F64)) {
@@ -1863,7 +1954,11 @@ static IrVal simplify_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal
                 return args[2];
         return IR_NONE;
     }
-    if (count != 1 || overload != IR_I32 || !is_const(m, args[0]))
+    if (count != 1 || !is_const(m, args[0]))
+        return IR_NONE;
+    if (overload == IR_F32)
+        return simplify_float_dxop(m, opcode, args[0]);
+    if (overload != IR_I32)
         return IR_NONE;
     u32 v = (u32)const_bits(m, args[0]);
     u32 r = 0;
@@ -1878,6 +1973,9 @@ static IrVal simplify_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal
             if (v & (1u << i))
                 r = i;
         break;
+    case DXOP_FirstbitSHi: // FirstbitHi of the bits that differ from the sign
+        v = (v & 0x80000000u) ? ~v : v;
+        [[fallthrough]];
     case DXOP_FirstbitHi:
         r = ~0u;
         for (u32 i = 0; i < 32 && r == ~0u; i++)
