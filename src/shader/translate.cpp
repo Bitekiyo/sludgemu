@@ -986,7 +986,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     u32 value;
     if (inst_idx != ~0u && t.xor_swap_role) {
         u8 role = t.xor_swap_role[inst_idx];
-        if (role == 1) {
+        if (role == SWAP_EXCHANGE) {
             // The whole swap happens here: the source that is not the destination is the register
             // exchanged with it, dword by dword.
             const RdnaOperand& other = in.src[0].reg == in.dst[0].reg ? in.src[1] : in.src[0];
@@ -1017,7 +1017,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
             }
             return;
         }
-        if (role == 2)
+        if (role == SWAP_STEP)
             return;
     }
     // A register only read keeps what is known about it.
@@ -1549,7 +1549,7 @@ static bool xor_operands(const RdnaInst& in, u32* dst, u32* s0, u32* s1, u32* wi
 
 bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* width) {
     u32 d, s0, s1;
-    if (!t.xor_swap_role || t.xor_swap_role[inst_idx] != 1 ||
+    if (!t.xor_swap_role || t.xor_swap_role[inst_idx] != SWAP_EXCHANGE ||
         !xor_operands(t.program.insts[inst_idx], &d, &s0, &s1, width))
         return false;
     *a = d;
@@ -1587,9 +1587,10 @@ bool picks_registers_at_run_time(RdnaOp op) {
 
 // Three-XOR register swaps (a ^= b; b ^= a; a ^= b), which compilers emit to exchange two registers
 // without a spare one. Folded step by step the tags would be lost, so the first XOR swaps the tags and
-// the other two leave them alone (xor_swap_role 1 and 2); the XORs themselves are still emitted, on
-// plain values. The steps may be interleaved with other instructions as long as none of those touches
-// the two registers, and all three must be in one block.
+// the other two leave them alone (SWAP_EXCHANGE and SWAP_STEP); the XORs themselves are still emitted, on
+// the registers as they are held (in_xor_swap), so that each value keeps its form, as its tag does. The
+// steps may be interleaved with other instructions as long as none of those touches the two registers,
+// and all three must be in one block.
 static void find_xor_swaps(Translator& t) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++)
@@ -1621,9 +1622,9 @@ static void find_xor_swaps(Translator& t) {
             }
             if (n < 3)
                 continue;
-            t.xor_swap_role[steps[0]] = 1;
-            t.xor_swap_role[steps[1]] = 2;
-            t.xor_swap_role[steps[2]] = 2;
+            t.xor_swap_role[steps[0]] = SWAP_EXCHANGE;
+            t.xor_swap_role[steps[1]] = SWAP_STEP;
+            t.xor_swap_role[steps[2]] = SWAP_STEP;
         }
     }
 }

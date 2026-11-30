@@ -4,7 +4,7 @@
 // (see shader/translate.h): cross-lane reads and writes across the halves, whole-mask queries, masks
 // written as data, DPP row masks, LDS append and atomics, 16-bit three-operand minimum, maximum and
 // median, spill VGPRs reused for ordinary values, console wave numbering in groups of several waves,
-// 64-bit bit reverses, a descriptor dword copied where a loop ends. And
+// 64-bit bit reverses, three-XOR swaps of masks with data, a descriptor dword copied where a loop ends. And
 // control flow as the translator structures it: EXEC skip-overs, if/else on EXEC, scalar loops,
 // waterfall loops, loops lanes leave one by one, jumps out of several loops, and the dispatcher that
 // takes the graphs it can't structure; random graphs of scalar jumps against a walk on the CPU. And the
@@ -748,6 +748,66 @@ static const u32 k_brev64_program[] = {
     0xbf810000,             // 0x94: s_endpgm
 };
 
+// Program Q: one console wave of 32 lanes, regions as in program A. Three-XOR swaps of a lane mask with data:
+// of single dwords, of two (the mask's high dword data), with a read of the second register between the
+// first two XORs, and with a compare in between whose wave32 mask result names a register pair reaching
+// into the swap's registers.
+static const u32 k_mask_swaps_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0x34040282,             // 0x10: v_lshlrev_b32_e32 v2, 2, v1
+    0xd4c40004, 0x0202028a, // 0x14: v_cmp_gt_u32_e64 s4, 10, v1
+    0xbe8503ff, 0x12345678, // 0x1c: s_mov_b32 s5, 0x12345678
+    0x89040504,             // 0x24: s_xor_b32 s4, s4, s5
+    0x89050504,             // 0x28: s_xor_b32 s5, s4, s5
+    0x89040504,             // 0x2c: s_xor_b32 s4, s4, s5
+    0x7e060204,             // 0x30: v_mov_b32_e32 v3, s4
+    0xe0701000, 0x80000302, // 0x34: buffer_store_dword v3, v2, s[0:3], 0 offen
+    0xd5010003, 0x00150280, // 0x3c: v_cndmask_b32_e64 v3, 0, 1, s5
+    0xe0701100, 0x80000302, // 0x44: buffer_store_dword v3, v2, s[0:3], 0 offen offset:256
+    0xd4c10006, 0x02020294, // 0x4c: v_cmp_lt_u32_e64 s6, 20, v1
+    0xbe8703ff, 0x0000abcd, // 0x54: s_mov_b32 s7, 0xabcd
+    0xbe8803ff, 0x11111111, // 0x5c: s_mov_b32 s8, 0x11111111
+    0xbe8903ff, 0x00002222, // 0x64: s_mov_b32 s9, 0x2222
+    0x89860806,             // 0x6c: s_xor_b64 s[6:7], s[6:7], s[8:9]
+    0x89880806,             // 0x70: s_xor_b64 s[8:9], s[6:7], s[8:9]
+    0x89860806,             // 0x74: s_xor_b64 s[6:7], s[6:7], s[8:9]
+    0x7e060206,             // 0x78: v_mov_b32_e32 v3, s6
+    0xe0701200, 0x80000302, // 0x7c: buffer_store_dword v3, v2, s[0:3], 0 offen offset:512
+    0x7e060207,             // 0x84: v_mov_b32_e32 v3, s7
+    0xe0701300, 0x80000302, // 0x88: buffer_store_dword v3, v2, s[0:3], 0 offen offset:768
+    0xd5010003, 0x00210280, // 0x90: v_cndmask_b32_e64 v3, 0, 1, s8
+    0xe0701400, 0x80000302, // 0x98: buffer_store_dword v3, v2, s[0:3], 0 offen offset:1024
+    0x7e060209,             // 0xa0: v_mov_b32_e32 v3, s9
+    0xe0701500, 0x80000302, // 0xa4: buffer_store_dword v3, v2, s[0:3], 0 offen offset:1280
+    0xd4c4000a, 0x02020285, // 0xac: v_cmp_gt_u32_e64 s10, 5, v1
+    0xbe8b03ff, 0x0000600d, // 0xb4: s_mov_b32 s11, 0x600d
+    0x890a0b0a,             // 0xbc: s_xor_b32 s10, s10, s11
+    0xbe8c030b,             // 0xc0: s_mov_b32 s12, s11
+    0x890b0b0a,             // 0xc4: s_xor_b32 s11, s10, s11
+    0x890a0b0a,             // 0xc8: s_xor_b32 s10, s10, s11
+    0x7e06020a,             // 0xcc: v_mov_b32_e32 v3, s10
+    0xe0701600, 0x80000302, // 0xd0: buffer_store_dword v3, v2, s[0:3], 0 offen offset:1536
+    0xd5010003, 0x002d0280, // 0xd8: v_cndmask_b32_e64 v3, 0, 1, s11
+    0xe0701700, 0x80000302, // 0xe0: buffer_store_dword v3, v2, s[0:3], 0 offen offset:1792
+    0x7e06020c,             // 0xe8: v_mov_b32_e32 v3, s12
+    0xe0701800, 0x80000302, // 0xec: buffer_store_dword v3, v2, s[0:3], 0 offen offset:2048
+    0xbe9003ff, 0x00007777, // 0xf4: s_mov_b32 s16, 0x7777
+    0xd4c40011, 0x02020287, // 0xfc: v_cmp_gt_u32_e64 s17, 7, v1
+    0x89101110,             // 0x104: s_xor_b32 s16, s16, s17
+    0xd4c4000f, 0x02020283, // 0x108: v_cmp_gt_u32_e64 s15, 3, v1
+    0x89111110,             // 0x110: s_xor_b32 s17, s16, s17
+    0x89101110,             // 0x114: s_xor_b32 s16, s16, s17
+    0xd5010003, 0x00410280, // 0x118: v_cndmask_b32_e64 v3, 0, 1, s16
+    0xe0701900, 0x80000302, // 0x120: buffer_store_dword v3, v2, s[0:3], 0 offen offset:2304
+    0x7e060211,             // 0x128: v_mov_b32_e32 v3, s17
+    0xe0701a00, 0x80000302, // 0x12c: buffer_store_dword v3, v2, s[0:3], 0 offen offset:2560
+    0xd5010003, 0x003d0280, // 0x134: v_cndmask_b32_e64 v3, 0, 1, s15
+    0xe0701b00, 0x80000302, // 0x13c: buffer_store_dword v3, v2, s[0:3], 0 offen offset:2816
+    0xbf810000,             // 0x144: s_endpgm
+};
+
 // Program R: one console wave of 64 lanes, regions as in program A. Three loops whose counter takes the
 // first dword of a descriptor loaded from the heap (s2: the heap's base), and whose second dword they
 // change: when the loop ends, v3 copies it, a descriptor dword if the loop never ran; when it is left
@@ -1054,6 +1114,39 @@ static u32 reverse_bits(u32 v) {
 static u32 brev64_expected(u32 r) {
     static const u32 k_reversed[6] = {0x9abcdef0u, 0x12345678u, 0, 0x50ebc4bcu, 40, 5};
     return r < 6 ? reverse_bits(k_reversed[r]) : UNWRITTEN;
+}
+
+// What program Q stores in region `r` for lane `i` (32 lanes): data as it was, masks as their lanes.
+static u32 mask_swaps_expected(u32 r, u32 i) {
+    if (i >= 32)
+        return UNWRITTEN;
+    switch (r) {
+    case 0:
+        return 0x12345678u;
+    case 1:
+        return i < 10 ? 1 : 0;
+    case 2:
+        return 0x11111111u;
+    case 3:
+        return 0x2222u;
+    case 4:
+        return i > 20 ? 1 : 0;
+    case 5:
+        return 0xabcdu;
+    case 6:
+    case 8:
+        return 0x600du;
+    case 7:
+        return i < 5 ? 1 : 0;
+    case 9:
+        return i < 7 ? 1 : 0;
+    case 10:
+        return 0x7777u;
+    case 11:
+        return i < 3 ? 1 : 0;
+    default:
+        return UNWRITTEN;
+    }
 }
 
 // What program R stores in region `r`: the descriptor dword (as the descriptor shadow holds it: the bench's
@@ -1580,6 +1673,9 @@ static u32 lds_signed_at(const void*, u32 n) {
 }
 static u32 brev64_at(const void*, u32 n) {
     return brev64_expected(n / 64);
+}
+static u32 mask_swaps_at(const void*, u32 n) {
+    return mask_swaps_expected(n / 64, n % 64);
 }
 static u32 loop_descriptor_at(const void*, u32 n) {
     return loop_descriptor_expected(n / 64);
@@ -2648,6 +2744,8 @@ void test_shader_lanes() {
     traced.user_sgprs = 3;
     traced.resource_heap_sgpr = 2;
     static const char* const k_empty_structure[] = {"bool tri_ = ", nullptr};
+    ShaderInfo swaps32 = compute_info(32, 0);
+    swaps32.wave_size = 32;
     // Program R's descriptor dword is read from the shadow where the loop is entered, not where v3 is.
     static const char* const k_loop_descriptor[] = {"s13 = g_descriptor_info.Load(shadow_at(s13));", nullptr};
     const Fixed fixed[] = {
@@ -2671,6 +2769,7 @@ void test_shader_lanes() {
         {"program O", k_ray_tracing_program, sizeof(k_ray_tracing_program), traced, ray_tracing_at,
          k_empty_structure},
         {"program P", k_brev64_program, sizeof(k_brev64_program), compute_info(64, 0), brev64_at, nullptr},
+        {"program Q", k_mask_swaps_program, sizeof(k_mask_swaps_program), swaps32, mask_swaps_at, nullptr},
         {"program R", k_loop_descriptor_program, sizeof(k_loop_descriptor_program), traced,
          loop_descriptor_at, k_loop_descriptor},
     };

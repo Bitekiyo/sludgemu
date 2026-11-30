@@ -318,7 +318,7 @@ static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in,
         }
         return;
     }
-    if (t.xor_swap_role && t.xor_swap_role[index] == 2)
+    if (t.xor_swap_role && t.xor_swap_role[index] == SWAP_STEP)
         return;
     // Destination SGPRs lose what they held (the decoder names implicit VCC writes as destinations).
     for (u32 d = 0; d < 2; d++) {
