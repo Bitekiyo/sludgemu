@@ -891,11 +891,21 @@ bool ti_graphics_finish(IrTranslator& x) {
         return false;
     x.desc->desc.outputs = {x.desc->outputs, count};
     x.desc->desc.inputs = {x.desc->inputs, x.input_count};
-    // Desktop input formats for the fetched elements (emit_program).
-    for (u32 i = 0; i < t.info->element_count; i++)
-        if (t.out->vertex_element_mask & (1u << i))
-            t.out->element_format[i] =
-                t.fetch_typed[i] ? t.info->elements[i].format : raw_element_format(t.vs_fetch_components[i]);
+    // Desktop input formats for the fetched elements (emit_program). The input signature was laid out before
+    // emission (prepare_vertex): each element must be declared as wide as emission fetched it, or the
+    // desktop format and the declaration would disagree.
+    for (u32 i = 0; i < t.info->element_count && i < 32; i++) {
+        if (!(t.out->vertex_element_mask & (1u << i)))
+            continue;
+        u32 components = t.vs_fetch_components[i] > 4 ? 4 : t.vs_fetch_components[i];
+        if (x.input_id[i] == NO_ELEMENT || x.desc->inputs[x.input_id[i]].cols != components) {
+            translator_fail(t, "IR: vertex element %u fetched with %u components, declared otherwise", i,
+                            components);
+            return false;
+        }
+        t.out->element_format[i] =
+            t.fetch_typed[i] ? t.info->elements[i].format : raw_element_format(t.vs_fetch_components[i]);
+    }
     return true;
 }
 

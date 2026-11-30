@@ -283,7 +283,7 @@ static IrVal countbits(IrTranslator& x, IrVal v) {
     return x.dx(DXOP_Countbits, IR_I32, v);
 }
 
-// Without exact lanes, masks across the desktop wave (k_preamble's wave_count, wave_first and
+// Without exact lanes, masks across the desktop wave (k_preamble's wave_count, wave_first, wave_last and
 // wave_first_zero): the lanes whose mask is set, counted or searched in the wave's ballot.
 static IrVal wave_count(IrTranslator& x, IrVal mask) {
     return x.dx(DXOP_WaveAllBitCount, IR_VOID, x.nonzero(mask));
@@ -295,6 +295,18 @@ static IrVal wave_first(IrTranslator& x, IrVal mask) {
     for (u32 i = 4; i-- > 0;) {
         IrVal b = ir_extract(x.m, ballot, i);
         r = x.sel(x.nonzero(b), x.add(x.k(32 * i), firstbitlow(x, b)), r);
+    }
+    return r;
+}
+
+// wave_last: the last lane whose mask is set (firstbithigh(b) = 31 - FirstbitHi(b) of the highest nonzero
+// ballot dword), ~0 if none.
+static IrVal wave_last(IrTranslator& x, IrVal mask) {
+    IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.nonzero(mask));
+    IrVal r = x.k(0xFFFFFFFFu);
+    for (u32 i = 0; i < 4; i++) {
+        IrVal b = ir_extract(x.m, ballot, i);
+        r = x.sel(x.nonzero(b), x.sub(x.k(32 * i + 31), ffbh_u32(x, b)), r);
     }
     return r;
 }
@@ -611,7 +623,8 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         r = x.bor(ti_sgpr_data(x, d.reg), x.shl(x.k(1), src(x, in, 0)));
         break;
     // With exact lanes masks are read as their bits: counting and finding bits works on data. Without, a
-    // mask is counted and searched across the desktop wave (wave_count, wave_first, wave_first_zero).
+    // mask is counted and searched across the desktop wave (wave_count, wave_first, wave_first_zero,
+    // wave_last).
     case OP_S_BCNT0_I32_B32:
     case OP_S_BCNT0_I32_B64:
         if (result_is_mask(x, in)) // lanes the desktop wave lacks are clear bits of the console mask
@@ -660,9 +673,18 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         break;
     }
     case OP_S_FLBIT_I32_B32:
-        r = ffbh_u32(x, src(x, in, 0));
-        break;
     case OP_S_FLBIT_I32_B64: {
+        // Masks: the console counts from bit 31 or 63 of the mask (by the opcode, not the desktop wave).
+        if (result_is_mask(x, in)) {
+            IrVal last = wave_last(x, src(x, in, 0));
+            u32 top = in.op == OP_S_FLBIT_I32_B64 ? 63u : 31u;
+            r = x.sel(x.eq(last, x.k(0xFFFFFFFFu)), x.k(0xFFFFFFFFu), x.sub(x.k(top), last));
+            break;
+        }
+        if (in.op == OP_S_FLBIT_I32_B32) {
+            r = ffbh_u32(x, src(x, in, 0));
+            break;
+        }
         IrVal lo = src(x, in, 0), hi = src(x, in, 0, 1);
         r = bit64(x, hi, lo, ffbh_u32(x, hi), ffbh_u32(x, lo));
         break;
