@@ -148,7 +148,15 @@ const PipelineBook* pipeline_book_hold();
 void pipeline_book_release();
 
 // The warm log of `folder` for the driver `fingerprint`: false if another process owns it (it is warming
-// or running the title with this cache). Fills `done` with what it holds.
+// or running the title with this cache). Fills `done` with what it holds (sorted). Kept open for the
+// run: pipelines the title's process makes are made for this driver too.
 bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done);
 bool warm_log_append(u64 id, WarmOutcome outcome);
 void warm_log_close();
+
+// Whether the entry is made (or bad) for the driver of the open warm log; true while none is open
+// (there is nothing to note then).
+bool pipeline_warm_has(u64 id);
+// This process made the entry's pipeline: the driver has it cached, so later runs on this driver
+// don't make it again before the title starts.
+void pipeline_warm_note(u64 id);

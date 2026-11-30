@@ -1467,13 +1467,16 @@ struct BookJob {
 static void book_job(void* context) {
     BookJob* job = (BookJob*)context;
     pipeline_book_note(job->entry, job->blob_size ? job + 1 : nullptr, job->blob_size);
+    if (job->entry.program)
+        pipeline_warm_note(book_entry_id(job->entry)); // made here: cached by the driver
     free(job);
 }
 
-// Queues a note for the book, which writes the file: in the background (the write may block, and this
-// may be a title thread or a worker whose next job a draw waits for).
+// Queues a note for the book (and, for a pipeline made, the warm log), which writes the files: in the
+// background (the write may block, and this may be a title thread or a worker whose next job a draw
+// waits for).
 static void queue_book_note(const BookPipeline& entry, const void* blob, u32 blob_size) {
-    if (!pipeline_book_would_change(entry))
+    if (!pipeline_book_would_change(entry) && (!entry.program || pipeline_warm_has(book_entry_id(entry))))
         return; // nearly always, past the first run: nothing to allocate or write
     if (blob && pipeline_book_knows_signature(entry.signature))
         blob_size = 0;

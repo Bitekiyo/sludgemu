@@ -229,6 +229,15 @@ static void test_files() {
     warm_log_close();
     CHECK(warm_log_open(folder, 0xD1, &done));
     CHECK(warm_set_has(&done, 500) && warm_set_has(&done, 501));
+    // Pipelines the title's process makes count as made for this driver, noted once.
+    CHECK(pipeline_warm_has(500) && pipeline_warm_has(501) && !pipeline_warm_has(502));
+    pipeline_warm_note(502);
+    pipeline_warm_note(502);
+    CHECK(pipeline_warm_has(502));
+    warm_log_close();
+    CHECK(pipeline_warm_has(503)); // no warm log open: nothing to note
+    CHECK(warm_log_open(folder, 0xD1, &done));
+    CHECK(done.ids.count == 3 && warm_set_has(&done, 502));
     warm_log_close();
     done.ids.release();
     // Another process holding it (warming, or running a title with this cache): refused.

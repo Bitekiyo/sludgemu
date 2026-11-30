@@ -324,8 +324,8 @@ usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set)
 
 // --- files -------------------------------------------------------------------------------------------
 
-// The book: in memory under `lock` (held briefly, never across file access), its file appended to
-// under `file_lock` (only by background work).
+// The book and the warm log: in memory under `lock` (held briefly, never across file access), their
+// files appended to under `file_lock` (only by background work, and the warm-up before titles start).
 static struct {
     bool open;
     u64 generation;
@@ -333,9 +333,11 @@ static struct {
     SRWLOCK lock;
     HANDLE file; // INVALID_HANDLE_VALUE: read only, or no file
     SRWLOCK file_lock;
-    HANDLE warm; // the warm log
+    HANDLE warm; // the warm log, or INVALID_HANDLE_VALUE
     u64 warm_fingerprint;
-} g_book = {false, 0, {}, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, 0};
+    WarmSet warm_done;     // what it held when opened (sorted)
+    Array<u64> warm_added; // what this process added since
+} g_book = {false, 0, {}, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, 0, {}, {}};
 
 // Reads all of `f` (malloc'ed, *size bytes), or nullptr.
 static u8* read_all(HANDLE f, usize* size) {
@@ -503,6 +505,7 @@ void pipeline_book_release() {
 
 bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
     warm_log_close();
+    done->ids.clear();
     wchar_t path[MAX_PATH];
     _snwprintf(path, MAX_PATH, L"%s%s", folder, WARM_FILE);
     path[MAX_PATH - 1] = 0;
@@ -521,23 +524,65 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
         CloseHandle(f);
         return false;
     }
+    AcquireSRWLockExclusive(&g_book.lock);
     g_book.warm = f;
     g_book.warm_fingerprint = fingerprint;
+    g_book.warm_done.ids.clear();
+    for (u32 i = 0; i < done->ids.count; i++)
+        g_book.warm_done.ids.push(done->ids[i]);
+    g_book.warm_added.clear();
+    ReleaseSRWLockExclusive(&g_book.lock);
     return true;
 }
 
+static bool warm_known(u64 id) {
+    if (warm_set_has(&g_book.warm_done, id))
+        return true;
+    // What this process adds: about as many as the title has compute pipelines, each looked up once.
+    for (u32 i = 0; i < g_book.warm_added.count; i++)
+        if (g_book.warm_added[i] == id)
+            return true;
+    return false;
+}
+
 bool warm_log_append(u64 id, WarmOutcome outcome) {
-    if (g_book.warm == INVALID_HANDLE_VALUE)
-        return false;
+    AcquireSRWLockExclusive(&g_book.lock);
+    bool open = g_book.warm != INVALID_HANDLE_VALUE;
+    if (open && !warm_known(id))
+        g_book.warm_added.push(id);
     u8 record[WARM_LOG_RECORD_BYTES];
     warm_log_encode(id, outcome, g_book.warm_fingerprint, record);
+    ReleaseSRWLockExclusive(&g_book.lock);
+    if (!open)
+        return false;
+    AcquireSRWLockExclusive(&g_book.file_lock);
     LARGE_INTEGER zero = {};
-    return SetFilePointerEx(g_book.warm, zero, nullptr, FILE_END) &&
-           write_all(g_book.warm, record, sizeof(record));
+    bool ok = g_book.warm != INVALID_HANDLE_VALUE && SetFilePointerEx(g_book.warm, zero, nullptr, FILE_END) &&
+              write_all(g_book.warm, record, sizeof(record));
+    ReleaseSRWLockExclusive(&g_book.file_lock);
+    return ok;
 }
 
 void warm_log_close() {
+    AcquireSRWLockExclusive(&g_book.file_lock);
+    AcquireSRWLockExclusive(&g_book.lock);
     if (g_book.warm != INVALID_HANDLE_VALUE)
         CloseHandle(g_book.warm);
     g_book.warm = INVALID_HANDLE_VALUE;
+    g_book.warm_done.ids.release();
+    g_book.warm_added.release();
+    ReleaseSRWLockExclusive(&g_book.lock);
+    ReleaseSRWLockExclusive(&g_book.file_lock);
+}
+
+bool pipeline_warm_has(u64 id) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool has = g_book.warm == INVALID_HANDLE_VALUE || warm_known(id);
+    ReleaseSRWLockShared(&g_book.lock);
+    return has;
+}
+
+void pipeline_warm_note(u64 id) {
+    if (!pipeline_warm_has(id))
+        warm_log_append(id, WARM_OUTCOME_MADE);
 }
