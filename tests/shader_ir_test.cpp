@@ -1676,6 +1676,18 @@ static void test_cfg_cleanup() {
     wide = ir_binop(m, IR_ADD, wide, ir_const_i64(m, 0x100000040ull));
     CHECK(ir_cast(m, IR_TRUNC, IR_I32, wide) ==
           ir_binop(m, IR_ADD, ir_binop(m, IR_SHL, x, i32c(4)), i32c(0x40)));
+    // Compares decided by the lane index's range, once the wave size is known.
+    IrVal lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    IrVal upper = ir_binop(m, IR_ADD, lane, i32c(32)); // the lane's second console lane
+    CHECK(ir_icmp(m, IR_ICMP_EQ, upper, i32c(0)) != ir_const_bool(m, false));
+    ir_set_wave_lanes(m, 32);
+    CHECK(ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_ADD, lane, i32c(33)), i32c(0)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, lane, i32c(32)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_UGT, ir_binop(m, IR_SHL, ir_binop(m, IR_ADD, lane, i32c(32)), i32c(1)), i32c(63)) ==
+          ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_SLT, ir_binop(m, IR_AND, x, i32c(15)), i32c(16)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, lane, i32c(20)) != ir_const_bool(m, true)); // undecided
+    ir_set_wave_lanes(m, 0);
     // lshr (and x, -32), 5 is lshr x, 5.
     CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_AND, x, i32c(0xFFFFFFE0)), i32c(5)) ==
           ir_binop(m, IR_LSHR, x, i32c(5)));
