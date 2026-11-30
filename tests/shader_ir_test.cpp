@@ -1665,6 +1665,46 @@ static void test_cfg_cleanup() {
         CHECK(n && st.stores[n - 1][0] == 10 && st.stores[n - 1][1] == 2);
     }
 
+    // A guard reached through a block that defines what the guard's arithmetic reads: the guard's only
+    // predecessor is that block, not the one deciding the condition, so the arithmetic can't move up there.
+    begin(m);
+    mem = ir_array(m, IR_ARRAY_LOCAL, 16);
+    x = thread_id(m, 0);
+    c = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
+    {
+        IrBlock mid = ir_block(m), guard = ir_block(m), yes = ir_block(m), no = ir_block(m), out = ir_block(m);
+        ir_cbr(m, c, mid, out);
+        ir_seal(m, mid);
+        ir_set_block(m, mid);
+        IrVal loaded = ir_load(m, mem, x); // stays in mid: a memory read
+        ir_br(m, guard);
+        ir_seal(m, guard);
+        ir_set_block(m, guard);
+        IrVal sum = ir_binop(m, IR_ADD, loaded, i32c(7));
+        ir_cbr(m, c, yes, no);
+        ir_seal(m, yes);
+        ir_seal(m, no);
+        ir_set_block(m, yes);
+        ir_store(m, mem, i32c(0), sum);
+        ir_br(m, out);
+        ir_set_block(m, no);
+        ir_store(m, mem, i32c(1), sum);
+        ir_br(m, out);
+        ir_seal(m, out);
+        ir_set_block(m, out);
+        ir_ret(m);
+    }
+    ir_optimize(m);
+    CHECK(verifies(m));
+    for (u32 input = 3; input < 40; input += 17) {
+        u32 inputs[3] = {input, 0, 0};
+        InterpState& st = g_interp;
+        interp_program(m, st, inputs);
+        CHECK(!st.failed && st.store_count == (input < 8 ? 1u : 0u));
+        if (input < 8 && st.store_count)
+            CHECK(st.stores[0][0] == 0 && st.stores[0][1] == 7); // the local array starts zeroed
+    }
+
     // Folds that replace division: unsigned division and remainder by powers of two, and 64-bit arithmetic
     // whose high half is cut off.
     begin(m);
