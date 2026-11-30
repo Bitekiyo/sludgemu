@@ -859,8 +859,10 @@ static bool forms_addresses(RdnaOp op) {
 u32 intersection_descriptors(const TagState& s, const RdnaInst& in) {
     Tag tags[2];
     if (in.op == OP_IMAGE_BVH64_INTERSECT_RAY) {
+        // The first two address VGPRs; in non-sequential-address form the second is listed apart.
+        u32 hi = in.mem.nsa_count ? in.mem.nsa_addr[0] : in.src[0].reg + 1;
         tags[0] = s.vgpr[in.src[0].reg & 255];
-        tags[1] = s.vgpr[(in.src[0].reg + 1) & 255];
+        tags[1] = s.vgpr[hi & 255];
     } else {
         tags[0] = s.sgpr[in.src[1].reg & 127];
         tags[1] = s.sgpr[(in.src[1].reg + 1) & 127];
