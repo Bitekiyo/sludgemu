@@ -363,16 +363,21 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     case OP_S_XNOR_B64: {
         bool exact_mask = t.exact && bitwise_on_masks(t, in);
         bool mask = result_is_mask(t, in);
+        bool held = exact_mask && in_xor_swap(t); // SCC from the masks still (m_)
         emit(t, "{");
         t.depth++;
         for (u32 i = 0; i < d.count; i++)
-            emit(t, "uint r%u_ = %s;", i,
+            emit(t, "uint %s%u_ = %s;", held ? "m" : "r", i,
                  exact_mask ? logic_expr(t, in.op, mask_operand(t, in, 0, i), mask_operand(t, in, 1, i))
                             : logic_expr(t, in.op, src(t, in, 0, i), src(t, in, 1, i)));
+        for (u32 i = 0; i < d.count && held; i++)
+            emit(t, "uint r%u_ = %s;", i,
+                 logic_expr(t, in.op, raw_operand(t, in, 0, i), raw_operand(t, in, 1, i)));
         for (u32 i = 0; i < d.count; i++)
             write_sgpr(t, d, i, fmt(t, "r%u_", i));
         if (exact_mask)
-            set_scc(t, mask_scc(t, "r0_", d.count == 2 ? "r1_" : nullptr));
+            set_scc(t, held ? mask_scc(t, "m0_", d.count == 2 ? "m1_" : nullptr)
+                            : mask_scc(t, "r0_", d.count == 2 ? "r1_" : nullptr));
         else if (mask)
             set_scc(t, "wave_any(r0_)");
         else
