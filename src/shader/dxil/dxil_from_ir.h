@@ -33,7 +33,8 @@ DxilLowering* dxil_lowering_create();
 void dxil_lowering_destroy(DxilLowering* l);
 
 // Float binops carry DXC's default fast-math flags ("fast", what HLSL without `precise` compiles to,
-// and what the HLSL path produces); precise mode writes them without flags. Default: fast.
+// and what the HLSL path produces); precise mode writes them without flags and marks float dx.op calls
+// dx.precise, as DXC does with -Gis. Default: fast.
 void dxil_lowering_set_precise(DxilLowering* l, bool precise);
 
 // Lowers `ir` (after ir_optimize) into a container appended to `out`. False with a reason in `error`

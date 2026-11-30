@@ -15,6 +15,7 @@ enum BlockId : u32 {
     BLOCK_FUNCTION = 12,
     BLOCK_VALUE_SYMTAB = 14,
     BLOCK_METADATA = 15,
+    BLOCK_METADATA_ATTACHMENT = 16,
     BLOCK_TYPE = 17, // TYPE_BLOCK_ID_NEW
 };
 
@@ -75,7 +76,9 @@ enum MetadataCode : u32 {
     MD_VALUE = 2,
     MD_NODE = 3,
     MD_NAME = 4,
+    MD_KIND = 6,
     MD_NAMED_NODE = 10,
+    MD_ATTACHMENT = 11,
 };
 
 enum AttrKind : u32 { // LLVM 3.7 attribute kind encoding
@@ -204,6 +207,13 @@ struct NamedMd {
     u32 first, count;
 };
 
+// A node attached to an instruction (dxil_md_attach).
+struct MdAttachment {
+    u32 inst; // index into insts
+    u32 kind; // index into md_kinds
+    DxilMd node;
+};
+
 struct DxilModule {
     DxilBytes strings; // NUL-terminated names
     DxilArray<TypeEntry> types;
@@ -221,6 +231,8 @@ struct DxilModule {
     DxilArray<MdEntry> mds;
     DxilArray<u32> md_ops;
     DxilArray<NamedMd> named;
+    DxilArray<u32> md_kinds; // kind names (offsets in strings), numbered by position
+    DxilArray<MdAttachment> attachments;
     DxilType named_types[DXIL_NAMED_TYPE_COUNT];
     // Scalar types by kind and width, since constants ask for them all the time: void, i1, i8, i16,
     // i32, i64, half, float, double.
@@ -232,6 +244,7 @@ struct DxilModule {
     DxilModuleStats stats;
     // Scratch for writing.
     DxilArray<u32> order;
+    DxilArray<u32> inst_position; // per instruction: its number among all written ones (void too)
     DxilArray<u64> record;
 };
 
@@ -304,7 +317,10 @@ void dxil_module_destroy(DxilModule* m) {
     m->mds.release();
     m->md_ops.release();
     m->named.release();
+    m->md_kinds.release();
+    m->attachments.release();
     m->order.release();
+    m->inst_position.release();
     m->record.release();
     free(m);
 }
@@ -327,6 +343,8 @@ void dxil_module_reset(DxilModule* m) {
     m->mds.clear();
     m->md_ops.clear();
     m->named.clear();
+    m->md_kinds.clear();
+    m->attachments.clear();
     for (u32 i = 0; i < DXIL_NAMED_TYPE_COUNT; i++)
         m->named_types[i] = DXIL_NO_TYPE;
     for (u32 i = 0; i < ARRAY_COUNT(m->scalar_types); i++)
@@ -1373,6 +1391,32 @@ void dxil_md_named(DxilModule* m, const char* name, const DxilMd* ops, u32 count
         m->md_ops.push(ops[i]);
 }
 
+void dxil_md_attach(DxilModule* m, DxilValue inst, const char* kind, DxilMd node) {
+    if (inst >= m->values.count || m->values[inst].kind != VK_INST) {
+        fail(m, "metadata %s attached to a value that is not an instruction", kind);
+        return;
+    }
+    if (node == DXIL_MD_NULL || node > m->mds.count) {
+        fail(m, "metadata %s: the node is null or unknown", kind);
+        return;
+    }
+    u32 k = 0;
+    while (k < m->md_kinds.count && strcmp(string_at(m, m->md_kinds[k]), kind) != 0)
+        k++;
+    if (k == m->md_kinds.count) {
+        u32* name = m->md_kinds.push();
+        if (!name)
+            return;
+        *name = add_string(m, kind);
+    }
+    MdAttachment* a = m->attachments.push();
+    if (!a)
+        return;
+    a->inst = m->values[inst].index;
+    a->kind = k;
+    a->node = node;
+}
+
 DxilMd dxil_md_i1(DxilModule* m, bool v) {
     return dxil_md_value(m, dxil_const_i1(m, v));
 }
@@ -1742,7 +1786,7 @@ static void write_constants(Writer& wr) {
 
 static void write_metadata(Writer& wr) {
     DxilModule* m = wr.m;
-    if (m->mds.count == 0 && m->named.count == 0)
+    if (m->mds.count == 0 && m->named.count == 0 && m->md_kinds.count == 0)
         return;
     wr.w.enter_block(BLOCK_METADATA, 3);
     DxilAbbrevOp string_ops[3] = {lit(MD_STRING), array(), fixed(8)};
@@ -1778,6 +1822,31 @@ static void write_metadata(Writer& wr) {
         for (u32 k = 0; k < n.count; k++)
             rec_push(wr, m->md_ops[n.first + k] - 1);
         rec_emit(wr, MD_NAMED_NODE);
+    }
+    // The kinds of instruction metadata: [kind, name...] (LLVM 3.7 writes them in this block too).
+    for (u32 k = 0; k < m->md_kinds.count; k++) {
+        rec_begin(wr);
+        rec_push(wr, k);
+        rec_string(wr, string_at(m, m->md_kinds[k]));
+        rec_emit(wr, MD_KIND);
+    }
+    wr.w.end_block();
+}
+
+// The function's instruction metadata: [instruction, (kind, node)...] per instruction, the instruction
+// numbered among all of the function's (void ones too), the node by its id.
+static void write_attachments(Writer& wr) {
+    DxilModule* m = wr.m;
+    if (m->attachments.count == 0)
+        return;
+    wr.w.enter_block(BLOCK_METADATA_ATTACHMENT, 3);
+    for (u32 i = 0; i < m->attachments.count; i++) {
+        const MdAttachment& a = m->attachments[i];
+        rec_begin(wr);
+        rec_push(wr, m->inst_position[a.inst]);
+        rec_push(wr, a.kind);
+        rec_push(wr, a.node - 1);
+        rec_emit(wr, MD_ATTACHMENT);
     }
     wr.w.end_block();
 }
@@ -1962,13 +2031,24 @@ static void write_function(Writer& wr, u32 first_inst_id) {
     rec_push(wr, m->blocks.count);
     rec_emit(wr, FUNC_DECLAREBLOCKS);
     wr.inst_id = first_inst_id;
+    bool attached = m->attachments.count != 0 && m->inst_position.reserve(m->insts.count);
+    if (attached)
+        m->inst_position.count = m->insts.count;
+    u32 position = 0;
     for (u32 b = 0; b < m->blocks.count; b++)
         for (u32 i = m->blocks[b].first; i != k_none; i = m->insts[i].next) {
             const InstEntry& e = m->insts[i];
             write_instruction(wr, e);
             if (e.value)
                 wr.inst_id++;
+            if (attached)
+                m->inst_position[i] = position;
+            position++;
         }
+    if (attached)
+        write_attachments(wr);
+    else if (m->attachments.count)
+        fail(m, "out of memory");
     wr.w.end_block();
 }
 
