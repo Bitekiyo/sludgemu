@@ -1871,6 +1871,14 @@ static bool choose_lanes(Translator& t) {
     return true;
 }
 
+// Ray tracing programs: no translation yet (see the refusal in translate_prepare).
+static s32 find_bvh_intersection(const Program& p) {
+    for (u32 i = 0; i < p.count; i++)
+        if (p.insts[i].op == OP_IMAGE_BVH_INTERSECT_RAY || p.insts[i].op == OP_IMAGE_BVH64_INTERSECT_RAY)
+            return (s32)i;
+    return -1;
+}
+
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
                        const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards) {
     t.info = &info;
@@ -1881,6 +1889,16 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.keep_exec_guards = keep_exec_guards;
     bool ok = decode_program(code, size, t.program, out->error, sizeof(out->error)) &&
               build_blocks(t.program, out->error, sizeof(out->error));
+    // Ray tracing programs walk the acceleration structure's console memory themselves: they read its
+    // header from the address in its descriptor and feed node addresses to image_bvh*_intersect_ray. Neither
+    // has a desktop counterpart, so the program is refused as a whole here, for that reason, rather than
+    // at the first header read (an address no view holds) or wherever emission stops first.
+    s32 bvh = ok ? find_bvh_intersection(t.program) : -1;
+    if (bvh >= 0) {
+        snprintf(out->error, sizeof(out->error), "ray tracing (%s at 0x%x) is not translated yet",
+                 rdna_op_name(t.program.insts[bvh].op), t.program.insts[bvh].offset);
+        ok = false;
+    }
     if (ok) {
         detect_wave_size(t);
         ok = choose_lanes(t) && analyze_tags(t);
