@@ -465,8 +465,8 @@ void pipeline_book_note(const BookPipeline& p, const void* blob, u32 blob_size) 
     }
     bool new_signature = blob && book_add_signature(&g_book.book, p.signature, blob, blob_size);
     u32 change = book_merge(&g_book.book, p);
-    // The record carries the merged entry: whatever order appends from several threads land in, the
-    // last record of an entry holds everything known about it.
+    // The record carries the merged entry. Appends from several threads may land out of order, which
+    // loses nothing: reading merges an entry's records as this does (flags added, the longest time).
     const BookPipeline* merged = book_find(&g_book.book, p.identity, p.signature);
     BookPipeline entry = merged ? *merged : p;
     u64 seed = g_book.generation;
