@@ -986,7 +986,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     u32 value;
     if (inst_idx != ~0u && t.xor_swap_role) {
         u8 role = t.xor_swap_role[inst_idx];
-        if (role == SWAP_EXCHANGE) {
+        if (role != SWAP_NONE && role != SWAP_STEP) {
             // The whole swap happens here: the source that is not the destination is the register
             // exchanged with it, dword by dword.
             const RdnaOperand& other = in.src[0].reg == in.dst[0].reg ? in.src[1] : in.src[0];
@@ -1549,7 +1549,8 @@ static bool xor_operands(const RdnaInst& in, u32* dst, u32* s0, u32* s1, u32* wi
 
 bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* width) {
     u32 d, s0, s1;
-    if (!t.xor_swap_role || t.xor_swap_role[inst_idx] != SWAP_EXCHANGE ||
+    if (!t.xor_swap_role || t.xor_swap_role[inst_idx] == SWAP_NONE ||
+        t.xor_swap_role[inst_idx] == SWAP_STEP ||
         !xor_operands(t.program.insts[inst_idx], &d, &s0, &s1, width))
         return false;
     *a = d;
@@ -1557,19 +1558,27 @@ bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* 
     return true;
 }
 
-static bool overlaps(const RdnaOperand& o, u32 reg, u32 width) {
+static bool overlaps(const RdnaOperand& o, u32 reg, u32 width, u32 count = 0) {
     if (o.kind != OPND_SGPR && !(o.kind == OPND_SPECIAL && o.reg < 128))
         return false;
-    u32 first = o.reg, count = o.count ? o.count : 1u; // special registers may come with count 0
+    u32 first = o.reg;
+    if (count == 0)
+        count = o.count ? o.count : 1u; // special registers may come with count 0
     return first < reg + width && reg < first + count;
 }
 
-// Whether an instruction reads or writes any of the scalar registers [reg, reg + width), including the
-// VCC reads the decoder leaves implicit.
-static bool touches(const RdnaInst& in, u32 reg, u32 width) {
+// Whether an instruction writes any of the scalar registers [reg, reg + width). Wave32 lane mask results
+// are one dword, whatever the operand names.
+static bool writes_any(const Translator& t, const RdnaInst& in, u32 reg, u32 width) {
     for (u32 d = 0; d < 2; d++)
-        if (overlaps(in.dst[d], reg, width))
+        if (overlaps(in.dst[d], reg, width, t.wave32 && writes_lane_mask(in, d) ? 1u : 0u))
             return true;
+    return false;
+}
+
+// Whether an instruction reads any of the scalar registers [reg, reg + width), including the VCC reads the
+// decoder leaves implicit.
+static bool reads_any(const RdnaInst& in, u32 reg, u32 width) {
     bool vcc = reg <= SRC_VCC_HI && SRC_VCC_LO < reg + width;
     for (u32 k = 0; k < in.num_src; k++)
         if (overlaps(in.src[k], reg, width) ||
@@ -1579,6 +1588,14 @@ static bool touches(const RdnaInst& in, u32 reg, u32 width) {
                    in.op == OP_V_DIV_FMAS_F64);
 }
 
+// Whether an instruction reads or writes any of them (all of an operand's dwords).
+static bool touches(const RdnaInst& in, u32 reg, u32 width) {
+    for (u32 d = 0; d < 2; d++)
+        if (overlaps(in.dst[d], reg, width))
+            return true;
+    return reads_any(in, reg, width);
+}
+
 bool picks_registers_at_run_time(RdnaOp op) {
     return op == OP_S_MOVRELS_B32 || op == OP_S_MOVRELS_B64 || op == OP_S_MOVRELD_B32 ||
            op == OP_S_MOVRELD_B64 || op == OP_S_MOVRELSD_2_B32 || op == OP_V_MOVRELD_B32 ||
@@ -1586,11 +1603,15 @@ bool picks_registers_at_run_time(RdnaOp op) {
 }
 
 // Three-XOR register swaps (a ^= b; b ^= a; a ^= b), which compilers emit to exchange two registers
-// without a spare one. Folded step by step the tags would be lost, so the first XOR swaps the tags and
-// the other two leave them alone (SWAP_EXCHANGE and SWAP_STEP); the XORs themselves are still emitted, on
-// the registers as they are held (in_xor_swap), so that each value keeps its form, as its tag does. The
-// steps may be interleaved with other instructions as long as none of those touches the two registers,
-// and all three must be in one block.
+// without a spare one. Folded step by step the tags would be lost, so one XOR swaps the tags and the other
+// two leave them alone (xor_swap_role); the XORs themselves are still emitted, on the registers as they are
+// held (in_xor_swap), so that each value keeps its form, as its tag does. All three must be in one block,
+// and the instructions between them touch neither register (SWAP_EXCHANGE: the first XOR exchanges the
+// tags). Or, by wider rules, they write neither (a wave32 lane mask result is one dword, whatever pair the
+// operand names) and don't read a, which holds a mix of both until the third XOR, but may read b, which
+// holds its old value until the second XOR and a's after it. Where something reads b before the second
+// XOR, that one exchanges the tags (SWAP_EXCHANGE_SECOND), so that b's tag stays its value's until then;
+// otherwise the first does (SWAP_EXCHANGE_SPREAD). See demote_swaps for where the wider rules count.
 static void find_xor_swaps(Translator& t) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++)
@@ -1607,26 +1628,98 @@ static void find_xor_swaps(Translator& t) {
                 continue; // partly the same registers
             u32 steps[3] = {i, 0, 0};
             u32 n = 1;
+            bool spread = false, read_before_exchange = false;
             for (u32 j = i + 1; j < p.blocks[b].end && n < 3; j++) {
                 const RdnaInst& in = p.insts[j];
                 if (in.op == OP_S_SETPC_B64 || in.op == OP_S_SWAPPC_B64 || in.op == OP_S_GETPC_B64)
                     break;
-                if (!touches(in, d, w) && !touches(in, other, w))
-                    continue;
                 // The next step: an XOR of the same two registers into `other`, then into `d`.
                 u32 jd, j0, j1, jw;
-                if (t.xor_swap_role[j] || !xor_operands(in, &jd, &j0, &j1, &jw) || jw != w ||
-                    !((j0 == d && j1 == other) || (j0 == other && j1 == d)) || jd != (n == 1 ? other : d))
+                if (!t.xor_swap_role[j] && xor_operands(in, &jd, &j0, &j1, &jw) && jw == w &&
+                    ((j0 == d && j1 == other) || (j0 == other && j1 == d)) && jd == (n == 1 ? other : d)) {
+                    steps[n++] = j;
+                    continue;
+                }
+                if (writes_any(t, in, d, w) || writes_any(t, in, other, w) || reads_any(in, d, w))
                     break;
-                steps[n++] = j;
+                if (touches(in, d, w) || touches(in, other, w))
+                    spread = true;
+                if (n == 1 && reads_any(in, other, w))
+                    read_before_exchange = true;
             }
             if (n < 3)
                 continue;
-            t.xor_swap_role[steps[0]] = SWAP_EXCHANGE;
-            t.xor_swap_role[steps[1]] = SWAP_STEP;
+            u8 exchange = read_before_exchange ? SWAP_EXCHANGE_SECOND
+                          : spread             ? SWAP_EXCHANGE_SPREAD
+                                               : SWAP_EXCHANGE;
+            t.xor_swap_role[steps[0]] = read_before_exchange ? SWAP_STEP : exchange;
+            t.xor_swap_role[steps[1]] = read_before_exchange ? exchange : SWAP_STEP;
             t.xor_swap_role[steps[2]] = SWAP_STEP;
         }
     }
+}
+
+// The XOR after or before instruction `at` in its block (`step` 1 or -1) that is another step of the swap
+// of registers `a` and `b`.
+static u32 swap_step(const Translator& t, u32 at, s32 step, u32 a, u32 b) {
+    const Program& p = t.program;
+    const Block& blk = p.blocks[p.block_of[at]];
+    for (s32 i = (s32)at + step; i >= (s32)blk.first && i < (s32)blk.end; i += step) {
+        u32 d, s0, s1, w;
+        if (t.xor_swap_role[i] == SWAP_STEP && xor_operands(p.insts[i], &d, &s0, &s1, &w) &&
+            ((s0 == a && s1 == b) || (s0 == b && s1 == a)))
+            return (u32)i;
+    }
+    return ~0u;
+}
+
+// What three XORs would lose of a register's tag: anything but a plain value's or a lane mask's (with exact
+// lanes XORs convert between the forms, which hold the same bits).
+static bool swap_keeps(Tag tag) {
+    return tag_kind(tag) != TAG_NONE && tag_kind(tag) != TAG_MASK;
+}
+
+// Swaps found by the wider rules (SWAP_EXCHANGE_SECOND and _SPREAD) are taken as three XORs after all where
+// they exchange only plain values and lane masks: the swap is for what XORs lose, descriptor and table
+// addresses and the like. Whether any changed (the tags must then be redone).
+static bool demote_swaps(Translator& t) {
+    const Program& p = t.program;
+    bool any = false;
+    for (u32 i = 0; i < p.count && !any; i++)
+        any = t.xor_swap_role[i] == SWAP_EXCHANGE_SECOND || t.xor_swap_role[i] == SWAP_EXCHANGE_SPREAD;
+    if (!any)
+        return false;
+    any = false;
+    for (u32 blk = 0; blk < p.block_count; blk++) {
+        if (!t.block_reached[blk])
+            continue;
+        TagState s = t.block_entry[blk];
+        for (u32 i = p.blocks[blk].first; i < p.blocks[blk].end; i++) {
+            u8 role = t.xor_swap_role[i];
+            u32 a, b, width;
+            if ((role == SWAP_EXCHANGE_SECOND || role == SWAP_EXCHANGE_SPREAD) &&
+                xor_swap_registers(t, i, &a, &b, &width)) {
+                bool kept = false;
+                for (u32 k = 0; k < width; k++)
+                    kept |= swap_keeps(s.sgpr[(a + k) & 127]) || swap_keeps(s.sgpr[(b + k) & 127]);
+                if (!kept) {
+                    u32 first = role == SWAP_EXCHANGE_SECOND ? swap_step(t, i, -1, a, b) : i;
+                    u32 second = role == SWAP_EXCHANGE_SECOND ? i : swap_step(t, i, 1, a, b);
+                    u32 third = second != ~0u ? swap_step(t, second, 1, a, b) : ~0u;
+                    t.xor_swap_role[i] = SWAP_NONE;
+                    if (first != ~0u)
+                        t.xor_swap_role[first] = SWAP_NONE;
+                    if (second != ~0u)
+                        t.xor_swap_role[second] = SWAP_NONE;
+                    if (third != ~0u)
+                        t.xor_swap_role[third] = SWAP_NONE;
+                    any = true;
+                }
+            }
+            tags_transfer(t, s, p.insts[i], i);
+        }
+    }
+    return any;
 }
 
 // A bit per vector register.
@@ -1981,9 +2074,15 @@ static bool analyze_tags(Translator& t) {
     // address (the path bringing the value came later, a loop's back edge, say): the blocks after it saw
     // the address, and registers it was copied to keep it there, which their joins only lower to neither
     // (HEAP_MODIFIED) once the value comes, though every path holds the value. Iterate again with such
-    // registers values from where those blocks start, until no join makes another one a value late.
-    while (tags_fixpoint(t, late, passed))
-        continue;
+    // registers values from where those blocks start, until no join makes another one a value late. Then
+    // the swaps found by wider rules where XORs do as well become XORs, and the tags are done again.
+    for (;;) {
+        while (tags_fixpoint(t, late, passed))
+            continue;
+        if (!demote_swaps(t))
+            break;
+        memset(late, 0, p.block_count * sizeof(u64[2]));
+    }
     free(late);
     free(passed);
     return analyze_liveness(t) && analyze_lane_writes(t);
