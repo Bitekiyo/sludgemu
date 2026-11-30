@@ -233,6 +233,9 @@ struct TranslatedShader {
     // The wave size the code itself proves (32 or 64; 0 if it doesn't tell). ShaderInfo::wave_size
     // decides only where the code doesn't.
     u8 code_wave_size;
+    // A ray tracing program, translated to run against an empty acceleration structure (until ray queries
+    // are lifted onto desktop ones): reads of the structure's memory read 0, every intersection misses.
+    bool empty_acceleration_structure;
     char error[160]; // why translation failed
 };
 

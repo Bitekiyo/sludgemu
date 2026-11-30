@@ -24,6 +24,7 @@ static void make_binary(ShaderBinary* b, u32 seed) {
     b->table_reach[7] = 300;
     b->table_reach[8] = 0xFFFF;
     b->vs_param_mask = 0x1F;
+    b->empty_acceleration_structure = true;
 }
 
 static bool same(const ShaderBinary& a, const ShaderBinary& b) {
@@ -33,7 +34,8 @@ static bool same(const ShaderBinary& a, const ShaderBinary& b) {
            a.ps_target_mask == b.ps_target_mask && a.ps_writes_depth == b.ps_writes_depth &&
            a.sampler_count == b.sampler_count && memcmp(a.samplers, b.samplers, sizeof(a.samplers)) == 0 &&
            memcmp(a.table_reach, b.table_reach, sizeof(a.table_reach)) == 0 &&
-           a.vs_param_mask == b.vs_param_mask;
+           a.vs_param_mask == b.vs_param_mask &&
+           a.empty_acceleration_structure == b.empty_acceleration_structure;
 }
 
 static bool load_matches(u64 key, u32 code_size, const ShaderBinary& expected) {

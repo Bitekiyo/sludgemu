@@ -10,7 +10,7 @@
 
 // File layouts. Bump a format when its layout changes (the generation covers what goes into them).
 #define PROGRAM_MAGIC  0x50434c53u // "SLCP"
-#define PROGRAM_FORMAT 1u
+#define PROGRAM_FORMAT 2u
 #define RECORDS_MAGIC  0x52434c53u // "SLCR"
 #define RECORDS_FORMAT 1u
 #define RECORDS_FILE   L"pipelines.log"
@@ -135,7 +135,7 @@ static void program_path(wchar_t* out, u64 key, const wchar_t* suffix) {
 
 // The payload: fixed fields, then the DXIL.
 #define PAYLOAD_FIXED_BYTES                                                                                  \
-    (6 * 4 + SHADER_MAX_VERTEX_ELEMENTS * 4 + SHADER_MAX_ROOT_PARAMETERS * 2 +                               \
+    (7 * 4 + SHADER_MAX_VERTEX_ELEMENTS * 4 + SHADER_MAX_ROOT_PARAMETERS * 2 +                               \
      SHADER_MAX_INLINE_SAMPLERS * sizeof(InlineSampler))
 
 struct Cursor {
@@ -174,6 +174,7 @@ bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     put_u32(&c, b.ps_writes_depth ? 1u : 0u);
     put_u32(&c, b.sampler_count);
     put_u32(&c, b.vs_param_mask);
+    put_u32(&c, b.empty_acceleration_structure ? 1u : 0u);
     put(&c, b.element_format, sizeof(b.element_format));
     put(&c, b.table_reach, sizeof(b.table_reach));
     put(&c, b.samplers, sizeof(b.samplers));
@@ -239,12 +240,12 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     ShaderBinary b;
     memset(&b, 0, sizeof(b));
     Cursor c = {file + sizeof(h), file + sizeof(h) + payload};
-    u32 dxil_size = 0, writes_depth = 0;
+    u32 dxil_size = 0, writes_depth = 0, empty_structure = 0;
     valid = valid && take(&c, &dxil_size, 4) && dxil_size == payload - PAYLOAD_FIXED_BYTES &&
             take(&c, &b.vertex_element_mask, 4) && take(&c, &b.ps_target_mask, 4) &&
             take(&c, &writes_depth, 4) && take(&c, &b.sampler_count, 4) &&
             b.sampler_count <= SHADER_MAX_INLINE_SAMPLERS && take(&c, &b.vs_param_mask, 4) &&
-            take(&c, b.element_format, sizeof(b.element_format)) &&
+            take(&c, &empty_structure, 4) && take(&c, b.element_format, sizeof(b.element_format)) &&
             take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers));
     if (valid) {
         b.dxil = malloc(dxil_size);
@@ -257,6 +258,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     }
     b.dxil_size = dxil_size;
     b.ps_writes_depth = writes_depth != 0;
+    b.empty_acceleration_structure = empty_structure != 0;
     *out = b;
     return true;
 }

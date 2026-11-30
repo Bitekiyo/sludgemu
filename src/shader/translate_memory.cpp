@@ -201,6 +201,72 @@ void find_slot_uses(Translator& t) {
     }
 }
 
+// --- ray tracing --------------------------------------------------------------------------------------
+
+bool find_acceleration_structures(Translator& t) {
+    t.bvh_structures = 0;
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        TagState s = t.block_entry[b];
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            const RdnaInst& in = p.insts[i];
+            if (in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY) {
+                // Descriptors past those the analysis tells apart can't be named.
+                u32 descriptors = intersection_descriptors(s, in) & ~BVH_OTHER_DESCRIPTORS;
+                if (!descriptors) {
+                    translator_fail(
+                        t,
+                        "ray tracing (%s at 0x%x) through an acceleration structure the translator "
+                        "cannot trace to a descriptor",
+                        rdna_op_name(in.op), in.offset);
+                    return false;
+                }
+                t.bvh_structures |= descriptors;
+            }
+            tags_transfer(t, s, in, i);
+        }
+    }
+    return true;
+}
+
+// An address computed from an acceleration structure's descriptor is in that structure: the structure's
+// base plus offsets, which programs compute from other values too (node pointers packed with flags, indices
+// scaled by sizes some other descriptor holds), so other descriptors may be named next to it.
+bool bvh_address(const Translator& t, Tag lo, Tag hi) {
+    // The low dword carries the address's derivation; the high one may be a constant.
+    if (tag_kind(lo) != TAG_BVH || (hi != TAG_NONE && tag_kind(hi) != TAG_BVH))
+        return false;
+    u32 descriptors = bvh_descriptors(lo) | (tag_kind(hi) == TAG_BVH ? bvh_descriptors(hi) : 0);
+    return (descriptors & t.bvh_structures) != 0;
+}
+
+const u32 k_bvh_triangle_miss[4] = {0x7F800000u, 0x3F800000u, 0u, 0u};
+
+bool check_intersection_form(Translator& t, const RdnaInst& in) {
+    if (in.dst[0].count != 4 || in.mem.dmask != 0xF || in.mem.d16 || in.mem.tfe || in.mem.lwe) {
+        translator_fail(t, "%s at 0x%x in a form the hardware doesn't have", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    return true;
+}
+
+static bool emit_empty_intersection(Translator& t, const RdnaInst& in) {
+    if (!check_intersection_form(t, in))
+        return false;
+    // The node pointer first: the results may overwrite it.
+    emit(t, "{ bool tri_ = (%s & %uu) < %uu;", vgpr_data(t, in.src[0].reg), BVH_NODE_TYPE_MASK,
+         BVH_FIRST_BOX_NODE);
+    t.depth++;
+    for (u32 i = 0; i < 4; i++)
+        write_vgpr(t, in, in.dst[0].reg + i,
+                   fmt(t, "tri_ ? 0x%08xu : 0x%08xu", k_bvh_triangle_miss[i], BVH_INVALID_NODE));
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
 // Constant data in the code (a buffer descriptor based on s_getpc_b64 plus an offset) becomes a static
 // array of the code's dwords from the base to the end of the buffer: what the descriptor's size allows,
 // at most the rest of the code. Reads past the end read 0 like out-of-range buffer reads do: the array
@@ -352,6 +418,12 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
             emit(t, "}");
             return true;
         }
+    }
+    // Nothing else holds the address: an acceleration structure's memory, if computed from its descriptor.
+    if (!buffer && bvh_address(t, lo, hi)) {
+        for (u32 i = 0; i < dwords; i++)
+            write_sgpr(t, in.dst[0], i, "0u"); // an empty acceleration structure (its header, its nodes)
+        return true;
     }
     char why[96];
     describe_tag_loss(t, false, base, why, sizeof(why));
@@ -1606,10 +1678,8 @@ static void emit_cube_coord(Translator& t, const ImageAddress& a, u32 first) {
 static bool emit_image(Translator& t, const RdnaInst& in) {
     const RdnaMemory& m = in.mem;
     ImageForm form = image_form(in.op);
-    if (in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY) {
-        translator_fail(t, "unsupported %s", rdna_op_name(in.op));
-        return false;
-    }
+    if (in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY)
+        return emit_empty_intersection(t, in);
     if (m.tfe || m.lwe) {
         translator_fail(t, "%s with residency feedback at 0x%x", rdna_op_name(in.op), in.offset);
         return false;
@@ -2329,6 +2399,17 @@ static bool emit_heap_global_load(Translator& t, const RdnaInst& in, const char*
     return true;
 }
 
+// A global access at an acceleration structure's address (bvh_address): its memory is empty, loads read 0.
+static bool emit_bvh_global(Translator& t, const RdnaInst& in) {
+    if (!(in.op >= OP_GLOBAL_LOAD_UBYTE && in.op <= OP_GLOBAL_LOAD_DWORDX3)) {
+        translator_fail(t, "%s at 0x%x into an acceleration structure", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    for (u32 i = 0; i < in.dst[0].count; i++)
+        write_vgpr(t, in, in.dst[0].reg + i, "0u");
+    return true;
+}
+
 static bool emit_global(Translator& t, const RdnaInst& in) {
     const RdnaOperand& saddr = in.src[2];
     u32 parameter = ~0u;
@@ -2355,6 +2436,14 @@ static bool emit_global(Translator& t, const RdnaInst& in) {
         }
     }
     if (parameter == ~0u) {
+        // Nothing else holds the address: an acceleration structure's memory, if computed from its
+        // descriptor.
+        bool vector = saddr.kind != OPND_SGPR;
+        u32 reg = vector ? in.src[0].reg : saddr.reg;
+        Tag lo = vector ? t.tags.vgpr[reg & 255] : sgpr_tag(t, reg);
+        Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
+        if (bvh_address(t, lo, hi))
+            return emit_bvh_global(t, in);
         char why[96];
         if (saddr.kind == OPND_SGPR)
             describe_tag_loss(t, false, saddr.reg, why, sizeof(why));

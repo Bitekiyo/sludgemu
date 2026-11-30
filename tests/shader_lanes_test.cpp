@@ -8,7 +8,8 @@
 // waterfall loops, loops lanes leave one by one, jumps out of several loops, and the dispatcher that
 // takes the graphs it can't structure; random graphs of scalar jumps against a walk on the CPU. And the
 // lanes outside EXEC: which writes keep them (a later read sees them) and which write every lane. And
-// random ALU code of every encoding, where the two translations check each other.
+// random ALU code of every encoding, where the two translations check each other. And ray tracing, which
+// runs against an empty acceleration structure.
 //
 // Every program runs through both translations: HLSL compiled by DXC, and the IR front end lowered to
 // DXIL directly (validated by dxil.dll); see run_program. Skipped without a D3D12 device that runs waves
@@ -644,6 +645,78 @@ static const u32 k_lds_signed_program[] = {
     0xbf810000,             // 0xdc: s_endpgm
 };
 
+// Program O: one console wave of 64 lanes, regions as in program A, ray tracing against an empty
+// acceleration structure. The structure's descriptor comes from the heap (s2: the heap's base, slot 1);
+// its header is read as programs read it (the base rounded down to 256 bytes, plus 48: the root node
+// pointer), and so is a node through a 64-bit address. Intersections of both forms get each lane's index
+// as the node pointer, whose low three bits are the node's type: 0-3 triangles, 4 and 5 boxes, 6 and 7
+// nothing the hardware tests. Stores both intersections' four results, the root pointer and a node's first
+// and last dwords.
+static const u32 k_ray_tracing_program[] = {
+    0xbe880400,             // 0x0: s_mov_b64 s[8:9], s[0:1]
+    0xbe8a03c1,             // 0x4: s_mov_b32 s10, -1
+    0xbe8b0380,             // 0x8: s_mov_b32 s11, 0
+    0xbe830380,             // 0xc: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x10: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x18: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x20: v_lshlrev_b32 v2, 2, v1
+    0xf4080301, 0xfa000020, // 0x24: s_load_dwordx4 s[12:15], s[2:3], 0x20
+    0xbf8cc07f,             // 0x2c: s_waitcnt lgkmcnt(0)
+    0x9094880c,             // 0x30: s_lshr_b64 s[20:21], s[12:13], 8
+    0x8f908814,             // 0x34: s_lshl_b64 s[16:17], s[20:21], 8
+    0x8810b010,             // 0x38: s_or_b32 s16, s16, 48
+    0xf4000488, 0xfa000000, // 0x3c: s_load_dword s18, s[16:17], 0x0
+    0x7e060301,             // 0x44: v_mov_b32 v3, v1
+    0x7e0802ff, 0x7f800000, // 0x48: v_mov_b32 v4, 0x7f800000
+    0x7e0a0280,             // 0x50: v_mov_b32 v5, 0
+    0x7e0c0280,             // 0x54: v_mov_b32 v6, 0
+    0x7e0e0280,             // 0x58: v_mov_b32 v7, 0
+    0x7e1002f2,             // 0x5c: v_mov_b32 v8, 1.0
+    0x7e120280,             // 0x60: v_mov_b32 v9, 0
+    0x7e140280,             // 0x64: v_mov_b32 v10, 0
+    0x7e1602f2,             // 0x68: v_mov_b32 v11, 1.0
+    0x7e1802ff, 0x7f800000, // 0x6c: v_mov_b32 v12, 0x7f800000
+    0x7e1a02ff, 0x7f800000, // 0x74: v_mov_b32 v13, 0x7f800000
+    0xbe950b81,             // 0x7c: s_brev_b32 s21, 1
+    0xbe9603c1,             // 0x80: s_mov_b32 s22, -1
+    0xbe9703ff, 0x890003ff, // 0x84: s_mov_b32 s23, 0x890003ff
+    0xf1989f01, 0x00051803, // 0x8c: image_bvh_intersect_ray v[24:27], v[3:13], s[20:23]
+    0x4a400210,             // 0x94: v_add_nc_u32 v32, s16, v1
+    0x7e420211,             // 0x98: v_mov_b32 v33, s17
+    0x7e4402ff, 0x7f800000, // 0x9c: v_mov_b32 v34, 0x7f800000
+    0x7e460280,             // 0xa4: v_mov_b32 v35, 0
+    0x7e480280,             // 0xa8: v_mov_b32 v36, 0
+    0x7e4a0280,             // 0xac: v_mov_b32 v37, 0
+    0x7e4c0280,             // 0xb0: v_mov_b32 v38, 0
+    0x7e4e0280,             // 0xb4: v_mov_b32 v39, 0
+    0x7e5002f2,             // 0xb8: v_mov_b32 v40, 1.0
+    0x7e5202ff, 0x7f800000, // 0xbc: v_mov_b32 v41, 0x7f800000
+    0x7e5402ff, 0x7f800000, // 0xc4: v_mov_b32 v42, 0x7f800000
+    0x7e5602f2,             // 0xcc: v_mov_b32 v43, 1.0
+    0xbeac0380,             // 0xd0: s_mov_b32 s44, 0
+    0xbead0b81,             // 0xd4: s_brev_b32 s45, 1
+    0xbeae03c1,             // 0xd8: s_mov_b32 s46, -1
+    0xbeaf03ff, 0x890003ff, // 0xdc: s_mov_b32 s47, 0x890003ff
+    0xf19c9f01, 0x000b1c20, // 0xe4: image_bvh64_intersect_ray v[28:31], v[32:43], s[44:47]
+    0x7e280210,             // 0xec: v_mov_b32 v20, s16
+    0x7e2a0211,             // 0xf0: v_mov_b32 v21, s17
+    0xdc388010, 0x2c7d0014, // 0xf4: global_load_dwordx4 v[44:47], v[20:21], off offset:16
+    0xbf8c0070,             // 0xfc: s_waitcnt vmcnt(0) lgkmcnt(0)
+    0x7e600212,             // 0x100: v_mov_b32 v48, s18
+    0xe0701000, 0x80021802, // 0x104: buffer_store_dword v24, v2, s[8:11], 0 offen
+    0xe0701100, 0x80021902, // 0x10c: buffer_store_dword v25, v2, s[8:11], 0 offen offset:256
+    0xe0701200, 0x80021a02, // 0x114: buffer_store_dword v26, v2, s[8:11], 0 offen offset:512
+    0xe0701300, 0x80021b02, // 0x11c: buffer_store_dword v27, v2, s[8:11], 0 offen offset:768
+    0xe0701400, 0x80021c02, // 0x124: buffer_store_dword v28, v2, s[8:11], 0 offen offset:1024
+    0xe0701500, 0x80021d02, // 0x12c: buffer_store_dword v29, v2, s[8:11], 0 offen offset:1280
+    0xe0701600, 0x80021e02, // 0x134: buffer_store_dword v30, v2, s[8:11], 0 offen offset:1536
+    0xe0701700, 0x80021f02, // 0x13c: buffer_store_dword v31, v2, s[8:11], 0 offen offset:1792
+    0xe0701800, 0x80023002, // 0x144: buffer_store_dword v48, v2, s[8:11], 0 offen offset:2048
+    0xe0701900, 0x80022c02, // 0x14c: buffer_store_dword v44, v2, s[8:11], 0 offen offset:2304
+    0xe0701a00, 0x80022f02, // 0x154: buffer_store_dword v47, v2, s[8:11], 0 offen offset:2560
+    0xbf810000,             // 0x15c: s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -873,6 +946,18 @@ static u32 lds_signed_expected(u32 r, u32 i) {
     }
 }
 
+// What program O stores in region `r` for lane `i`: what an empty acceleration structure gives.
+static u32 ray_tracing_expected(u32 r, u32 i) {
+    // A triangle: a miss (t = +inf / 1.0, barycentrics 0); a box or anything else: no children.
+    static const u32 k_triangle[4] = {0x7F800000u, 0x3F800000u, 0u, 0u};
+    bool triangle = (i & 7) < 4;
+    if (r < 8) // the 32-bit intersection, then the 64-bit one
+        return triangle ? k_triangle[r % 4] : 0xFFFFFFFFu;
+    if (r < 11) // the root node pointer and the node's dwords: the structure's memory reads 0
+        return 0;
+    return UNWRITTEN;
+}
+
 // What program J stores in region `r` for lane `i`.
 static u32 spill_reuse_expected(u32 r, u32 i) {
     switch (r) {
@@ -962,8 +1047,9 @@ static bool bench_init(GpuBench& b, const char** why) {
         return false;
     }
     // The translated programs' root signature: user data (root constants b0) and the root UAV u0, both
-    // in space 100 (see shader/translate.h).
-    D3D12_ROOT_PARAMETER1 params[2] = {};
+    // in space 100, and the descriptor shadow t0 space 101 (see shader/translate.h), over the upload buffer
+    // (its contents don't matter to the programs that read it).
+    D3D12_ROOT_PARAMETER1 params[3] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.RegisterSpace = 100;
@@ -971,9 +1057,12 @@ static bool bench_init(GpuBench& b, const char** why) {
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[1].Descriptor.ShaderRegister = 0;
     params[1].Descriptor.RegisterSpace = 100;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[2].Descriptor.ShaderRegister = 0;
+    params[2].Descriptor.RegisterSpace = SHADER_DESCRIPTOR_SHADOW_SPACE;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs = {};
     rs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rs.Desc_1_1.NumParameters = 2;
+    rs.Desc_1_1.NumParameters = 3;
     rs.Desc_1_1.pParameters = params;
     ID3DBlob* blob = nullptr;
     if (FAILED(D3D12SerializeVersionedRootSignature(&rs, &blob, nullptr)) ||
@@ -1112,9 +1201,10 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     b.list->CopyResource(b.output, b.upload);
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     b.list->SetComputeRootSignature(b.root);
-    u32 user[4] = {}; // s[0:1]: the root UAV, at offset 0 without a stride
+    u32 user[4] = {}; // s[0:1]: the root UAV, at offset 0 without a stride; s2: the heap's base
     b.list->SetComputeRoot32BitConstants(0, 4, user, 0);
     b.list->SetComputeRootUnorderedAccessView(1, b.output->GetGPUVirtualAddress());
+    b.list->SetComputeRootShaderResourceView(2, b.upload->GetGPUVirtualAddress());
     b.list->Dispatch(1, 1, 1);
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     b.list->CopyResource(b.readback, b.output);
@@ -1364,6 +1454,9 @@ static u32 round_at(const void*, u32 n) {
 }
 static u32 wrap_at(const void*, u32 n) {
     return wrap_expected(n / 64, n % 64);
+}
+static u32 ray_tracing_at(const void*, u32 n) {
+    return ray_tracing_expected(n / 64, n % 64);
 }
 static u32 lds_signed_at(const void*, u32 n) {
     return lds_signed_expected(n / 64, n % 64);
@@ -2427,6 +2520,11 @@ void test_shader_lanes() {
     static const char* const k_spill_lanes[] = {"spill0_5 = ", "spill0_40 = ", nullptr};
     ShaderInfo flow64 = compute_info(64, 0), flow32 = compute_info(32, 0);
     flow32.wave_size = 32;
+    // Program O: the heap's base in s2.
+    ShaderInfo traced = compute_info(64, 0);
+    traced.user_sgprs = 3;
+    traced.resource_heap_sgpr = 2;
+    static const char* const k_empty_structure[] = {"bool tri_ = ", nullptr};
     const Fixed fixed[] = {
         {"program A", k_lanes_program, sizeof(k_lanes_program), compute_info(64, 1024), lanes_at, nullptr},
         {"program B", k_waves_program, sizeof(k_waves_program), compute_info(100, 0), waves_at, nullptr},
@@ -2445,6 +2543,8 @@ void test_shader_lanes() {
         {"program M", k_wrap_program, sizeof(k_wrap_program), compute_info(64, 0), wrap_at, nullptr, true},
         {"program N", k_lds_signed_program, sizeof(k_lds_signed_program), compute_info(64, 1024),
          lds_signed_at, nullptr},
+        {"program O", k_ray_tracing_program, sizeof(k_ray_tracing_program), traced, ray_tracing_at,
+         k_empty_structure},
     };
     for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
         const Fixed& f = fixed[i];

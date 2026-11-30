@@ -250,9 +250,11 @@ static const u32 k_signed_lds_atomic[] = {
     END,
 };
 
-// Refused as the HLSL refuses it, for the same reason: ray tracing.
+// Ray tracing through a structure no descriptor names (the descriptor is in no register written): refused
+// as the HLSL refuses it, for the same reason.
 static const u32 k_ray_tracing[] = {
-    0xf1989f01, 0x00000408, // image_bvh_intersect_ray v[4:7], v[8:18], s[0:3]
+    0xf1989f01,
+    0x00000408, // image_bvh_intersect_ray v[4:7], v[8:18], s[0:3]
     END,
 };
 
@@ -273,33 +275,31 @@ static const u32 k_guarded_root_load[] = {
 
 // ds_bpermute_b32: a lane read whose half (two lanes per thread) depends on the address.
 static const u32 k_bpermute[] = {
-    LANE_ADDRESS,
-    0xdacc0004, 0x04000001, // ds_bpermute_b32 v4, v1, v0 offset:4
-    STORE_V4,   END,
+    LANE_ADDRESS, 0xdacc0004, 0x04000001, // ds_bpermute_b32 v4, v1, v0 offset:4
+    STORE_V4,     END,
 };
 
 // ds_append under the starting EXEC (all 64 lanes): the count and the first lane fold, one atomic add of
 // 64 at dword (0 + 8) / 4 by lane 0; ds_consume subtracts.
 static const u32 k_append[] = {
-    M0_ZERO,
-    0xd8f80008, 0x04000000, // ds_append v4 offset:8
-    STORE_V4,   END,
+    M0_ZERO,  0xd8f80008, 0x04000000, // ds_append v4 offset:8
+    STORE_V4, END,
 };
 static const u32 k_consume[] = {
-    M0_ZERO,
-    0xd8f40000, 0x04000000, // ds_consume v4
-    STORE_V4,   END,
+    M0_ZERO,  0xd8f40000, 0x04000000, // ds_consume v4
+    STORE_V4, END,
 };
 
 // Not translated (as in the HLSL front end): ds_swizzle_b32, and the counters in GDS.
 static const u32 k_swizzle[] = {
-    0xd8d4041f, 0x04000000, // ds_swizzle_b32 v4, v0 offset:swizzle(SWAP,1)
-    STORE_V4,   END,
+    0xd8d4041f,
+    0x04000000, // ds_swizzle_b32 v4, v0 offset:swizzle(SWAP,1)
+    STORE_V4,
+    END,
 };
 static const u32 k_gds_append[] = {
-    M0_ZERO,
-    0xd8fa0000, 0x04000000, // ds_append v4 gds
-    STORE_V4,   END,
+    M0_ZERO,  0xd8fa0000, 0x04000000, // ds_append v4 gds
+    STORE_V4, END,
 };
 
 // Two DPP reads of the same register with the same pattern, without FI: the source lanes' EXEC test is
@@ -315,13 +315,15 @@ static const u32 k_dpp_twice[] = {
 static const u32 k_count_exec[] = {
     0xbe84107e, // s_bcnt1_i32_b64 s4, exec
     0x7e080204, // v_mov_b32_e32 v4, s4
-    STORE_V4,   END,
+    STORE_V4,
+    END,
 };
 
 // A product with a zero factor: fast math folds it to 0, precise math keeps it (-0 for a negative v0).
 static const u32 k_mul_zero[] = {
     0x10080080, // v_mul_f32_e32 v4, 0, v0
-    STORE_V4,   END,
+    STORE_V4,
+    END,
 };
 
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
@@ -436,7 +438,7 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     // What the HLSL refuses fails here with the same reason.
     CHECK(!translate_with(ir, k_ray_tracing, sizeof(k_ray_tracing), wave32, false, &desc, &out, &dump));
     CHECK(!shader_translate(k_ray_tracing, sizeof(k_ray_tracing), wave32, {32, 32}, &hlsl));
-    CHECK(strcmp(out.error, hlsl.error) == 0 && strstr(out.error, "ray tracing") != nullptr);
+    CHECK(strcmp(out.error, hlsl.error) == 0 && strstr(out.error, "cannot trace to a descriptor") != nullptr);
     hlsl.hlsl.release();
 }
 
