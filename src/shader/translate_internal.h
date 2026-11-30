@@ -33,6 +33,7 @@ enum TagKind : u16 {
     TAG_VB_DESC,   // a vertex buffer descriptor dword; payload: slot
     TAG_PC,        // code-relative constant data offset (s_getpc_b64 + offset)
     TAG_CUBE_FACE, // a v_cubeid face (VGPR); payload 1 once a cube index is folded in (index * 8 + face)
+    TAG_BVH,       // computed from resource descriptors (ray tracing programs); payload: see below
 };
 
 // TAG_HEAP payload bits:
@@ -69,6 +70,35 @@ inline u32 heap_parameter(Tag t) {
 }
 inline bool heap_loaded(Tag t) {
     return tag_kind(t) == TAG_HEAP && (tag_payload(t) & HEAP_LOADED);
+}
+
+// Ray tracing programs (Translator::ray_tracing) walk acceleration structures themselves: they take the
+// structure's address from its descriptor (the base address bits, shifted and masked), read its header and
+// nodes at addresses computed from it, and hand node addresses to image_bvh*_intersect_ray. Values the
+// program computes from resource descriptors' dwords with address arithmetic carry TAG_BVH, which names
+// the descriptors: a bit each (see bvh_descriptor_bit), in the payload. So do values computed from those,
+// and data loaded from addresses that carry it. Only intersections tell which descriptors are acceleration
+// structures (see find_acceleration_structures); to everything else the tag is a plain value, as TAG_NONE
+// is, and it takes the back seat in arithmetic with other tags (see carried).
+//
+// The tag says the value is computed from the descriptors on some path: where paths join, the
+// descriptors add up (see merged_tag). Programs reuse registers for the structures of different
+// descriptors (one traversal after another, in a loop over bounces).
+#define BVH_MAX_DESCRIPTORS   11
+#define BVH_OTHER_DESCRIPTORS (1u << BVH_MAX_DESCRIPTORS) // past the first BVH_MAX_DESCRIPTORS
+#define BVH_SLOT_UNKNOWN      0x3F
+
+inline u32 bvh_descriptors(Tag t) {
+    return tag_payload(t);
+}
+
+// The tag of a value that is `a` or `b`, one of them TAG_BVH, neither a loaded descriptor dword.
+inline Tag bvh_union(Tag a, Tag b) {
+    if (tag_kind(a) != TAG_BVH)
+        return b;
+    if (tag_kind(b) != TAG_BVH)
+        return a;
+    return make_tag(TAG_BVH, bvh_descriptors(a) | bvh_descriptors(b));
 }
 
 #define SHADER_MAX_SPILL_VGPRS 16
@@ -262,6 +292,16 @@ struct Translator {
     // more than fit, the rest count as unknown.
     SlotUse slot_uses[SHADER_MAX_SLOT_USES];
     u32 slot_use_count;
+    // Ray tracing (the program has image_bvh*_intersect_ray, see TAG_BVH). The descriptors TAG_BVH names,
+    // in the order the analysis meets them (their root parameter << 6 | their slot in the table), which it
+    // adds to as it goes: the order only decides which descriptors are BVH_OTHER_DESCRIPTORS. Then the
+    // descriptors whose structures the intersections go through (find_acceleration_structures), by
+    // their TAG_BVH bits. Translated code runs them against an empty structure: memory read through them
+    // reads 0, every intersection misses.
+    bool ray_tracing;
+    mutable u16 bvh_descriptor[BVH_MAX_DESCRIPTORS];
+    mutable u32 bvh_descriptor_count;
+    u32 bvh_structures;
 
     // Vector writes that may write every lane (see translate_lanes.cpp): per instruction, and for the
     // instruction being emitted. keep_exec_guards turns the analysis off; lane_check_failed: emission
@@ -311,6 +351,28 @@ const char* vgpr_data(Translator& t, u32 reg);
 // Records which descriptors at known places the program writes or samples through (SLOT_* flags), which
 // decides the desktop view of accesses through them. translate_memory.cpp
 void find_slot_uses(Translator& t);
+// The descriptors (TAG_BVH bits) an intersection's acceleration structure address is computed from, 0 if
+// none. translate.cpp
+u32 intersection_descriptors(const TagState& s, const RdnaInst& in);
+// Ray tracing programs: the descriptors whose acceleration structures the intersections go through
+// (t.bvh_structures), from the TAG_BVH of each intersection's structure address. Fails translation for
+// an intersection whose address the translator can't trace to descriptors. translate_memory.cpp
+bool find_acceleration_structures(Translator& t);
+// Whether an address (its low and high dwords' tags) is computed from the descriptor of an acceleration
+// structure the program's intersections go through: memory an empty structure has nothing in, which reads
+// 0.
+bool bvh_address(const Translator& t, Tag lo, Tag hi);
+// An intersection with an empty acceleration structure: the node it tests holds nothing, whatever the
+// node. The node pointer's low three bits are its type. Triangle nodes (0-3) report a miss as the hardware
+// does: a distance t_num / t_denom of +inf / 1.0, past any ray's extent, and barycentrics of 0. Box nodes
+// (4, 5) report no children, and so do the types the hardware doesn't test (6 instance, 7 procedural):
+// four invalid node pointers (all bits set), which traversal takes as nothing to visit.
+#define BVH_NODE_TYPE_MASK 7u
+#define BVH_FIRST_BOX_NODE 4u
+#define BVH_INVALID_NODE   0xFFFFFFFFu
+extern const u32 k_bvh_triangle_miss[4];
+// Intersections write four dwords (the hardware has no other form); fails translation for anything else.
+bool check_intersection_form(Translator& t, const RdnaInst& in);
 // A v_readlane/v_writelane lane operand known at translation time (a literal or inline integer), in the
 // wave's lane range.
 bool constant_lane(const Translator& t, const RdnaOperand& o, u32* lane);

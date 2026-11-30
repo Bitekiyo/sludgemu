@@ -338,8 +338,13 @@ static Tag vector_tag(const Translator& t, Tag tag) {
 
 // Address-like results keep their source's tag (heap offsets, root buffer high dwords). A loaded
 // descriptor dword is read as its value (register_data), so arithmetic on one gives a plain value: a
-// descriptor rebuilt from such values is no longer the slot's (see descriptor_origin).
+// descriptor rebuilt from such values is no longer the slot's (see descriptor_origin). A value computed
+// from a descriptor (TAG_BVH) counts as a plain value next to any other tag.
 static Tag carried(Tag a, Tag b) {
+    if (tag_kind(a) == TAG_BVH && b != TAG_NONE && tag_kind(b) != TAG_BVH)
+        a = TAG_NONE;
+    if (tag_kind(b) == TAG_BVH && a != TAG_NONE && tag_kind(a) != TAG_BVH)
+        b = TAG_NONE;
     Tag r = TAG_NONE;
     if (a != TAG_NONE && b == TAG_NONE)
         r = a;
@@ -595,18 +600,25 @@ static bool same_table(Tag a, Tag b) {
 // that path, as before the shadow: compilers leave such dwords in registers on paths where they are
 // dead, and liveness over the block graph can't tell (exec-masked skips of a loop's body join with
 // stale registers).
+//
+// A value computed from descriptors (TAG_BVH) is one on any path: it stays one where it joins anything but
+// a descriptor dword kept as an address, with the descriptors of both paths.
 static Tag merged_tag(Tag a, Tag b, bool converting = false) {
     if (a == b)
         return a;
     bool la = heap_loaded(a), lb = heap_loaded(b);
     if (!la && !lb) {
+        if (tag_kind(a) == TAG_BVH || tag_kind(b) == TAG_BVH)
+            return bvh_union(a, b);
         bool tables = tag_kind(a) == TAG_HEAP && tag_kind(b) == TAG_HEAP;
         if (tables && ((tag_payload(a) ^ tag_payload(b)) & 1) == 0)
             return make_tag(TAG_HEAP, (tag_payload(a) & 1) | HEAP_NO_TABLE << 1);
         return TAG_NONE;
     }
-    if (converting && la != lb)
-        return TAG_NONE;
+    if (converting && la != lb) {
+        Tag value = la ? b : a;
+        return tag_kind(value) == TAG_BVH ? value : TAG_NONE;
+    }
     u32 pa = la ? tag_payload(a) : 0, pb = lb ? tag_payload(b) : 0;
     u32 parameter = la ? heap_parameter(a) : heap_parameter(b);
     if (la && lb && !same_table(a, b))
@@ -719,6 +731,202 @@ static bool result_neutral(const TagState& s, const RdnaInst& in, u32 part) {
     return true;
 }
 
+// Ray tracing programs: the TAG_BVH bit of the descriptor `descriptor` (its root parameter << 6 | its slot),
+// given the next free one when the analysis meets it first.
+static u32 bvh_descriptor_bit(const Translator& t, u32 descriptor) {
+    for (u32 i = 0; i < t.bvh_descriptor_count; i++)
+        if (t.bvh_descriptor[i] == descriptor)
+            return 1u << i;
+    if (t.bvh_descriptor_count == BVH_MAX_DESCRIPTORS)
+        return BVH_OTHER_DESCRIPTORS;
+    t.bvh_descriptor[t.bvh_descriptor_count] = (u16)descriptor;
+    return 1u << t.bvh_descriptor_count++;
+}
+
+// Ray tracing programs: the descriptors (TAG_BVH bits) operand `o`'s dword `part` is computed from: a
+// TAG_BVH value's, or a loaded resource descriptor dword's own descriptor (read as a value by what
+// computes with it). 0 for none.
+static u32 operand_bvh_descriptors(const Translator& t, const TagState& s, const RdnaOperand& o, u32 part) {
+    Tag tag = tag_of(s, o, part);
+    if (tag_kind(tag) == TAG_BVH)
+        return bvh_descriptors(tag);
+    if (!heap_loaded(tag) || (tag_payload(tag) & (1 | HEAP_MODIFIED)) != HEAP_RESOURCES)
+        return 0;
+    u32 slot = descriptor_of(s, o, part);
+    return bvh_descriptor_bit(t,
+                              heap_parameter(tag) << 6 | (slot < BVH_SLOT_UNKNOWN ? slot : BVH_SLOT_UNKNOWN));
+}
+
+// Integer arithmetic that forms addresses from others: offsets added, bits masked, shifted or merged,
+// selections, scaled indices. Float math, conversions and the like make other values.
+static bool forms_addresses(RdnaOp op) {
+    switch (op) {
+    case OP_S_ADD_U32:
+    case OP_S_ADD_I32:
+    case OP_S_ADDC_U32:
+    case OP_S_SUB_U32:
+    case OP_S_SUB_I32:
+    case OP_S_SUBB_U32:
+    case OP_S_ADDK_I32:
+    case OP_S_MULK_I32:
+    case OP_S_MUL_I32:
+    case OP_S_AND_B32:
+    case OP_S_AND_B64:
+    case OP_S_OR_B32:
+    case OP_S_OR_B64:
+    case OP_S_XOR_B32:
+    case OP_S_XOR_B64:
+    case OP_S_ANDN2_B32:
+    case OP_S_ANDN2_B64:
+    case OP_S_NOT_B32:
+    case OP_S_LSHL_B32:
+    case OP_S_LSHL_B64:
+    case OP_S_LSHR_B32:
+    case OP_S_LSHR_B64:
+    case OP_S_ASHR_I32:
+    case OP_S_ASHR_I64:
+    case OP_S_BFE_U32:
+    case OP_S_BFE_I32:
+    case OP_S_BFE_U64:
+    case OP_S_BFE_I64:
+    case OP_S_LSHL1_ADD_U32:
+    case OP_S_LSHL2_ADD_U32:
+    case OP_S_LSHL3_ADD_U32:
+    case OP_S_LSHL4_ADD_U32:
+    case OP_S_PACK_LL_B32_B16:
+    case OP_S_PACK_LH_B32_B16:
+    case OP_S_PACK_HH_B32_B16:
+    case OP_S_CSELECT_B32:
+    case OP_S_CSELECT_B64:
+    case OP_S_MIN_I32:
+    case OP_S_MIN_U32:
+    case OP_S_MAX_I32:
+    case OP_S_MAX_U32:
+    case OP_V_ADD_NC_U32:
+    case OP_V_SUB_NC_U32:
+    case OP_V_SUBREV_NC_U32:
+    case OP_V_ADD_CO_U32:
+    case OP_V_SUB_CO_U32:
+    case OP_V_SUBREV_CO_U32:
+    case OP_V_ADD_CO_CI_U32:
+    case OP_V_SUB_CO_CI_U32:
+    case OP_V_SUBREV_CO_CI_U32:
+    case OP_V_ADD3_U32:
+    case OP_V_LSHL_ADD_U32:
+    case OP_V_ADD_LSHL_U32:
+    case OP_V_XAD_U32:
+    case OP_V_AND_B32:
+    case OP_V_OR_B32:
+    case OP_V_XOR_B32:
+    case OP_V_NOT_B32:
+    case OP_V_OR3_B32:
+    case OP_V_AND_OR_B32:
+    case OP_V_LSHL_OR_B32:
+    case OP_V_LSHLREV_B32:
+    case OP_V_LSHRREV_B32:
+    case OP_V_ASHRREV_I32:
+    case OP_V_LSHLREV_B64:
+    case OP_V_LSHRREV_B64:
+    case OP_V_ASHRREV_I64:
+    case OP_V_BFE_U32:
+    case OP_V_BFE_I32:
+    case OP_V_BFI_B32:
+    case OP_V_ALIGNBIT_B32:
+    case OP_V_CNDMASK_B32:
+    case OP_V_MIN_U32:
+    case OP_V_MAX_U32:
+    case OP_V_MIN_I32:
+    case OP_V_MAX_I32:
+    case OP_V_MIN3_U32:
+    case OP_V_MAX3_U32:
+    case OP_V_MED3_U32:
+    case OP_V_MUL_LO_U32:
+    case OP_V_MUL_U32_U24:
+    case OP_V_MUL_I32_I24:
+    case OP_V_MAD_U32_U24:
+    case OP_V_MAD_I32_I24:
+    case OP_V_MAD_U64_U32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// An intersection names its acceleration structure by address: 32-bit ones by the base in their
+// descriptor (the structure's address shifted right by 8 in dword 0, its top bits in dword 1), 64-bit ones
+// by the node address they take whole (the structure's address plus the node's offset; their descriptor's
+// base is 0). The descriptors (TAG_BVH bits) that address is computed from, 0 if none.
+u32 intersection_descriptors(const TagState& s, const RdnaInst& in) {
+    Tag tags[2];
+    if (in.op == OP_IMAGE_BVH64_INTERSECT_RAY) {
+        tags[0] = s.vgpr[in.src[0].reg & 255];
+        tags[1] = s.vgpr[(in.src[0].reg + 1) & 255];
+    } else {
+        tags[0] = s.sgpr[in.src[1].reg & 127];
+        tags[1] = s.sgpr[(in.src[1].reg + 1) & 127];
+    }
+    u32 descriptors = 0;
+    for (u32 i = 0; i < 2; i++)
+        if (tag_kind(tags[i]) == TAG_BVH)
+            descriptors |= bvh_descriptors(tags[i]);
+    return descriptors;
+}
+
+// Ray tracing programs: the descriptors (TAG_BVH bits) an instruction's results are computed from. Address
+// arithmetic (forms_addresses): its sources'. Loads: their address's, so that data loaded from an
+// acceleration structure (child pointers, the bottom level structures' addresses in instance nodes) is of
+// the structure too; buffers and other memory are not. Intersections: their structure's (the node pointers
+// they return).
+static u32 results_bvh_descriptors(const Translator& t, const TagState& s, const RdnaInst& in) {
+    u32 first = 0, count = in.num_src;
+    switch (in.enc) {
+    case ENC_SMEM:
+        if (in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16)
+            return 0; // through a buffer's view
+        count = 1;    // the address (soffset is an offset into the memory there)
+        break;
+    case ENC_GLOBAL:
+        first = in.src[2].kind == OPND_SGPR ? 2 : 0; // the 64-bit base: saddr, else the address VGPRs
+        count = 1;
+        break;
+    case ENC_MIMG:
+        if (in.op != OP_IMAGE_BVH_INTERSECT_RAY && in.op != OP_IMAGE_BVH64_INTERSECT_RAY)
+            return 0;
+        return intersection_descriptors(s, in);
+    default:
+        if (!forms_addresses(in.op))
+            return 0;
+        break;
+    }
+    u32 descriptors = 0;
+    for (u32 i = first; i < first + count && i < in.num_src; i++) {
+        const RdnaOperand& o = in.src[i];
+        for (u32 k = 0; k < (o.count ? o.count : 1u) && k < 16; k++)
+            descriptors |= operand_bvh_descriptors(t, s, o, k);
+    }
+    return descriptors;
+}
+
+// Ray tracing programs: results computed from the descriptors `descriptors` (TAG_BVH bits) get TAG_BVH,
+// and so do vector registers that keep values computed from the descriptors `kept` (by destination and
+// register) in some lanes, where nothing else is known about them (lane masks aren't values).
+static void bvh_results(TagState& s, const RdnaInst& in, u32 descriptors, const u32 (*kept)[16]) {
+    for (u32 d = 0; d < 2; d++) {
+        const RdnaOperand& o = in.dst[d];
+        if (writes_lane_mask(in, d) || is_exec(o))
+            continue;
+        bool scalar = o.kind == OPND_SGPR || (o.kind == OPND_SPECIAL && o.reg < 128 && o.reg != SRC_NULL);
+        if (!scalar && o.kind != OPND_VGPR)
+            continue;
+        for (u32 k = 0; k < (o.count ? o.count : 1u) && k < 16; k++) {
+            Tag& tag = scalar ? s.sgpr[(o.reg + k) & 127] : s.vgpr[(o.reg + k) & 255];
+            u32 bits = descriptors | (scalar ? 0 : kept[d][k]);
+            if (bits && (tag == TAG_NONE || tag_kind(tag) == TAG_BVH))
+                tag = bvh_union(tag, make_tag(TAG_BVH, bits));
+        }
+    }
+}
+
 void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 inst_idx) {
     // A three-XOR swap moves tags and constants as a whole; folding its steps one by one would undo it.
     bool swap = inst_idx != ~0u && t.xor_swap_role && t.xor_swap_role[inst_idx] != 0;
@@ -726,7 +934,24 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
     bool fold = !swap && fold_scalar(s, in, &folded);
     bool neutral[2] = {t.exact && !swap && result_neutral(s, in, 0),
                        t.exact && !swap && result_neutral(s, in, 1)};
-    transfer(t, s, in, inst_idx);
+    if (!t.ray_tracing) {
+        transfer(t, s, in, inst_idx);
+    } else {
+        // Vector registers written under a partial EXEC keep their values in the other lanes: values
+        // computed from descriptors stay so (with what the write adds).
+        u32 bvh = !copies_tags(t, s, in, inst_idx) ? results_bvh_descriptors(t, s, in) : 0;
+        bool partial = !s.exec_full || in.op == OP_V_WRITELANE_B32;
+        u32 kept[2][16] = {};
+        for (u32 d = 0; d < 2 && partial; d++) {
+            const RdnaOperand& o = in.dst[d];
+            for (u32 k = 0; o.kind == OPND_VGPR && k < (o.count ? o.count : 1u) && k < 16; k++) {
+                Tag old = s.vgpr[(o.reg + k) & 255];
+                kept[d][k] = tag_kind(old) == TAG_BVH ? bvh_descriptors(old) : 0;
+            }
+        }
+        transfer(t, s, in, inst_idx);
+        bvh_results(s, in, bvh, kept);
+    }
     if (fold)
         set_constant(s, in.dst[0], 0, folded);
     // Exact lanes: EXEC is a mask whatever was written to it (data is converted on the way in), and
@@ -1727,6 +1952,8 @@ static const char* tag_text(Tag tag) {
         return "vertex buffers";
     case TAG_PC:
         return "a code address";
+    case TAG_BVH:
+        return "a value computed from a descriptor";
     default:
         return "a value";
     }
@@ -1871,12 +2098,12 @@ static bool choose_lanes(Translator& t) {
     return true;
 }
 
-// Ray tracing programs: no translation yet (see the refusal in translate_prepare).
-static s32 find_bvh_intersection(const Program& p) {
+// Ray tracing programs: those with an intersection (see TAG_BVH).
+static bool has_bvh_intersection(const Program& p) {
     for (u32 i = 0; i < p.count; i++)
         if (p.insts[i].op == OP_IMAGE_BVH_INTERSECT_RAY || p.insts[i].op == OP_IMAGE_BVH64_INTERSECT_RAY)
-            return (s32)i;
-    return -1;
+            return true;
+    return false;
 }
 
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
@@ -1889,22 +2116,20 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.keep_exec_guards = keep_exec_guards;
     bool ok = decode_program(code, size, t.program, out->error, sizeof(out->error)) &&
               build_blocks(t.program, out->error, sizeof(out->error));
-    // Ray tracing programs walk the acceleration structure's console memory themselves: they read its
-    // header from the address in its descriptor and feed node addresses to image_bvh*_intersect_ray. Neither
-    // has a desktop counterpart, so the program is refused as a whole here, for that reason, rather than
-    // at the first header read (an address no view holds) or wherever emission stops first.
-    s32 bvh = ok ? find_bvh_intersection(t.program) : -1;
-    if (bvh >= 0) {
-        snprintf(out->error, sizeof(out->error), "ray tracing (%s at 0x%x) is not translated yet",
-                 rdna_op_name(t.program.insts[bvh].op), t.program.insts[bvh].offset);
-        ok = false;
-    }
+    // Ray tracing programs walk the acceleration structure's console memory themselves (see TAG_BVH), which
+    // no desktop structure has the layout of. Until they are lifted onto desktop ray queries, they run
+    // against an empty structure: whatever node they ask about holds nothing, and every ray misses.
+    t.ray_tracing = ok && has_bvh_intersection(t.program);
     if (ok) {
         detect_wave_size(t);
         ok = choose_lanes(t) && analyze_tags(t);
     }
     if (ok)
         find_slot_uses(t);
+    if (ok && t.ray_tracing) {
+        ok = find_acceleration_structures(t);
+        out->empty_acceleration_structure = ok;
+    }
     return ok;
 }
 

@@ -627,6 +627,12 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             return true;
         }
     }
+    // Nothing else holds the address: an acceleration structure's memory, if computed from its descriptor.
+    if (!buffer && bvh_address(t, lo, hi)) {
+        for (u32 i = 0; i < dwords; i++)
+            ti_write_sgpr(x, in.dst[0], i, x.k(0)); // an empty acceleration structure (its header, its nodes)
+        return true;
+    }
     char why[96];
     describe_tag_loss(t, false, base, why, sizeof(why));
     translator_fail(t, "%s at 0x%x from an address the translator cannot place%s", rdna_op_name(in.op),
@@ -1541,16 +1547,30 @@ static bool emit_image_pass(IrTranslator& x, const RdnaInst& in, const ImageAcce
     return true;
 }
 
+// An intersection with an empty acceleration structure (see k_bvh_triangle_miss): a miss for a triangle
+// node, no children for any other.
+static bool emit_empty_intersection(IrTranslator& x, const RdnaInst& in) {
+    if (!check_intersection_form(x.t, in))
+        return false;
+    // The node pointer first: the results may overwrite it.
+    IrVal type = x.band(ti_vgpr_data(x, in.src[0].reg), x.k(BVH_NODE_TYPE_MASK));
+    IrVal triangle = x.icmp(IR_ICMP_ULT, type, x.k(BVH_FIRST_BOX_NODE));
+    IrVal results[4];
+    for (u32 i = 0; i < 4; i++)
+        results[i] = x.sel(triangle, x.k(k_bvh_triangle_miss[i]), x.k(BVH_INVALID_NODE));
+    for (u32 i = 0; i < 4; i++)
+        ti_write_vgpr(x, in, in.dst[0].reg + i, results[i]);
+    return true;
+}
+
 static bool emit_image(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     const RdnaMemory& m = in.mem;
     ImageAccess a = {};
     a.form = image_form(in.op);
     const ImageForm& form = a.form;
-    if (in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY) {
-        translator_fail(t, "unsupported %s", rdna_op_name(in.op));
-        return false;
-    }
+    if (in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY)
+        return emit_empty_intersection(x, in);
     if (m.tfe || m.lwe) {
         translator_fail(t, "%s with residency feedback at 0x%x", rdna_op_name(in.op), in.offset);
         return false;
@@ -1931,6 +1951,17 @@ static bool emit_heap_global_load(IrTranslator& x, const RdnaInst& in, IrVal add
     return true;
 }
 
+// A global access at an acceleration structure's address (bvh_address): its memory is empty, loads read 0.
+static bool emit_bvh_global(IrTranslator& x, const RdnaInst& in) {
+    if (!(in.op >= OP_GLOBAL_LOAD_UBYTE && in.op <= OP_GLOBAL_LOAD_DWORDX3)) {
+        translator_fail(x.t, "%s at 0x%x into an acceleration structure", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    for (u32 i = 0; i < in.dst[0].count; i++)
+        ti_write_vgpr(x, in, in.dst[0].reg + i, x.k(0));
+    return true;
+}
+
 static bool emit_global(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     const RdnaOperand& saddr = in.src[2];
@@ -1957,6 +1988,14 @@ static bool emit_global(IrTranslator& x, const RdnaInst& in) {
         }
     }
     if (parameter == ~0u) {
+        // Nothing else holds the address: an acceleration structure's memory, if computed from its
+        // descriptor.
+        bool vector = saddr.kind != OPND_SGPR;
+        u32 reg = vector ? in.src[0].reg : saddr.reg;
+        Tag lo = vector ? t.tags.vgpr[reg & 255] : sgpr_tag(t, reg);
+        Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
+        if (bvh_address(t, lo, hi))
+            return emit_bvh_global(x, in);
         char why[96];
         if (saddr.kind == OPND_SGPR)
             describe_tag_loss(t, false, saddr.reg, why, sizeof(why));
