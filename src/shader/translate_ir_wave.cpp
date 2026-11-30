@@ -130,7 +130,14 @@ bool ti_emit_wave_ds(IrTranslator& x, const RdnaInst& in) {
     u32 offset = (u32)in.mem.offset | ((u32)in.mem.offset1 << 8);
     switch (in.op) {
     case OP_DS_BPERMUTE_B32:
-        return emit_bpermute(x, in, offset); // exact lanes: the IR front end only takes compute programs
+        if (t.exact)
+            return emit_bpermute(x, in, offset);
+        // Without exact lanes: data0 of the desktop lane the address names (in bytes), whatever its EXEC.
+        ti_write_vgpr(x, in, in.dst[0].reg,
+                      ti_read_lane(x, ti_vgpr(x, in.src[1].reg),
+                                   x.band(x.lshri(x.add(ti_vgpr(x, in.src[0].reg), x.k(offset)), 2u),
+                                          x.k(t.wave32 ? 31u : 63u))));
+        return true;
     case OP_DS_APPEND:
     case OP_DS_CONSUME:
         if (x.lds == ~0u) { // program_uses_lds counts every DS instruction but ds_bpermute_b32
