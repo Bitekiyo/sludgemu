@@ -14,6 +14,7 @@ add_executable(sludgemu_tests
     shader_graphics_test.cpp
     shader_cache_test.cpp
     shader_schedule_test.cpp
+    pipeline_book_test.cpp
     submission_test.cpp
     command_args_test.cpp
     shared_tiles_test.cpp
@@ -31,6 +32,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_schedule.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_book.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/reuse_order.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/ring_space.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/queue_backlog.cpp
