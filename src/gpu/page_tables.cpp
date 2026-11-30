@@ -976,6 +976,11 @@ static void flush_locked() {
     CopyList& l = g_pt.lists[g_pt.next_list];
     bool recording = begin_list(l);
     bool copied = recording && record_units(l.list);
+    // The directory takes a second region of the staging ring. Growing the ring for it retires the buffer
+    // the units' copies read, so the list holds that buffer until it is submitted.
+    ID3D12Resource* units_staging = copied ? g_pt.staging.buffer : nullptr;
+    if (units_staging)
+        units_staging->AddRef();
     copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
     if (recording)
         l.list->Close();
@@ -993,6 +998,8 @@ static void flush_locked() {
     apply_maps();
     ID3D12CommandList* lists[] = {l.list};
     u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, copied ? 1 : 0, lists); // after the mappings
+    if (units_staging)
+        gpu_retire(units_staging); // released once the GPU is done with the list
     if (copied) {
         l.submission = number;
         gpu_ring_submitted(&g_pt.staging, number);
