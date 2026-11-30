@@ -1243,7 +1243,7 @@ static bool run_program(GpuBench& b, const char* name, const u32* code, u32 size
         g_tally.ran++;
         dxil_ok = check_output(name, "DXIL", out[1], expected, context, report);
         u32 differ = 0, first = 0;
-        for (u32 n = 0; n < OUTPUT_BYTES / 4; n++)
+        for (u32 n = 0; hlsl_ran && n < OUTPUT_BYTES / 4; n++) // out[0] is stale if HLSL did not run
             if (!same_dword(options, n, out[0][n], out[1][n]) && differ++ == 0)
                 first = n;
         if (differ && report)
@@ -1807,8 +1807,10 @@ static void make_masking(MaskingProgram& m, bool wave64) {
 // VOP3 with modifiers and three sources, VOPC into VCC or an SGPR pair, SOP1, SOP2, SOPC), with sources
 // from the lanes (values differ per lane), from constants (which both paths fold), from uniform values
 // that aren't constants (lane reads), inline constants and literals; carries and masks through VCC, SCC
-// and SGPR pairs. Floats stay away from NaN and denormals (their bits may differ legitimately): the float
-// registers start from small whole numbers and take only exact operations or conversions from integers.
+// and SGPR pairs. Floats mostly stay away from NaN and denormals (their bits may differ legitimately): the
+// float registers start from small whole numbers or halves and take additions, products, roundings and
+// conversions from integers (which round alike on both paths in precise mode), never divisions or
+// transcendentals; long chains of products can still reach infinity.
 // At the end every register is stored: v4-v13 (integers) in regions 0-9, v14-v17 (floats) in 10-13,
 // the scalars, SCC and the masks in lanes of region 14, VCC per lane in region 15.
 #define ALU_PROGRAMS    150 // of each wave size
