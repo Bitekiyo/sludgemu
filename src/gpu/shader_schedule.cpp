@@ -133,6 +133,20 @@ bool shader_job_heap_pop(ShaderJobHeap* heap, ShaderJob* job) {
     return true;
 }
 
+// --- slow jobs ---------------------------------------------------------------------------------------
+
+u32 shader_slow_slots(u32 threads) {
+    return threads / 4 ? threads / 4 : 1;
+}
+
+ShaderLane shader_background_lane(u64 normal_top, u64 slow_top, u32 slow_running, u32 slow_slots) {
+    bool normal = normal_top != ~0ull;
+    bool slow = slow_top != ~0ull && slow_running < slow_slots;
+    if (slow && (!normal || slow_top < normal_top))
+        return LANE_SLOW;
+    return normal ? LANE_NORMAL : LANE_NONE;
+}
+
 // --- picking ------------------------------------------------------------------------------------------
 
 ShaderPick shader_pick(const ShaderQueueState& s) {

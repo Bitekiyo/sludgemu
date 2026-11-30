@@ -108,10 +108,15 @@ const D3D12_SHADER_BYTECODE* shader_rect_list_gs(u32 param_mask);
 
 // Runs `job(context)` on a worker thread: urgent jobs (something waits for them) first, at full speed;
 // background jobs in the order of `cost` (as programs are: their code size, plus
-// SHADER_GRAPHICS_COST_CLASS for jobs only draws need; 0 for quick ones, which go first). False (logged)
-// if the queue is full; the job won't run.
+// SHADER_GRAPHICS_COST_CLASS for jobs only draws need; 0 for quick ones, which go first), with
+// SHADER_COST_SLOW for jobs known to take a second or more (gpu/shader_schedule.h). False (logged) if
+// the queue is full; the job won't run.
 bool gpu_job_queue(void (*job)(void* context), void* context);
 bool gpu_job_queue_background(void (*job)(void* context), void* context, u64 cost = 0);
+
+// What the workers may use (after shader_programs_init).
+struct ShaderSchedule;
+ShaderSchedule shader_programs_schedule();
 
 // The job the calling worker runs (nonzero), or 0 for threads outside the pool.
 u32 gpu_job_worker();

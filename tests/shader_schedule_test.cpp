@@ -249,6 +249,32 @@ static void test_pick() {
     s.background_running = 0;
 }
 
+// Slow jobs (desktop pipelines the driver took a second or more over before): a quarter of the threads at
+// most, at least one, and otherwise in cost order with the rest.
+static void test_slow_lane() {
+    CHECK(shader_slow_slots(1) == 1);
+    CHECK(shader_slow_slots(4) == 1);
+    CHECK(shader_slow_slots(7) == 1);
+    CHECK(shader_slow_slots(8) == 2);
+    CHECK(shader_slow_slots(14) == 3);
+    CHECK(shader_slow_slots(16) == 4);
+    const u64 none = ~0ull;
+    CHECK(shader_background_lane(none, none, 0, 2) == LANE_NONE);
+    // The cheaper job first, whichever queue it is in; equal costs to the normal queue.
+    CHECK(shader_background_lane(100, 50, 0, 2) == LANE_SLOW);
+    CHECK(shader_background_lane(50, 100, 0, 2) == LANE_NORMAL);
+    CHECK(shader_background_lane(50, 50, 0, 2) == LANE_NORMAL);
+    CHECK(shader_background_lane(none, 100, 1, 2) == LANE_SLOW);
+    // Slots taken: the normal queue goes on, slow jobs wait however cheap.
+    CHECK(shader_background_lane(100, 50, 2, 2) == LANE_NORMAL);
+    CHECK(shader_background_lane(none, 50, 2, 2) == LANE_NONE);
+    // Dispatched-before ordering survives: a slow job dispatched before (cheap cost class) still goes ahead
+    // of normal jobs never dispatched while it has a slot.
+    u64 span = SHADER_GRAPHICS_COST_CLASS / 2;
+    CHECK(shader_background_lane(span + 10, 4000, 0, 1) == LANE_SLOW);
+    CHECK(shader_background_lane(SHADER_GRAPHICS_COST_CLASS, span + 4000, 0, 1) == LANE_SLOW);
+}
+
 #define BURST SHADER_WAIT_BURST_US
 #define SHARE SHADER_WAIT_REFILL_SHARE
 
@@ -387,6 +413,7 @@ void test_shader_schedule() {
     test_compile_admission();
     test_job_heap_order();
     test_pick();
+    test_slow_lane();
     test_wait_budget();
     test_wait_budget_bounds();
 }

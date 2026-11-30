@@ -1567,7 +1567,7 @@ static u64 pipeline_identity(const ConsolePipelineState* pso) {
 
 struct PrepareJob {
     ConsolePipelineState* pso; // referenced for the job
-    bool known;                // drawn or dispatched in earlier runs
+    u64 cost;                  // its place in the background queue (prepare_cost)
     u32 count;
     PipelineOutputs outputs[KNOWN_PER_PIPELINE];
 };
@@ -1576,7 +1576,8 @@ struct PrepareJob {
 // draws only within their budget (gpu/shader_schedule.h), and a loading screen creates thousands of
 // graphics pipelines that would otherwise come first. Titles create far more compute pipelines than a
 // load dispatches (the driver takes seconds over each of the largest), so those dispatched in earlier
-// runs (`known`) come first, the smallest first; the others after them.
+// runs (`known`) come first, the smallest first; the others after them. Those the driver took a second
+// or more over before (the pipeline book) are slow jobs, which take only some of the workers.
 static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
     if (!pso->compute)
         return SHADER_GRAPHICS_COST_CLASS;
@@ -1584,7 +1585,10 @@ static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
     u64 size = pso->programs[0] ? pso->programs[0]->code_size : 0;
     if (size >= span)
         size = span - 1;
-    return known ? size : span + size;
+    u64 cost = known ? size : span + size;
+    if (pipeline_book_driver_ms(pso->identity) >= SHADER_SLOW_JOB_MS)
+        cost |= SHADER_COST_SLOW;
+    return cost;
 }
 
 // Compute pipelines queued to be built ahead and not built yet, and how many were built since there were
@@ -1611,8 +1615,7 @@ static void prepare_job(void* context) {
     // Runs again once a program not built yet is (its build may wait for memory, or come last as one of
     // the costliest).
     for (u32 i = 0; i < 2; i++)
-        if (pso->programs[i] &&
-            shader_program_then(pso->programs[i], prepare_job, job, prepare_cost(pso, job->known)))
+        if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job, job->cost))
             return;
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
         u32 worker = gpu_job_worker();
@@ -1680,7 +1683,7 @@ static void pipeline_created(ConsolePipelineState* pso) {
         return;
     PrepareJob found;
     found.count = known_find(pso->identity, found.outputs);
-    found.known = found.count != 0;
+    found.cost = prepare_cost(pso, found.count != 0);
     // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
     // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile.
     if (!found.count && pso->compute) {
@@ -1698,7 +1701,7 @@ static void pipeline_created(ConsolePipelineState* pso) {
     job->pso = pso;
     if (pso->compute)
         InterlockedIncrement(&g_compute_ahead);
-    if (!gpu_job_queue_background(prepare_job, job, prepare_cost(pso, job->known))) {
+    if (!gpu_job_queue_background(prepare_job, job, job->cost)) {
         compute_ahead_done(pso);
         console_release(pso);
         free(job);
