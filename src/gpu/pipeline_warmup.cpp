@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <windows.h>
 
 #include "common/log.h"
@@ -184,8 +185,15 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     ID3D12Device* device = gpu_device(); // opens the shader cache and the pipeline book
     if (!device || !shader_cache_folder()[0])
         return;
-    // What the driver's cache holds depends on the DXIL (the generation) and the driver.
-    u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
+    // What the driver's cache holds depends on the DXIL (the generation), the driver, and the executable:
+    // drivers keep pipelines per executable path, while the shader cache is per title (another copy of
+    // sludgemu with the same translator shares it, and finds the driver's cache cold).
+    wchar_t exe[MAX_PATH];
+    u32 exe_chars = 0;
+    for (; exe_path[exe_chars] && exe_chars < MAX_PATH - 1; exe_chars++)
+        exe[exe_chars] = towlower(exe_path[exe_chars]);
+    u64 what[3] = {shader_cache_generation(), gpu_driver_fingerprint(),
+                   book_hash(exe, exe_chars * sizeof(wchar_t))};
     u64 fingerprint = book_hash(what, sizeof(what));
     WarmSet done = {};
     if (!warm_log_open(shader_cache_folder(), fingerprint, &done)) {
