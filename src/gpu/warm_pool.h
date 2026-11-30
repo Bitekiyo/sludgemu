@@ -1,6 +1,8 @@
 // Desktop pipelines made in helper processes, to fill the driver's disk cache (gpu/pipeline_warmup.h).
 //
-// The helpers are the same executable started again (`--warm-pipelines <list>`): drivers key their
+// The helpers are the same executable started again (`--warm-pipelines <list> <pipe>`, the pipe being
+// an inherited handle: not the standard handles, which DLLs with a C runtime of their own may write
+// to, garbling the replies): drivers key their
 // caches by executable path too, so pipelines another program makes would be no use to the title. Each
 // creates its D3D12 device as the title's process does, reads the list (the shader cache folder to load
 // programs from, the adapter, and per pipeline its program and serialized root signature), then makes
@@ -37,6 +39,7 @@ enum WarmStatus : u32 {
     WARM_NO_PROGRAM,    // the program isn't in the shader cache
     WARM_BAD_SIGNATURE, // the root signature isn't accepted
     WARM_FAILED,        // the pipeline isn't accepted
+    WARM_LATER,         // the device was lost or out of memory: no verdict (the helper ends; a new one goes on)
     WARM_LOST,          // the helper ended (crashed) while making it
     WARM_HUNG,          // the helper was silent too long while making it, and was stopped
 };
@@ -60,6 +63,6 @@ struct WarmPool {
 // helper started; the entries left have no outcome then.
 bool warm_pool_run(const WarmPool& pool);
 
-// The helper: `list` from the command line, on `device` (nullptr: none could be made). Returns the
-// process exit code.
-int warm_helper_main(const wchar_t* list, ID3D12Device* device);
+// The helper: `list` and `pipe` (the handle's value) from the command line, on `device` (nullptr: none
+// could be made). Returns the process exit code.
+int warm_helper_main(const wchar_t* list, const wchar_t* pipe, ID3D12Device* device);
