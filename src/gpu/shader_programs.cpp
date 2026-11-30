@@ -78,8 +78,8 @@ struct ProgramThen {
 // What the workers did, for the report when the queue drains.
 static struct {
     volatile long cached, built, failed;
-    volatile long dxil;      // of the built ones, compute programs written as DXIL directly
-    volatile long fallbacks; // compute programs the DXIL backend refused, built through HLSL instead
+    volatile long dxil;      // of the built ones, compute and mesh programs written as DXIL directly
+    volatile long fallbacks; // compute and mesh programs the DXIL backend refused, built through HLSL instead
     long reported;           // cached + built + failed at the last report (under g_job_lock)
     LARGE_INTEGER start;     // when the queue last went from idle to busy (under g_job_lock)
     long compile_waits;      // compiles that waited for memory (under g_job_lock)
@@ -437,16 +437,17 @@ static bool g_cache_open;         // the disk cache is in use
 static ShaderTarget g_target;     // what the device runs, for the translator
 static char g_dump_dir[MAX_PATH]; // SLUDGE_SHADER_DUMP, or empty
 
-// How compute programs are built (SLUDGE_SHADER_BACKEND=dxil|hlsl). DXIL, the default: the IR front end,
-// ir_optimize and the DXIL lowering write the program directly, in a small fraction of a DXC compile's
+// How compute and mesh programs are built (SLUDGE_SHADER_BACKEND=dxil|hlsl). DXIL, the default: the IR front
+// end, ir_optimize and the DXIL lowering write the program directly, in a small fraction of a DXC compile's
 // time and memory; a program the IR front end doesn't handle yet takes the HLSL path. HLSL: everything
-// through DXC. Other stages always take the HLSL path for now.
+// through DXC. Other stages always take the HLSL path for now. A mesh program built either way links with a
+// pixel shader built either way: the IR front end declares the outputs DXC gives the HLSL declarations.
 enum ShaderBackend : u8 {
     BACKEND_DXIL,
     BACKEND_HLSL,
 };
 
-static ShaderBackend g_compute_backend;
+static ShaderBackend g_backend;
 static DxilHashMode g_dxil_hash; // BYPASS where the runtime takes it, else DXC's retail hash
 // DXIL_FLAG_* of optional features the device lacks: a program needing one takes the HLSL path, where
 // the same need fails the program as it always did (logged there).
@@ -679,9 +680,9 @@ static void note_fallback(const ShaderProgram* p, const char* what, const char* 
     ReleaseSRWLockExclusive(&g_fallback.lock);
     if (log)
         LOG_W("gpu",
-              "shader %016llx: compute program takes the HLSL path (%s: %s); not logged again for this "
+              "shader %016llx: %s program takes the HLSL path (%s: %s); not logged again for this "
               "reason",
-              (unsigned long long)p->key, what, reason);
+              (unsigned long long)p->key, p->stage == SHADER_MESH ? "mesh" : "compute", what, reason);
 }
 
 // A blob over a container we own, for the validator.
@@ -737,7 +738,7 @@ enum DxilBuild : u32 {
     DXIL_OUT_OF_MEMORY,
 };
 
-// Builds compute program `p` through the IR front end and the DXIL lowering into `out`, with its
+// Builds compute or mesh program `p` through the IR front end and the DXIL lowering into `out`, with its
 // translation in `t`. Programs the front end doesn't handle yet, and the few the lowering or the device
 // can't take, are refused (logged once per reason).
 static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader* t, ShaderBinary* out) {
@@ -837,7 +838,7 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     }
     TranslatedShader t = {};
     // DXIL builds take a fraction of a compile's time and memory: nothing to put aside for memory.
-    if (p->stage == SHADER_COMPUTE && g_compute_backend == BACKEND_DXIL) {
+    if ((p->stage == SHADER_COMPUTE || p->stage == SHADER_MESH) && g_backend == BACKEND_DXIL) {
         DxilBuild r = build_dxil(w, p, &t, &b);
         if (r != DXIL_REFUSED) {
             if (r == DXIL_BUILT)
@@ -910,7 +911,8 @@ static void report_drained(const LARGE_INTEGER& start) {
     QueryPerformanceFrequency(&frequency);
     LOG_I("gpu",
           "shader queue drained (busy %.1f s): %ld programs since the last report; in all %ld from the disk "
-          "cache, %ld translated (%ld compute programs written as DXIL directly, %ld more through HLSL), "
+          "cache, %ld translated (%ld compute and mesh programs written as DXIL directly, %ld more through "
+          "HLSL), "
           "%ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at once",
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
           g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20));
@@ -1077,7 +1079,7 @@ static u64 cache_generation(IDxcCompiler3* compiler) {
     h = hash_bytes(&g_target, sizeof(g_target), h);
     bool int64_atomics = gpu_int64_image_atomics();
     h = hash_bytes(&int64_atomics, sizeof(int64_atomics), h);
-    u8 backend[3] = {g_compute_backend, g_dxil_hash, g_dxil_create != nullptr};
+    u8 backend[3] = {g_backend, g_dxil_hash, g_dxil_create != nullptr};
     h = hash_bytes(backend, sizeof(backend), h);
     h = hash_bytes(&g_dxil_unsupported, sizeof(g_dxil_unsupported), h);
     IDxcVersionInfo2* version = nullptr;
@@ -1139,7 +1141,7 @@ static u32 count_physical_cores() {
     return cores;
 }
 
-// The backend for compute programs, and for the DXIL one what the device takes: how containers are
+// The backend for compute and mesh programs, and for the DXIL one what the device takes: how containers are
 // hashed and which optional shader features programs may use.
 static void choose_backend(ID3D12Device* device) {
     // GetEnvironmentVariableA leaves the buffer untouched when the variable is unset or too long.
@@ -1148,9 +1150,10 @@ static void choose_backend(ID3D12Device* device) {
     bool set = n > 0;
     bool known = set && n < sizeof(setting) && (!_stricmp(setting, "dxil") || !_stricmp(setting, "hlsl"));
     if (set && !known)
-        LOG_W("gpu", "SLUDGE_SHADER_BACKEND: unknown value (dxil or hlsl); compute programs use DXIL");
-    g_compute_backend = known && !_stricmp(setting, "hlsl") ? BACKEND_HLSL : BACKEND_DXIL;
-    if (g_compute_backend == BACKEND_HLSL) {
+        LOG_W("gpu",
+              "SLUDGE_SHADER_BACKEND: unknown value (dxil or hlsl); compute and mesh programs use DXIL");
+    g_backend = known && !_stricmp(setting, "hlsl") ? BACKEND_HLSL : BACKEND_DXIL;
+    if (g_backend == BACKEND_HLSL) {
         LOG_I("gpu", "shader backend: HLSL for every program (SLUDGE_SHADER_BACKEND=hlsl)");
         return;
     }
@@ -1185,6 +1188,8 @@ static void choose_backend(ID3D12Device* device) {
         unsupported |= DXIL_FLAG_NATIVE_LOW_PRECISION;
     if (!o9.AtomicInt64OnTypedResourceSupported)
         unsupported |= DXIL_FLAG_ATOMIC64_TYPED;
+    if (!o9.DerivativesInMeshAndAmplificationShadersSupported)
+        unsupported |= DXIL_FLAG_DERIVATIVES_IN_MESH;
     if (!o9.AtomicInt64OnGroupSharedSupported)
         unsupported |= DXIL_FLAG_ATOMIC64_GROUPSHARED;
     if (!o11.AtomicInt64OnDescriptorHeapResourceSupported)
@@ -1199,7 +1204,8 @@ static void choose_backend(ID3D12Device* device) {
             LOG_W("gpu", "SLUDGE_DXIL_VALIDATE=1, but dxil.dll is missing: programs are not validated");
     }
     LOG_I("gpu",
-          "shader backend: DXIL for compute programs (HLSL where it can't yet, and for other stages); "
+          "shader backend: DXIL for compute and mesh programs (HLSL where it can't yet, and for other "
+          "stages); "
           "%s container hash%s",
           bypass_ok ? "bypass" : "retail", g_dxil_create ? "; every program validated by dxil.dll" : "");
 }
@@ -1236,7 +1242,7 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
             LOG_E("gpu", "cannot create a shader compiler: shaders cannot be translated");
             return false;
         }
-        if (g_compute_backend == BACKEND_DXIL) {
+        if (g_backend == BACKEND_DXIL) {
             w.ir = ir_create();
             w.ir_desc = (IrShaderDesc*)calloc(1, sizeof(IrShaderDesc));
             w.lowering = dxil_lowering_create();

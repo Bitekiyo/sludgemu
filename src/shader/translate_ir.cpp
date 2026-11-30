@@ -661,6 +661,11 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
             x.dx(DXOP_Barrier, IR_VOID, x.k(9));
             return true;
         case OP_S_SENDMSG:
+            // Mesh shaders tell the hardware how many vertices and primitives the group outputs (m0:
+            // primitives << 12 | vertices). Desktop groups declare the most at the start; primitives past
+            // the count are never exported, so they stay degenerate.
+            if (t.info->stage == SHADER_MESH && (in.simm16 & 0xFF) == SENDMSG_GS_ALLOC_REQ)
+                return true;
             translator_fail(t, "s_sendmsg 0x%x", in.simm16 & 0xFFFF);
             return false;
         default:
@@ -685,8 +690,7 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
         }
         return ti_emit_alu(x, in);
     case ENC_EXP:
-        translator_fail(t, "export from a compute shader");
-        return false;
+        return ti_emit_export(x, in);
     case ENC_DS:
         if (ti_is_wave_ds(in.op))
             return ti_emit_wave_ds(x, in);
@@ -969,30 +973,36 @@ static IrVal thread_id(IrTranslator& x, u32 axis, u32 half) {
     return tz == 1 ? x.k(0) : x.udiv(c, x.k(tx * ty));
 }
 
-// Compute with exact lanes (write_compute_head and the register declarations): desktop groups of whole
+// Exact lanes (write_compute_head / write_mesh_head and the register declarations): desktop groups of whole
 // desktop waves of 32, one console wave each, numbered from a counter in groupshared memory; then every
 // register's starting value.
 static void emit_prologue(IrTranslator& x) {
     Translator& t = x.t;
     const ShaderInfo& info = *t.info;
     IrModule* m = x.m;
-    // User SGPRs from the root constants, the group's IDs after them, the rest 0.
-    for (u32 r = 0; r < 128; r++)
-        write_var(x, x.sgpr_var[r], r < info.user_sgprs ? ti_user_data(x, r) : x.k(0));
-    u32 at = info.user_sgprs;
-    for (u32 axis = 0; axis < 3; axis++)
-        if (info.group_id_mask & (1u << axis))
-            write_var(x, x.sgpr_var[at++ & 127], x.dx(DXOP_GroupId, IR_I32, x.k(axis)));
+    bool mesh = info.stage == SHADER_MESH;
+    if (mesh) {
+        ti_mesh_start(x);
+    } else {
+        // User SGPRs from the root constants, the group's IDs after them, the rest 0.
+        for (u32 r = 0; r < 128; r++)
+            write_var(x, x.sgpr_var[r], r < info.user_sgprs ? ti_user_data(x, r) : x.k(0));
+        u32 at = info.user_sgprs;
+        for (u32 axis = 0; axis < 3; axis++)
+            if (info.group_id_mask & (1u << axis))
+                write_var(x, x.sgpr_var[at++ & 127], x.dx(DXOP_GroupId, IR_I32, x.k(axis)));
+    }
 
     x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
     u32 lds_bytes = program_lds_bytes(t);
     if (lds_bytes)
         x.lds = ir_array(m, IR_ARRAY_GROUPSHARED, lds_bytes / 4);
     IrVal wave_index = x.k(0);
-    if (t.group_waves > 1 && thread_ids_read(t)) {
+    // Mesh shaders always number their waves: the outputs go by thread index.
+    if (t.group_waves > 1 && (mesh || thread_ids_read(t))) {
         // Without room for the counter next to the program's LDS, its first dword holds it at the start:
-        // console LDS starts undefined.
-        bool borrow = lds_bytes + 4 > DESKTOP_MAX_LDS_BYTES;
+        // console LDS starts undefined. (Mesh shaders keep it apart: check_mesh_program counts it.)
+        bool borrow = !mesh && lds_bytes + 4 > DESKTOP_MAX_LDS_BYTES;
         IrArray counter = borrow ? x.lds : ir_array(m, IR_ARRAY_GROUPSHARED, 1);
         IrVal gi = ir_dxop(m, DXOP_FlattenedThreadIdInGroup, IR_VOID, nullptr, 0);
         ti_begin_guard(x, x.eq(gi, x.k(0)));
@@ -1010,6 +1020,8 @@ static void emit_prologue(IrTranslator& x) {
     }
     x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * 32u)), x.lane);
     x.thread[1] = x.add(x.thread[0], x.k(32));
+    if (mesh)
+        ti_mesh_registers(x, wave_index);
 
     // EXEC starts with the lanes that run: a group that doesn't fill its last console wave has its last
     // lanes off.
@@ -1022,8 +1034,14 @@ static void emit_prologue(IrTranslator& x) {
     }
     write_var(x, x.scc_var, x.kbool(false));
     for (u32 r = 0; r < 256; r++)
-        for (u32 h = 0; h < t.lanes; h++)
-            write_var(x, x.vgpr_var[r][h], r < info.thread_id_count ? thread_id(x, r, h) : x.k(0));
+        for (u32 h = 0; h < t.lanes; h++) {
+            IrVal v = x.k(0);
+            if (mesh && r == MESH_VERTEX_VGPR)
+                v = x.mesh_vertex[h];
+            else if (!mesh && r < info.thread_id_count)
+                v = thread_id(x, r, h);
+            write_var(x, x.vgpr_var[r][h], v);
+        }
     for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
         for (u32 lane = 0; lane < 64; lane++)
             if (t.spill_lanes[slot] & (1ull << lane))
@@ -1172,14 +1190,18 @@ static bool describe(IrTranslator& x) {
         if (x.inline_samplers_used & (1u << i))
             d.resources[n++] = sampler_resource(i, (t.sampler_compare >> i) & 1);
     DxilShaderDesc& s = d.desc;
-    s.kind = DXIL_SHADER_COMPUTE;
     s.sm_minor = 6;
     s.flags = flags;
+    s.resources = d.resources;
+    s.resource_count = n;
+    if (t.info->stage == SHADER_MESH) {
+        ti_mesh_finish(x);
+        return true;
+    }
+    s.kind = DXIL_SHADER_COMPUTE;
     s.numthreads[0] = t.group_waves * 32;
     s.numthreads[1] = s.numthreads[2] = 1;
     s.wave_size = 32;
-    s.resources = d.resources;
-    s.resource_count = n;
     return true;
 }
 
@@ -1207,7 +1229,8 @@ static bool build(IrTranslator& x) {
         return false;
     }
     t.uses_lds = program_uses_lds(t);
-    if (program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
+    // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
+    if (t.info->stage != SHADER_MESH && program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
         free(rpo);
         translator_fail(t, "%u bytes of LDS, more than a desktop group has", program_lds_bytes(t));
         return false;
@@ -1224,6 +1247,8 @@ static bool build(IrTranslator& x) {
         for (u32 lane = 0; lane < 64; lane++)
             if (t.spill_lanes[slot] & (1ull << lane))
                 x.spill_var[slot][lane] = ir_var(m, IR_I32);
+    if (t.info->stage == SHADER_MESH)
+        ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);
     for (u32 b = 0; b < p.block_count; b++)
         x.block_ir[b] = IR_NO_BLOCK;
@@ -1256,7 +1281,7 @@ static bool build(IrTranslator& x) {
     // Blocks whose expected edges didn't all come (jumps on known conditions) are complete now.
     for (IrBlock b = 0; b < ir_block_count(m); b++)
         ir_seal(m, b);
-    return true;
+    return t.info->stage != SHADER_MESH || ti_mesh_check(x);
 }
 
 static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
@@ -1272,7 +1297,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     // as dxil_from_ir declares it by default: the IR may fold with the same assumptions. Not for programs
     // lowered in precise mode, whose folds must keep what the precise instructions would compute.
     ir_set_fast_math(ir, !options.precise);
-    // Compute waves are pinned to 32 lanes (describe: wave_size).
+    // Compute waves are pinned to 32 lanes (describe: wave_size); mesh programs run their code only in
+    // waves of 32 lanes (ti_mesh_start).
     ir_set_wave_lanes(ir, 32);
     *recheck = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
@@ -1290,7 +1316,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_sink = ~0u;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
     if (ok && !x->t.exact) {
-        translator_fail(x->t, "IR: only compute programs are ported");
+        translator_fail(x->t, "IR: only compute and mesh programs are ported");
         ok = false;
     }
     if (ok)
@@ -1325,12 +1351,18 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
                          const IrTranslateOptions* options) {
     IrTranslateOptions defaults = {};
     const IrTranslateOptions& o = options ? *options : defaults;
-    if (info.stage != SHADER_COMPUTE) {
+    bool mesh_root_mismatch = info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info);
+    if ((info.stage != SHADER_COMPUTE && info.stage != SHADER_MESH) || mesh_root_mismatch) {
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
         out->hlsl.clear();
-        snprintf(out->error, sizeof(out->error), "IR: only compute programs are ported");
+        if (mesh_root_mismatch) // as shader_translate refuses it
+            snprintf(out->error, sizeof(out->error),
+                     "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
+                     mesh_user_end(info));
+        else
+            snprintf(out->error, sizeof(out->error), "IR: only compute and mesh programs are ported");
         return false;
     }
     bool recheck = false;

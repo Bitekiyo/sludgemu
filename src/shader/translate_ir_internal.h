@@ -133,6 +133,14 @@ struct IrTranslator {
     bool uses_shadow;
     u32 inline_samplers_used; // by index
 
+    // Mesh shaders (translate_ir_mesh.cpp): each vertex output's element in desc->outputs (0xFF where the
+    // program declares none), and the vertex index (v5) each half starts with.
+    u8 out_position;
+    u8 out_clip[2];
+    u8 out_cull[2];
+    u8 out_param[32];
+    IrVal mesh_vertex[2];
+
     // --- value helpers -------------------------------------------------------------------------------
     // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)
     // values; shifts mask their amount to the width as HLSL shifts do (a constant amount folds).
@@ -335,6 +343,23 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code
 // that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
 void ti_memory_prologue(IrTranslator& x);
+// Mesh shaders (translate_ir_mesh.cpp), in the order the driver calls them:
+// - ti_mesh_outputs, before building: the vertex outputs the exports of the reached blocks declare (as the
+//   HLSL front end declares them), in desc->outputs where DXC places that declaration;
+// - ti_mesh_start, first in the prologue: SetMeshOutputCounts with the most outputs, and on devices that may
+//   launch mesh waves of another size, groups whose waves aren't 32 lanes output degenerate primitives and
+//   end (the prologue goes on in a new block);
+// - ti_mesh_registers, once the console threads are numbered (x.thread): degenerate primitives, the SGPRs
+//   (user data from s16 at slot 8, s3 = wave_index << 24) and x.mesh_vertex;
+// - ti_emit_export for each export (it fails for compute programs as the HLSL does);
+// - ti_mesh_check after building (check_mesh_program and the distance arrays), ti_mesh_finish after
+//   ir_optimize (the components the stores left write, the mesh fields of desc->desc).
+void ti_mesh_outputs(IrTranslator& x);
+void ti_mesh_start(IrTranslator& x);
+void ti_mesh_registers(IrTranslator& x, IrVal wave_index);
+bool ti_emit_export(IrTranslator& x, const RdnaInst& in);
+bool ti_mesh_check(IrTranslator& x);
+void ti_mesh_finish(IrTranslator& x);
 // DS instructions that work across lanes, not on the group's memory (ds_bpermute_b32, ds_append,
 // ds_consume; ds_permute_b32 and ds_swizzle_b32 fail as in the HLSL): translate_ir_wave.cpp. The driver
 // sends them there before ti_emit_memory, which never sees them.

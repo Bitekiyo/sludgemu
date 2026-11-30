@@ -22,6 +22,10 @@ DxcCreateInstanceProc dxc_entry(const wchar_t* dll);
 // Validates a container with dxil.dll; with `sign`, in place (dxil.dll then writes its digest). True
 // if valid; prints the validator's messages otherwise.
 bool dxil_validate(IDxcValidator* validator, const char* what, DxilBytes& container, bool sign = false);
+// A signature part ("ISG1", "OSG1", "PSG1") of a container as text, a line per row: name, semantic index,
+// system value, component type, register, mask and the never-writes (outputs) or always-reads (inputs)
+// mask, what desktop linkage compares. Empty if the container has no such part.
+void signature_text(const void* container, usize size, const char* part, char* out, usize out_size);
 // SLUDGE_DXIL_TEST_DUMP=<dir> writes the container there as <name>.dxil (for dxc -dumpbin / dxv).
 void dxil_dump(const char* name, const DxilBytes& code);
 
@@ -66,3 +70,20 @@ bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps);
 // reads it back (MESH_TARGET_SIZE^2 * 4 floats, row-major).
 #define MESH_TARGET_SIZE 8
 bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps, f32* pixels);
+
+// A mesh draw (draw_mesh): `groups` groups along X of a mesh + pixel pipeline, with `user_dwords` (a
+// multiple of 4, at most 64; 0 for none) root constants at b0 space100, into a `size` square (at most 64)
+// R32G32B32A32_FLOAT target cleared to zero.
+struct MeshDraw {
+    const void* ms;
+    usize ms_size;
+    const void* ps;
+    usize ps_size;
+    const u32* user;
+    u32 user_dwords;
+    u32 groups;
+    u32 size;
+};
+// Draws `d` and reads the target back (size * size * 4 floats, row-major). False (reported) if the runtime
+// refuses the pipeline or the draw fails.
+bool draw_mesh(Gpu& g, const char* what, const MeshDraw& d, f32* pixels);
