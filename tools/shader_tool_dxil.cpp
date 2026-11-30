@@ -1,17 +1,21 @@
 // shader_tool dxil-all: the direct DXIL path (IR front end -> ir_optimize -> dxil_from_ir) over runtime
-// dumps' compute programs, checked by dxil.dll's validator and measured against the HLSL + DXC path.
+// dumps' compute and mesh programs, checked by dxil.dll's validator and measured against the HLSL + DXC
+// path.
 //
-//   shader_tool dxil-all <sources> [out dir] [--dxc] [--pso] [-r <runs>] [-v]
+//   shader_tool dxil-all <sources> [out dir] [--dxc] [--pso] [--stage cs|ms] [-r <runs>] [-v]
 //
 // <sources>: dump directories (<key>.bin + <key>.info) and "@<list>" files (a line per program: its
-// path without extension), separated by ';'; a key found twice counts once. For every compute program:
+// path without extension), separated by ';'; a key found twice counts once. --stage takes only compute
+// (cs) or mesh (ms) programs. For every program:
 // - translation time (shader_translate_ir: front end + ir_optimize) and lowering time (dxil_from_ir),
 //   the best of -r runs (default 1);
 // - the container's size, dxil.dll validation (errors grouped by message, operands left out);
 // - --dxc: the HLSL front end's program compiled by dxcompiler.dll as the emulator compiles it (-O3),
-//   timed (HLSL translation + compile) and sized;
+//   timed (HLSL translation + compile) and sized; for mesh programs, whether our output signature (OSG1)
+//   is DXC's for the HLSL declarations (desktop stages link by register and semantic);
 // - --pso: CreateComputePipelineState on the Agility device with the emulator's root signature for the
-//   program, for our container and (with --dxc) DXC's, one after the other per program (alternating
+//   program (mesh programs: a mesh + pixel pipeline whose pixel shader, compiled by DXC, reads every
+//   vertex output), for our container and (with --dxc) DXC's, one after the other per program (alternating
 //   which goes first), after two throwaway pipelines that take the driver's start-up (with --dxc). The
 //   driver caches compiled pipelines per executable: copy shader_tool.exe to a new name for cold numbers.
 //   It also shares work between nearly identical programs within a process (the second of our and DXC's
@@ -329,11 +333,10 @@ static void count_validator_errors(MessageTable* t, const char* messages, const 
 
 // The DXC baseline: the HLSL front end's program compiled as the emulator compiles it.
 static bool dxc_compile(IDxcCompiler3* compiler, const Text& hlsl, IDxcBlob** object, char* error,
-                        u32 error_size) {
+                        u32 error_size, const wchar_t* profile = L"cs_6_6") {
     DxcBuffer source = {hlsl.data, hlsl.length, DXC_CP_UTF8};
-    const wchar_t* args[] = {L"-E",    L"main", L"-T",           L"cs_6_6",
-                             L"-O3",   L"-HV",  L"2021",         L"-Qstrip_debug",
-                             L"-Qstrip_reflect"};
+    const wchar_t* args[] = {
+        L"-E", L"main", L"-T", profile, L"-O3", L"-HV", L"2021", L"-Qstrip_debug", L"-Qstrip_reflect"};
     IDxcResult* result = nullptr;
     HRESULT status = E_FAIL;
     if (SUCCEEDED(compiler->Compile(&source, args, ARRAY_COUNT(args), nullptr, IID_PPV_ARGS(&result))))
@@ -509,11 +512,112 @@ static IDxcBlob* warm_up_driver(ID3D12Device* device, IDxcCompiler3* compiler) {
     return empty;
 }
 
+// --- mesh programs ---------------------------------------------------------------------------------------
+
+// A signature part (ISG1/OSG1/PSG1) of a container as text, one line per row (name, semantic index, system
+// value, component type, register, mask, never-writes/always-reads mask): what desktop linkage compares.
+// Empty if the container has no such part.
+static void signature_text(const void* container, usize size, const char* part, char* out, usize out_size) {
+    const u8* c = (const u8*)container;
+    out[0] = 0;
+    if (size < 32 || memcmp(c, "DXBC", 4) != 0)
+        return;
+    u32 count = 0;
+    memcpy(&count, c + 28, 4);
+    for (u32 i = 0; i < count && 32 + i * 4 + 4 <= size; i++) {
+        u32 offset = 0;
+        memcpy(&offset, c + 32 + i * 4, 4);
+        if (offset + 8 > size || memcmp(c + offset, part, 4) != 0)
+            continue;
+        u32 part_size = 0;
+        memcpy(&part_size, c + offset + 4, 4);
+        const u8* p = c + offset + 8;
+        if (offset + 8 + part_size > size || part_size < 8)
+            return;
+        u32 rows = 0, first = 0;
+        memcpy(&rows, p, 4);
+        memcpy(&first, p + 4, 4);
+        usize n = 0;
+        for (u32 r = 0; r < rows && first + r * 32 + 32 <= part_size; r++) {
+            const u8* e = p + first + r * 32;
+            u32 f[6];
+            memcpy(f, e, 24);
+            const char* name = f[1] < part_size ? (const char*)p + f[1] : "?";
+            int w = snprintf(out + n, out_size - n, "%s%u sv%u t%u r%u m%x rw%x; ", name, f[2], f[3], f[4],
+                             f[5], e[24], e[25]);
+            if (w < 0 || (usize)w >= out_size - n)
+                return;
+            n += (usize)w;
+        }
+        return;
+    }
+}
+
+// A pixel shader that reads every vertex output of a mesh program (`outputs`, declared as the program
+// declares them, so that it links with any container that matches them) and writes their sum: the driver
+// can't drop exports nothing reads.
+static void mesh_pixel_shader_hlsl(const DxilSignature& outputs, Text* hlsl) {
+    hlsl->put("struct Input {\n");
+    for (u32 i = 0; i < outputs.count; i++) {
+        const DxilSigElement& e = outputs.elements[i];
+        static const char* const k_types[5] = {"float", "float", "float2", "float3", "float4"};
+        hlsl->put("    %s%s v%u : %s%u;\n", e.kind == DXIL_SEM_POSITION ? "noperspective " : "",
+                  k_types[e.cols], i, e.name, e.semantic_index);
+    }
+    hlsl->put("};\nfloat4 main(Input input) : SV_Target0 {\n    float4 r = 0.0f;\n");
+    for (u32 i = 0; i < outputs.count; i++)
+        if (outputs.elements[i].kind != DXIL_SEM_CLIP_DISTANCE &&
+            outputs.elements[i].kind != DXIL_SEM_CULL_DISTANCE)
+            hlsl->put("    r += input.v%u;\n", i);
+    hlsl->put("    return r;\n}\n");
+}
+
+// Creates a mesh + pixel pipeline (one R8G8B8A8 target): the milliseconds it took, or -1 if refused.
+static f64 create_mesh_pipeline(ID3D12Device* device, ID3D12RootSignature* rs, const void* ms, usize ms_size,
+                                const void* ps, usize ps_size) {
+    ID3D12Device2* device2 = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device2))))
+        return -1.0;
+    struct alignas(void*) RootSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        ID3D12RootSignature* root;
+    };
+    struct alignas(void*) ShaderSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        D3D12_SHADER_BYTECODE code;
+    };
+    struct alignas(void*) TargetsSub {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        D3D12_RT_FORMAT_ARRAY formats;
+    };
+    struct Stream {
+        RootSub root;
+        ShaderSub ms;
+        ShaderSub ps;
+        TargetsSub targets;
+    } stream = {};
+    stream.root = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs};
+    stream.ms = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, {ms, ms_size}};
+    stream.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {ps, ps_size}};
+    stream.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+    stream.targets.formats.NumRenderTargets = 1;
+    stream.targets.formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(stream), &stream};
+    ID3D12PipelineState* pso = nullptr;
+    f64 t0 = milliseconds_now();
+    HRESULT hr = device2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso));
+    f64 elapsed = milliseconds_now() - t0;
+    release_com(pso);
+    release_com(device2);
+    return SUCCEEDED(hr) ? elapsed : -1.0;
+}
+
 // --- report ------------------------------------------------------------------------------------------
 
 // One program's row of the report.
 struct DxilRow {
     char key[24];
+    bool mesh;
     u32 isa_bytes;
     bool translated, lowered, valid;
     f64 front_ms, lower_ms; // shader_translate_ir (front end + ir_optimize), dxil_from_ir
@@ -645,6 +749,7 @@ enum : u8 {
 
 struct DxilAllOptions {
     const char* out_dir;
+    u8 stages; // 1 << SHADER_COMPUTE | 1 << SHADER_MESH
     bool dxc;
     u8 pso; // PSO_* bits
     u32 runs;
@@ -708,8 +813,9 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         snprintf(path, sizeof(path), "%s\\dxil_all.csv", o.out_dir);
         csv = fopen(path, "w");
         if (csv)
-            fprintf(csv, "key,isa_bytes,translated,lowered,valid,front_ms,lower_ms,dxil_bytes,instructions,"
-                         "blocks,dxc_ms,dxc_bytes,pso_ms,pso_dxc_ms,error\n");
+            fprintf(csv,
+                    "key,stage,isa_bytes,translated,lowered,valid,front_ms,lower_ms,dxil_bytes,instructions,"
+                    "blocks,dxc_ms,dxc_bytes,pso_ms,pso_dxc_ms,error\n");
     }
 
     DxilRow* rows = (DxilRow*)calloc(g_programs.count ? g_programs.count : 1, sizeof(DxilRow));
@@ -729,11 +835,13 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         u32 size = 0;
         if (!load_program(path, &info, &bin, &size))
             continue;
-        if (info.stage != SHADER_COMPUTE) {
+        if ((info.stage != SHADER_COMPUTE && info.stage != SHADER_MESH) || !(o.stages & (1u << info.stage))) {
             free(bin);
             continue;
         }
+        bool mesh = info.stage == SHADER_MESH;
         DxilRow& r = rows[count++];
+        r.mesh = mesh;
         const char* key = path;
         for (const char* c = path; *c; c++)
             if (*c == '\\' || *c == '/')
@@ -753,6 +861,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             if (!r.translated)
                 break;
             desc.desc.resources = desc.resources;
+            desc.desc.outputs.elements = desc.outputs;
             code.size = 0;
             r.lowered = dxil_from_ir(lowering, ir, desc.desc, hash, &code, error, sizeof(error));
             f64 t2 = milliseconds_now();
@@ -803,9 +912,21 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             f64 t0 = milliseconds_now();
             char dxc_error[160] = {};
             if (shader_translate(bin, size, info, target, &hlsl) &&
-                dxc_compile(compiler, hlsl.hlsl, &object, dxc_error, sizeof(dxc_error))) {
+                dxc_compile(compiler, hlsl.hlsl, &object, dxc_error, sizeof(dxc_error),
+                            mesh ? L"ms_6_6" : L"cs_6_6")) {
                 r.dxc_ms = milliseconds_now() - t0;
                 r.dxc_bytes = (u32)object->GetBufferSize();
+                if (mesh) {
+                    static char ours[4096], theirs[4096];
+                    signature_text(code.data, code.size, "OSG1", ours, sizeof(ours));
+                    signature_text(object->GetBufferPointer(), object->GetBufferSize(), "OSG1", theirs,
+                                   sizeof(theirs));
+                    if (strcmp(ours, theirs) != 0) {
+                        count_message(&failures, "mesh output signature differs from DXC's", r.key);
+                        if (o.verbose)
+                            printf("%s: output signature\n  ours: %s\n  DXC:  %s\n", r.key, ours, theirs);
+                    }
+                }
                 if (o.out_dir) {
                     char name[MAX_PATH + 32];
                     snprintf(name, sizeof(name), "%s\\%s.dxc.dxil", o.out_dir, r.key);
@@ -817,19 +938,34 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         }
 
         // The driver: ours first on even rows, DXC's first on odd ones, so neither always runs second.
-        if (device && r.valid) {
+        // Mesh programs pair with a pixel shader reading all their outputs (compiled once per signature).
+        IDxcBlob* ps = nullptr;
+        if (device && r.valid && mesh && compiler) {
+            Text source = {};
+            mesh_pixel_shader_hlsl(desc.desc.outputs, &source);
+            char ps_error[160];
+            if (!dxc_compile(compiler, source, &ps, ps_error, sizeof(ps_error), L"ps_6_6"))
+                count_message(&failures, ps_error, r.key);
+            source.release();
+        }
+        if (device && r.valid && (!mesh || ps)) {
             ID3D12RootSignature* rs = program_root_signature(device, info, out);
             if (rs) {
-                if (empty_program)
+                if (empty_program && !mesh)
                     create_compute_pipeline(device, rs, empty_program->GetBufferPointer(),
                                             empty_program->GetBufferSize());
                 for (u32 k = 0; k < 2; k++) {
                     bool ours = (k ^ (count & 1)) == 0;
-                    if (ours && (o.pso & PSO_OURS))
-                        r.pso_ms = create_compute_pipeline(device, rs, code.data, code.size);
-                    else if (!ours && object && (o.pso & PSO_DXC))
-                        r.pso_dxc_ms = create_compute_pipeline(device, rs, object->GetBufferPointer(),
-                                                               object->GetBufferSize());
+                    const void* c = ours     ? (const void*)code.data
+                                    : object ? object->GetBufferPointer()
+                                             : nullptr;
+                    usize c_size = ours ? code.size : object ? object->GetBufferSize() : 0;
+                    if (!c || !(o.pso & (ours ? PSO_OURS : PSO_DXC)))
+                        continue;
+                    f64 ms = mesh ? create_mesh_pipeline(device, rs, c, c_size, ps->GetBufferPointer(),
+                                                         ps->GetBufferSize())
+                                  : create_compute_pipeline(device, rs, c, c_size);
+                    (ours ? r.pso_ms : r.pso_dxc_ms) = ms;
                 }
                 if (r.pso_ms < 0)
                     count_message(&refused, "our pipeline refused", r.key);
@@ -838,14 +974,16 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             }
             release_com(rs);
         }
+        release_com(ps);
         release_com(object);
         if (csv) {
             for (char* c = error; *c; c++)
                 if (*c == ',' || *c == '\n' || *c == '\r')
                     *c = ';';
-            fprintf(csv, "%s,%u,%d,%d,%d,%.4f,%.4f,%u,%u,%u,%.3f,%u,%.3f,%.3f,%s\n", r.key, r.isa_bytes,
-                    r.translated, r.lowered, r.valid, r.front_ms, r.lower_ms, r.dxil_bytes, r.instructions,
-                    r.blocks, r.dxc_ms, r.dxc_bytes, r.pso_ms, r.pso_dxc_ms, error);
+            fprintf(csv, "%s,%s,%u,%d,%d,%d,%.4f,%.4f,%u,%u,%u,%.3f,%u,%.3f,%.3f,%s\n", r.key,
+                    mesh ? "ms" : "cs", r.isa_bytes, r.translated, r.lowered, r.valid, r.front_ms, r.lower_ms,
+                    r.dxil_bytes, r.instructions, r.blocks, r.dxc_ms, r.dxc_bytes, r.pso_ms, r.pso_dxc_ms,
+                    error);
             fflush(csv);
         }
         free(bin);
@@ -853,14 +991,16 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
     if (csv)
         fclose(csv);
 
-    u32 translated = 0, lowered = 0, valid = 0;
+    u32 translated = 0, lowered = 0, valid = 0, meshes = 0;
     for (u32 i = 0; i < count; i++) {
         translated += rows[i].translated;
         lowered += rows[i].lowered;
         valid += rows[i].valid;
+        meshes += rows[i].mesh;
     }
-    printf("%u compute programs: %u translate, %u lower, %u validate (container hash: %s)\n", count, translated,
-           lowered, valid, hash == DXIL_HASH_BYPASS ? "bypass" : "retail");
+    printf("%u programs (%u compute, %u mesh): %u translate, %u lower, %u validate (container hash: %s)\n",
+           count, count - meshes, meshes, translated, lowered, valid,
+           hash == DXIL_HASH_BYPASS ? "bypass" : "retail");
     if (failures.used) {
         printf("\nnot lowered or not compared:\n");
         print_messages(&failures);
@@ -924,6 +1064,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
     DxilAllOptions o = {};
     o.runs = 1;
+    o.stages = 1u << SHADER_COMPUTE | 1u << SHADER_MESH;
     const char* sources = argc >= 3 ? argv[2] : nullptr;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--dxc"))
@@ -940,14 +1081,22 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
             o.runs = (u32)atoi(argv[++i]);
         else if (!strcmp(argv[i], "-v"))
             o.verbose = true;
-        else if (argv[i][0] != '-' && !o.out_dir)
+        else if (!strcmp(argv[i], "--stage") && i + 1 < argc) {
+            i++;
+            o.stages = !strcmp(argv[i], "cs")   ? 1u << SHADER_COMPUTE
+                       : !strcmp(argv[i], "ms") ? 1u << SHADER_MESH
+                                                : 0;
+            if (!o.stages)
+                sources = nullptr;
+        } else if (argv[i][0] != '-' && !o.out_dir)
             o.out_dir = argv[i];
         else
             sources = nullptr;
     }
     if (!sources || !o.runs) {
-        fprintf(stderr, "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--dxc] [--pso | --pso-ours | "
-                        "--pso-dxc] [-r <runs>] [-v]\n");
+        fprintf(stderr,
+                "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--dxc] [--pso | --pso-ours | "
+                "--pso-dxc] [--stage cs|ms] [-r <runs>] [-v]\n");
         return 1;
     }
     return dxil_all(sources, o, target);
