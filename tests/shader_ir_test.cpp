@@ -161,6 +161,25 @@ static void test_folding() {
     CHECK(ir_dxop(m, DXOP_FirstbitLo, IR_I32, &k0, 1) == i32c(0xFFFFFFFF));
     CHECK(ir_dxop(m, DXOP_FirstbitHi, IR_I32, &k6, 1) == i32c(25)); // counted from the top
     CHECK(ir_dxop(m, DXOP_FirstbitHi, IR_I32, &k0, 1) == i32c(0xFFFFFFFF));
+    // Roundings of float constants: ties to even (-0.5 to -0), down, up, toward zero; denormals and
+    // NaNs are left to the GPU.
+    struct Rounding {
+        u32 op, in, out;
+    };
+    static const Rounding k_roundings[] = {
+        {DXOP_Round_ne, 0xBF000000, 0x80000000}, {DXOP_Round_ne, 0x40200000, 0x40000000},
+        {DXOP_Round_ne, 0x3FC00000, 0x40000000}, {DXOP_Round_ne, 0x3F000000, 0x00000000},
+        {DXOP_Round_ne, 0xBEE66666, 0x80000000}, {DXOP_Round_ne, 0x4B000001, 0x4B000001},
+        {DXOP_Round_ni, 0xBF000000, 0xBF800000}, {DXOP_Round_pi, 0xBF000000, 0x80000000},
+        {DXOP_Round_pi, 0x3F000001, 0x3F800000}, {DXOP_Round_z, 0xC0300000, 0xC0000000},
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(k_roundings); i++) {
+        IrVal in = ir_const_f32(m, k_roundings[i].in);
+        CHECK(ir_dxop(m, k_roundings[i].op, IR_F32, &in, 1) == ir_const_f32(m, k_roundings[i].out));
+    }
+    IrVal denormal = ir_const_f32(m, 0x80000001);
+    u64 denormal_bits = 0;
+    CHECK(!ir_const_value(m, ir_dxop(m, DXOP_Round_ni, IR_F32, &denormal, 1), &denormal_bits));
     IrVal xf = ir_cast(m, IR_BITCAST, IR_F32, x);
     CHECK(ir_binop(m, IR_FMUL, xf, one) == xf);
     CHECK(ir_binop(m, IR_FADD, xf, ir_const_f32(m, 0x80000000)) == xf);
