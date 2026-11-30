@@ -216,9 +216,8 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         else if (recorded)
             LOG_I("gpu", "pipeline warm-up: all %u recorded compute pipelines are made for this driver",
                   recorded);
-        warm_log_close();
         free(w.entries);
-        return;
+        return; // the warm log stays open: the title's process notes the pipelines it makes
     }
 
     // Helpers on every core but two, as the shader workers' bursts: nothing else runs before the title.
@@ -253,7 +252,6 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         DestroyWindow(w.window);
     g_warmup = nullptr;
     DeleteFileW(list_path);
-    warm_log_close();
     free(w.entries);
     LOG_I("gpu",
           "pipeline warm-up: %u made, %u failed, %u skipped (program not in the shader cache), %u left; "
