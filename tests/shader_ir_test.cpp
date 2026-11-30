@@ -473,7 +473,8 @@ static void test_unreachable() {
     ir_ret(m);
     ir_optimize(m);
     CHECK(verifies(m));
-    CHECK(ir_block_count(m) == 3);
+    // dead and orphan are dropped; entry, a and join form a chain of unconditional branches: one block.
+    CHECK(ir_block_count(m) == 1);
     CHECK(count_opcode(m, IR_OP_PHI) == 0);
 
     // A loop nothing enters (its header's only predecessor is its latch): reads inside climb a cycle of
@@ -500,7 +501,8 @@ static void test_unreachable() {
     ir_ret(m);
     CHECK(verifies(m));
     ir_optimize(m);
-    CHECK(verifies(m) && ir_block_count(m) == 2);
+    // The loop is dropped and live merges into the entry.
+    CHECK(verifies(m) && ir_block_count(m) == 1);
 }
 
 // --- edge cases --------------------------------------------------------------------------------------------
@@ -1612,6 +1614,173 @@ static void interp_program(IrModule* m, InterpState& st, const u32 inputs[3]) {
 static RefState g_ref;
 static InterpState g_interp;
 
+// Control flow cleanup in ir_optimize: guards on one condition in a row (lane-masked writes) become one
+// region, branches on conditions numbering folds become plain ones, and chains of blocks merge.
+static void test_cfg_cleanup() {
+    IrModule* m = g_m;
+    begin(m);
+    IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 16); // array 0: the interpreter records its stores
+    IrVal x = thread_id(m, 0);
+    IrVal c = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
+    for (u32 k = 0; k < 4; k++) {
+        // Computed before each guard, so the joins between guards hold arithmetic: it moves up front.
+        IrVal value = ir_binop(m, IR_MUL, x, i32c(k + 3));
+        IrBlock then = ir_block(m), join = ir_block(m);
+        ir_cbr(m, c, then, join);
+        ir_seal(m, then);
+        ir_set_block(m, then);
+        ir_store(m, mem, i32c(k), value);
+        ir_br(m, join);
+        ir_seal(m, join);
+        ir_set_block(m, join);
+    }
+    // A condition only numbering finds constant: (x & 0) == 0 is built from a value numbered later.
+    IrVar v = ir_var(m, IR_I32);
+    ir_var_write(m, v, i32c(1));
+    IrBlock then = ir_block(m), join = ir_block(m);
+    ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_AND, x, i32c(0)), i32c(0)), then, join);
+    ir_seal(m, then);
+    ir_set_block(m, then);
+    ir_var_write(m, v, i32c(2));
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    ir_store(m, mem, i32c(10), ir_var_read(m, v));
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    // entry (cbr), the four stores, the rest.
+    CHECK(ir_block_count(m) == 3);
+    CHECK(count_opcode(m, IR_OP_CBR) == 1);
+    CHECK(count_opcode(m, IR_OP_STORE) == 5);
+    for (u32 input = 3; input < 40; input += 17) {
+        u32 inputs[3] = {input, 0, 0};
+        InterpState& st = g_interp;
+        interp_program(m, st, inputs);
+        u32 n = st.store_count;
+        bool inside = input < 8;
+        CHECK(!st.failed && n == (inside ? 5u : 1u));
+        for (u32 k = 0; inside && k < 4 && k < n; k++)
+            CHECK(st.stores[k][0] == k && st.stores[k][1] == input * (k + 3));
+        CHECK(n && st.stores[n - 1][0] == 10 && st.stores[n - 1][1] == 2);
+    }
+
+    // A guard reached through a block that defines what the guard's arithmetic reads: the guard's only
+    // predecessor is that block, not the one deciding the condition, so the arithmetic can't move up there.
+    begin(m);
+    mem = ir_array(m, IR_ARRAY_LOCAL, 16);
+    x = thread_id(m, 0);
+    c = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
+    {
+        IrBlock mid = ir_block(m), guard = ir_block(m), yes = ir_block(m), no = ir_block(m), out = ir_block(m);
+        ir_cbr(m, c, mid, out);
+        ir_seal(m, mid);
+        ir_set_block(m, mid);
+        IrVal loaded = ir_load(m, mem, x); // stays in mid: a memory read
+        ir_br(m, guard);
+        ir_seal(m, guard);
+        ir_set_block(m, guard);
+        IrVal sum = ir_binop(m, IR_ADD, loaded, i32c(7));
+        ir_cbr(m, c, yes, no);
+        ir_seal(m, yes);
+        ir_seal(m, no);
+        ir_set_block(m, yes);
+        ir_store(m, mem, i32c(0), sum);
+        ir_br(m, out);
+        ir_set_block(m, no);
+        ir_store(m, mem, i32c(1), sum);
+        ir_br(m, out);
+        ir_seal(m, out);
+        ir_set_block(m, out);
+        ir_ret(m);
+    }
+    ir_optimize(m);
+    CHECK(verifies(m));
+    for (u32 input = 3; input < 40; input += 17) {
+        u32 inputs[3] = {input, 0, 0};
+        InterpState& st = g_interp;
+        interp_program(m, st, inputs);
+        CHECK(!st.failed && st.store_count == (input < 8 ? 1u : 0u));
+        if (input < 8 && st.store_count)
+            CHECK(st.stores[0][0] == 0 && st.stores[0][1] == 7); // the local array starts zeroed
+    }
+
+    // Folds that replace division: unsigned division and remainder by powers of two, and 64-bit arithmetic
+    // whose high half is cut off.
+    begin(m);
+    x = thread_id(m, 0);
+    CHECK(ir_binop(m, IR_UDIV, x, i32c(8)) == ir_binop(m, IR_LSHR, x, i32c(3)));
+    CHECK(ir_binop(m, IR_UREM, x, i32c(8)) == ir_binop(m, IR_AND, x, i32c(7)));
+    CHECK(ir_binop(m, IR_UREM, x, i32c(1)) == i32c(0));
+    IrVal wide = ir_binop(m, IR_SHL, ir_cast(m, IR_ZEXT, IR_I64, x), ir_const_i64(m, 4));
+    wide = ir_binop(m, IR_ADD, wide, ir_const_i64(m, 0x100000040ull));
+    CHECK(ir_cast(m, IR_TRUNC, IR_I32, wide) ==
+          ir_binop(m, IR_ADD, ir_binop(m, IR_SHL, x, i32c(4)), i32c(0x40)));
+    // Compares decided by the lane index's range, once the wave size is known.
+    IrVal lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    IrVal upper = ir_binop(m, IR_ADD, lane, i32c(32)); // the lane's second console lane
+    CHECK(ir_icmp(m, IR_ICMP_EQ, upper, i32c(0)) != ir_const_bool(m, false));
+    ir_set_wave_lanes(m, 32);
+    CHECK(ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_ADD, lane, i32c(33)), i32c(0)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, lane, i32c(32)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_UGT, ir_binop(m, IR_SHL, ir_binop(m, IR_ADD, lane, i32c(32)), i32c(1)), i32c(63)) ==
+          ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_SLT, ir_binop(m, IR_AND, x, i32c(15)), i32c(16)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, lane, i32c(20)) != ir_const_bool(m, true)); // undecided
+    ir_set_wave_lanes(m, 0);
+    // lshr (and x, -32), 5 is lshr x, 5.
+    CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_AND, x, i32c(0xFFFFFFE0)), i32c(5)) ==
+          ir_binop(m, IR_LSHR, x, i32c(5)));
+    // Fast math (a module setting): x + 0, 0 + x, x * 0 and mad(0, y, z).
+    IrVal f = ir_cast(m, IR_BITCAST, IR_F32, x), g = ir_cast(m, IR_BITCAST, IR_F32, thread_id(m, 1));
+    IrVal fzero = ir_const_f32(m, 0), fneg_zero = ir_const_f32(m, 0x80000000);
+    CHECK(ir_binop(m, IR_FADD, f, fzero) != f); // exact: -0 + 0 is +0
+    CHECK(ir_binop(m, IR_FADD, f, fneg_zero) == f);
+    ir_set_fast_math(m, true);
+    CHECK(ir_binop(m, IR_FADD, fzero, f) == f);
+    CHECK(ir_binop(m, IR_FMUL, f, fneg_zero) == fzero);
+    IrVal mad[3] = {fzero, f, g};
+    CHECK(ir_dxop(m, DXOP_FMad, IR_F32, mad, 3) == g);
+    ir_set_fast_math(m, false);
+    CHECK(ir_binop(m, IR_FMUL, f, fzero) != fzero);
+    ir_ret(m);
+
+    // Invariant reads (ir_dxop_invariant) are numbered across blocks; ordinary reads only between side
+    // effects in one block.
+    for (u32 invariant = 0; invariant < 2; invariant++) {
+        begin(m);
+        u32 bind[4] = {0, 0, 101, 0};
+        IrVal args[3] = {ir_const_struct(m, IR_RESBIND, bind, 4), i32c(0), ir_const_bool(m, false)};
+        IrVal handle = ir_dxop(m, DXOP_CreateHandleFromBinding, IR_VOID, args, 3);
+        IrVal load[5] = {handle, thread_id(m, 0), ir_undef(m, IR_I32), i32c(1), i32c(4)};
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 4);
+        IrVal first = invariant ? ir_dxop_invariant(m, DXOP_RawBufferLoad, IR_I32, load, 5)
+                                : ir_dxop(m, DXOP_RawBufferLoad, IR_I32, load, 5);
+        ir_store(m, out, i32c(0), ir_extract(m, first, 0));
+        IrBlock then = ir_block(m), join = ir_block(m);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, thread_id(m, 1), i32c(0)), then, join);
+        ir_seal(m, then);
+        ir_set_block(m, then);
+        IrVal again = invariant ? ir_dxop_invariant(m, DXOP_RawBufferLoad, IR_I32, load, 5)
+                                : ir_dxop(m, DXOP_RawBufferLoad, IR_I32, load, 5);
+        ir_store(m, out, i32c(1), ir_extract(m, again, 0));
+        ir_br(m, join);
+        ir_seal(m, join);
+        ir_set_block(m, join);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        u32 loads = 0;
+        for (u32 b = 0; b < ir_block_count(m); b++)
+            for (u32 i = 0; i < ir_inst_count(m, b); i++)
+                loads += ir_inst(m, b, i).opcode == IR_OP_DXOP && ir_inst(m, b, i).aux == DXOP_RawBufferLoad;
+        CHECK(loads == (invariant ? 1u : 2u));
+    }
+    begin(m);
+    IrVal ops[1] = {i32c(0)};
+    CHECK(!ir_dxop_invariant(m, DXOP_ThreadId, IR_VOID, ops, 1) && ir_error(m)); // not a memory read
+}
+
 static void test_random_programs() {
     IrModule* m = g_m;
     Rng r = {0x5EED1234ABCDull};
@@ -1740,6 +1909,7 @@ void test_shader_ir() {
     test_verify_catches();
     test_dump();
     test_random_programs();
+    test_cfg_cleanup();
     test_speed();
     ir_destroy(g_m);
     g_m = nullptr;

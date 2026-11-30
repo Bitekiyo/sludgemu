@@ -78,7 +78,7 @@ static const u32 k_dead_scc[] = {
 
 // ... and here a branch does.
 static const u32 k_live_scc[] = {
-    0x7d8800a8,             // v_cmp_gt_u32_e32 vcc, 40, v0
+    0x7d880094,             // v_cmp_gt_u32_e32 vcc, 20, v0 (decided in neither half: lanes 0-31, 32-63)
     0x878a7e6a,             // s_and_b64 s[10:11], vcc, exec
     0xbf850001,             // s_cbranch_scc1 1 (over the v_mov)
     0x7e080280,             // v_mov_b32_e32 v4, 0
