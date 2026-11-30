@@ -11,6 +11,7 @@
 #include "common/log.h"
 #include "core/memory.h"
 #include "generated/shader_translator_hash.h"
+#include "gpu/pipeline_book.h"
 #include "gpu/shader_schedule.h"
 #include "shader/dxil/dxil_from_ir.h"
 #include "shader/rdna.h"
@@ -1171,6 +1172,8 @@ static void open_cache(const wchar_t* root, IDxcCompiler3* compiler) {
     }
     g_cache_open = true;
     LOG_I("gpu", "shader cache: %ls", shader_cache_folder());
+    // The pipeline book refers to programs of this generation: it lives and goes with them.
+    pipeline_book_open(shader_cache_folder(), generation);
     gpu_job_queue_background(prune_cache, nullptr);
 }
 

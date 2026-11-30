@@ -593,6 +593,7 @@ struct ConsoleRootSignature {
     const D3D12_ROOT_SIGNATURE_DESC1* desc; // owned by `deserializer`
     ID3D12VersionedRootSignatureDeserializer* deserializer;
     ID3D12RootSignature* desktop;
+    ID3DBlob* desktop_blob; // `desktop` serialized, for the pipeline book (gpu/pipeline_book.h)
     u8 constant_offset[ROOT_MAX_PARAMETERS]; // root constants: where each parameter's values start
 
     ConsoleRootLayout layout;                  // for shader translation
@@ -612,6 +613,7 @@ struct ConsoleRootSignature {
         u8* sets;
         u32 sets_size;
         ID3D12RootSignature* desktop;
+        ID3DBlob* blob; // serialized
     }* variants;
 };
 
@@ -623,9 +625,10 @@ struct SamplerSet {
 };
 
 // The desktop signature for pipelines whose programs have these inline samplers: the translated
-// signature itself without any. Nullptr (logged) if it can't be made.
+// signature itself without any. Nullptr (logged) if it can't be made. `serialized`, if given, gets its
+// serialized form (owned by `rs`).
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count);
+                                                    u32 set_count, ID3DBlob** serialized = nullptr);
 
 void console_root_signature_init();
 
@@ -722,6 +725,7 @@ struct ConsolePipelineState {
     bool listed;
     u64 created_us;                    // shader_wait_now_us() at creation, for the log of long waits
     volatile long dispatch_remembered; // compute: dispatched, and remembered for later runs
+    u64 book_signature; // compute: its desktop root signature in the pipeline book (set before READY)
 
     // Variants are only added (under the lock), each filled in before the count that publishes it:
     // draws find theirs without locking.

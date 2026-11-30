@@ -77,15 +77,18 @@ static void root_signature_destroy(void* object) {
     ConsoleRootSignature* rs = (ConsoleRootSignature*)object;
     for (u32 i = 0; i < rs->variant_count; i++) {
         gpu_retire(rs->variants[i].desktop);
+        rs->variants[i].blob->Release();
         free(rs->variants[i].sets);
     }
     free(rs->variants);
+    if (rs->desktop_blob)
+        rs->desktop_blob->Release();
     if (rs->deserializer)
         rs->deserializer->Release();
 }
 
 static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerSet* sets, u32 set_count,
-                                        ID3D12RootSignature** out);
+                                        ID3D12RootSignature** out, ID3DBlob** serialized);
 
 // The sets as one byte string (each set's visibility, count and samplers), which identifies a variant.
 static u32 flatten_sets(const SamplerSet* sets, u32 set_count, u8* out) {
@@ -102,7 +105,7 @@ static u32 flatten_sets(const SamplerSet* sets, u32 set_count, u8* out) {
 
 // Under the variant lock.
 static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 size,
-                        ID3D12RootSignature* desktop) {
+                        ID3D12RootSignature* desktop, ID3DBlob* blob) {
     if (rs->variant_count == rs->variant_capacity) {
         u32 capacity = rs->variant_capacity ? rs->variant_capacity * 2 : 8;
         void* grown = realloc(rs->variants, capacity * sizeof(*rs->variants));
@@ -115,7 +118,7 @@ static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 s
     if (!copy)
         return false;
     memcpy(copy, sets, size);
-    rs->variants[rs->variant_count++] = {key, copy, size, desktop};
+    rs->variants[rs->variant_count++] = {key, copy, size, desktop, blob};
     // Each variant means root signature switches between draws: worth knowing when there are many.
     u32 n = rs->variant_count;
     if (n >= 16 && (n & (n - 1)) == 0)
@@ -124,12 +127,15 @@ static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 s
 }
 
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count) {
+                                                    u32 set_count, ID3DBlob** serialized) {
     u32 samplers = 0;
     for (u32 i = 0; i < set_count; i++)
         samplers += sets[i].count;
-    if (!samplers)
+    if (!samplers) {
+        if (serialized)
+            *serialized = rs->desktop_blob;
         return rs->desktop;
+    }
     if (set_count > ROOT_MAX_SAMPLER_SETS) {
         LOG_W_ONCE("d3d12", "pipeline with inline samplers in %u stages; pipelines skipped", set_count);
         return nullptr;
@@ -148,18 +154,25 @@ ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, co
 
     AcquireSRWLockExclusive(&rs->variant_lock);
     ID3D12RootSignature* desktop = nullptr;
+    ID3DBlob* blob = nullptr;
     for (u32 i = 0; i < rs->variant_count && !desktop; i++) {
         const ConsoleRootSignature::SignatureVariant& v = rs->variants[i];
-        if (v.key == key && v.sets_size == size && memcmp(v.sets, flat, size) == 0)
+        if (v.key == key && v.sets_size == size && memcmp(v.sets, flat, size) == 0) {
             desktop = v.desktop;
+            blob = v.blob;
+        }
     }
-    if (!desktop && SUCCEEDED(create_desktop_signature(rs, sets, set_count, &desktop)) &&
-        !add_variant(rs, key, flat, size, desktop)) {
+    if (!desktop && SUCCEEDED(create_desktop_signature(rs, sets, set_count, &desktop, &blob)) &&
+        !add_variant(rs, key, flat, size, desktop, blob)) {
         LOG_E("d3d12", "out of memory for a root signature variant");
         gpu_retire(desktop);
+        blob->Release();
         desktop = nullptr;
+        blob = nullptr;
     }
     ReleaseSRWLockExclusive(&rs->variant_lock);
+    if (serialized)
+        *serialized = blob;
     return desktop;
 }
 
@@ -243,7 +256,7 @@ static void console_layout(const D3D12_ROOT_SIGNATURE_DESC1& desc, ConsoleRootLa
 // The desktop signature translated shaders use: user data as root constants, then the root
 // descriptors, the console's static samplers, programs' inline samplers, and directly indexed heaps.
 static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerSet* sets, u32 set_count,
-                                        ID3D12RootSignature** out) {
+                                        ID3D12RootSignature** out, ID3DBlob** serialized) {
     const D3D12_ROOT_SIGNATURE_DESC1& desc = *rs->desc;
     // The user data image starts at s0; compute shaders put root parameters lower than graphics ones,
     // so the image covers the graphics layout, the longer one.
@@ -368,9 +381,13 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
     }
     hr = gpu_device()->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                            IID_PPV_ARGS(out));
-    blob->Release();
-    if (FAILED(hr))
+    if (FAILED(hr)) {
         LOG_E("d3d12", "CreateRootSignature failed (0x%08lx)", (unsigned long)hr);
+        blob->Release();
+        return hr;
+    }
+    // Kept: the pipeline book stores it, so that pipelines can be made again before titles start.
+    *serialized = blob;
     return hr;
 }
 
@@ -407,7 +424,7 @@ HRESULT console_create_root_signature(ConsoleDevice* device, const void* blob, u
     rs->layout = layout;
     // Without a desktop signature the title still gets its object; draws using it are skipped.
     InitializeSRWLock(&rs->variant_lock);
-    if (SUCCEEDED(create_desktop_signature(rs, nullptr, 0, &rs->desktop)))
+    if (SUCCEEDED(create_desktop_signature(rs, nullptr, 0, &rs->desktop, &rs->desktop_blob)))
         console_private(rs)->desktop = rs->desktop; // the object owns it from here
     u32 constants = 0;
     for (u32 i = 0; i < rs->desc->NumParameters && i < ROOT_MAX_PARAMETERS; i++) {

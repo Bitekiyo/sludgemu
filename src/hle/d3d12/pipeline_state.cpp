@@ -26,7 +26,10 @@
 // Desktop pipelines themselves aren't kept on disk here: drivers keep compiled pipelines in disk
 // caches of their own, keyed by the same inputs, so remaking one drawn in an earlier run is quick. A
 // pipeline library (ID3D12PipelineLibrary) would duplicate that as one blob, written whole and thrown
-// away whenever the driver changes.
+// away whenever the driver changes. What it takes to make each desktop compute pipeline again without
+// the title (its program, its desktop root signature) goes to the pipeline book, with the time the
+// driver took over it: with a cold driver cache they are made before the title starts
+// (gpu/pipeline_warmup.h).
 
 #include <stddef.h>
 #include <stdio.h>
@@ -36,6 +39,7 @@
 #include "common/log.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
+#include "gpu/pipeline_book.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -1105,6 +1109,8 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
     return v;
 }
 
+static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms);
+
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
     v->signature = signature;
     v->desktop = desktop;
@@ -1126,12 +1132,24 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v) {
                                  : pso->mesh  ? D3D12_SHADER_VISIBILITY_MESH
                                               : D3D12_SHADER_VISIBILITY_VERTEX};
     }
-    ID3D12RootSignature* signature = console_root_signature_desktop(pso->root_signature, sets, set_count);
+    ID3DBlob* serialized = nullptr;
+    ID3D12RootSignature* signature =
+        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
     ID3D12PipelineState* desktop = nullptr;
-    if (signature)
-        desktop = pso->compute ? create_compute(pso, signature)
-                  : pso->mesh  ? create_mesh(pso, v->outputs, signature)
-                               : create_graphics(pso, v->outputs, signature);
+    if (signature && pso->compute) {
+        // Timed for the pipeline book: the longest of these decide what is made before titles start.
+        LARGE_INTEGER start, end, frequency;
+        QueryPerformanceCounter(&start);
+        desktop = create_compute(pso, signature);
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        if (desktop && serialized)
+            note_compute_pipeline(pso, serialized,
+                                  (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart));
+    } else if (signature) {
+        desktop =
+            pso->mesh ? create_mesh(pso, v->outputs, signature) : create_graphics(pso, v->outputs, signature);
+    }
     finish_variant(v, desktop, signature);
 }
 
@@ -1299,12 +1317,16 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
     return v->desktop;
 }
 
+static void note_dispatched(const ConsolePipelineState* pso);
+
 // Compute pipelines are built ahead as soon as they are created, not for their first dispatch, so the
-// first dispatch remembers them (once per pipeline): later runs build them before the others.
+// first dispatch remembers them (once per pipeline): later runs build them before the others, and make
+// them first before titles start.
 static void remember_dispatched(ConsolePipelineState* pso, const PipelineVariant* v) {
     if (!pso->compute || !v || pso->dispatch_remembered || InterlockedExchange(&pso->dispatch_remembered, 1))
         return;
     remember_variant(pso, v->outputs);
+    note_dispatched(pso);
 }
 
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
@@ -1433,6 +1455,64 @@ static void remember_variant(const ConsolePipelineState* pso, const PipelineOutp
     memcpy(record->data, &key, sizeof(key));
     if (!gpu_job_queue_background(append_record_job, record))
         free(record);
+}
+
+// --- the pipeline book -------------------------------------------------------------------------------
+
+struct BookJob {
+    BookPipeline entry;
+    u32 blob_size; // the root signature, if the book doesn't have it, follows
+};
+
+static void book_job(void* context) {
+    BookJob* job = (BookJob*)context;
+    pipeline_book_note(job->entry, job->blob_size ? job + 1 : nullptr, job->blob_size);
+    free(job);
+}
+
+// Queues a note for the book, which writes the file: in the background (the write may block, and this
+// may be a title thread or a worker whose next job a draw waits for).
+static void queue_book_note(const BookPipeline& entry, const void* blob, u32 blob_size) {
+    if (!pipeline_book_would_change(entry))
+        return; // nearly always, past the first run: nothing to allocate or write
+    if (blob && pipeline_book_knows_signature(entry.signature))
+        blob_size = 0;
+    BookJob* job = (BookJob*)malloc(sizeof(BookJob) + (blob ? blob_size : 0));
+    if (!job)
+        return;
+    job->entry = entry;
+    job->blob_size = blob ? blob_size : 0;
+    if (job->blob_size)
+        memcpy(job + 1, blob, blob_size);
+    if (!gpu_job_queue_background(book_job, job))
+        free(job);
+}
+
+// A desktop compute pipeline was made, the driver taking `driver_ms`. Runs on the worker that made it,
+// before the variant is published (dispatches read book_signature after that).
+static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms) {
+    const ShaderProgram* cs = pso->programs[0];
+    if (!pso->identity || !cs)
+        return;
+    BookPipeline entry = {};
+    entry.identity = pso->identity;
+    entry.signature = book_hash(signature->GetBufferPointer(), signature->GetBufferSize());
+    entry.program = cs->key;
+    entry.code_size = cs->code_size;
+    entry.driver_ms = driver_ms;
+    pso->book_signature = entry.signature;
+    queue_book_note(entry, signature->GetBufferPointer(), (u32)signature->GetBufferSize());
+}
+
+// The pipeline's first dispatch (once per pipeline; its desktop pipeline is made).
+static void note_dispatched(const ConsolePipelineState* pso) {
+    if (!pso->identity || !pso->book_signature)
+        return;
+    BookPipeline entry = {};
+    entry.identity = pso->identity;
+    entry.signature = pso->book_signature;
+    entry.flags = BOOK_DISPATCHED;
+    queue_book_note(entry, nullptr, 0);
 }
 
 // Field by field: the descriptions have padding, which titles leave as it was on their side.
