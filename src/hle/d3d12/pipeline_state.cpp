@@ -1476,10 +1476,13 @@ static void book_job(void* context) {
 // background (the write may block, and this may be a title thread or a worker whose next job a draw
 // waits for).
 static void queue_book_note(const BookPipeline& entry, const void* blob, u32 blob_size) {
-    if (!pipeline_book_would_change(entry) && (!entry.program || pipeline_warm_has(book_entry_id(entry))))
+    // A signature the book lacks is noted even when the entry is known (an earlier note of it was lost).
+    bool new_signature = blob && pipeline_book_needs_signature(entry.signature, blob_size);
+    if (!new_signature && !pipeline_book_would_change(entry) &&
+        (!entry.program || pipeline_warm_has(book_entry_id(entry))))
         return; // nearly always, past the first run: nothing to allocate or write
-    if (blob && pipeline_book_knows_signature(entry.signature))
-        blob_size = 0;
+    if (!new_signature)
+        blob = nullptr;
     BookJob* job = (BookJob*)malloc(sizeof(BookJob) + (blob ? blob_size : 0));
     if (!job)
         return;
