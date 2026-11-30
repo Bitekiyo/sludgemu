@@ -97,6 +97,13 @@ struct AllocatorChunk {
     u32 size;
 };
 
+// GPU memory of our own for work recordings add (checked indirect records), also used front to back and
+// rewound when the allocator is reset: desktop-only buffers allowing unordered access.
+struct AllocatorScratch {
+    ID3D12Resource* buffer;
+    u32 size;
+};
+
 struct ConsoleCommandAllocator {
     ConsoleObjectHeader header;
 
@@ -108,11 +115,20 @@ struct ConsoleCommandAllocator {
     u32 chunk_count;
     u32 current_chunk; // the chunk allocations come from
     u32 chunk_used;    // bytes of it handed out
+    AllocatorScratch* scratch;
+    u32 scratch_count;
+    u32 scratch_current; // as current_chunk / chunk_used, for `scratch`
+    u32 scratch_used;
 };
 
 // `size` bytes at `alignment` (a power of two, at most 64 KiB) from the allocator's memory, valid until
 // it is reset; nullptr when out of memory.
 void* console_allocator_allocate(ConsoleCommandAllocator* allocator, u32 size, u32 alignment);
+
+// `size` bytes (16-byte aligned) of desktop GPU memory for unordered access, valid until the allocator is
+// reset: `offset` into `buffer` (borrowed). False (logged) without memory.
+bool console_allocator_scratch(ConsoleCommandAllocator* allocator, u64 size, ID3D12Resource** buffer,
+                               u64* offset);
 
 // The command buffer write cursor of a console command list. Inlined title code writes packets only
 // while current < limit_draw / limit_api; we keep them null.
@@ -552,6 +568,7 @@ struct ConsoleQueryHeap {
 enum IndirectWork : u8 {
     INDIRECT_NONE, // no desktop equivalent: skipped
     INDIRECT_DRAW,
+    INDIRECT_DRAW_INDEXED,
     INDIRECT_DISPATCH,
     INDIRECT_DISPATCH_MESH,
 };
@@ -564,7 +581,9 @@ struct ConsoleCommandSignature {
     D3D12_INDIRECT_ARGUMENT_DESC* arguments;
     void* root_signature; // console root signature (referenced), or nullptr
     // Signatures of one draw, dispatch or mesh dispatch, whose records desktop D3D12 reads as they are:
-    // the desktop signature (else nullptr) and the work it does.
+    // the desktop signature (else nullptr) and the work it does. Records of all but non-indexed draws
+    // are checked first (gpu/indirect_check.h): their desktop signature reads the checked copies, records
+    // packed at their own size, rather than the title's stride.
     ID3D12CommandSignature* desktop;
     IndirectWork work;
 };

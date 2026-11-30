@@ -167,6 +167,8 @@ add_executable(sludgemu WIN32
     gpu/list_pool.cpp
     gpu/texture_untile.h
     gpu/texture_untile.cpp
+    gpu/indirect_check.h
+    gpu/indirect_check.cpp
     gpu/gpu_window.h
     gpu/gpu_window.cpp
     gpu/tile_pool.h
@@ -226,6 +228,7 @@ endfunction()
 sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
+sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # The shader cache generation: a hash of every source that can change what a translated program comes

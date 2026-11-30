@@ -6,6 +6,7 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "gpu/indirect_check.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 
@@ -31,6 +32,7 @@ static void command_signature_destroy(void* object) {
 }
 
 void console_command_signature_init() {
+    gpu_indirect_check_init(gpu_device());
     g_command_signature_table = console_build_table("ID3D12CommandSignature", k_command_signature_entries,
                                                     ARRAY_COUNT(k_command_signature_entries), nullptr, 0);
 }
@@ -40,7 +42,8 @@ void console_command_signature_init() {
 
 // The desktop signature for a console signature of one draw or dispatch, whose records desktop reads
 // the same way. Other signatures (several arguments, console-only ones) get none: their indirect work
-// is skipped.
+// is skipped. Non-indexed draws are read where the title put them; the other records are checked first
+// and read from the checked copies (gpu/indirect_check.h), packed at their own size.
 static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                  IndirectWork* work) {
     *work = INDIRECT_NONE;
@@ -48,26 +51,33 @@ static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_D
         return nullptr;
     D3D12_INDIRECT_ARGUMENT_DESC argument = {};
     u32 type = (u32)desc->pArgumentDescs[0].Type;
+    u32 stride = desc->ByteStride;
     switch (type) {
     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
-        argument.Type = (D3D12_INDIRECT_ARGUMENT_TYPE)type;
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         *work = INDIRECT_DRAW;
+        break;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+        *work = INDIRECT_DRAW_INDEXED;
+        stride = gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW_INDEXED);
         break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
     case CONSOLE_INDIRECT_DISPATCH_SINGLE:
         argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
         *work = INDIRECT_DISPATCH;
+        stride = gpu_indirect_check_record_bytes(INDIRECT_CHECK_DISPATCH);
         break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
         argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
         *work = INDIRECT_DISPATCH_MESH;
+        stride = gpu_indirect_check_record_bytes(INDIRECT_CHECK_DISPATCH_MESH);
         break;
     default:
         return nullptr;
     }
     D3D12_COMMAND_SIGNATURE_DESC d = {};
-    d.ByteStride = desc->ByteStride;
+    d.ByteStride = stride;
     d.NumArgumentDescs = 1;
     d.pArgumentDescs = &argument;
     ID3D12CommandSignature* desktop = nullptr;
