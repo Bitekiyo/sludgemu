@@ -383,10 +383,10 @@ void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
         return;
     route_misses(); // from copies recorded before
     u32 slot = (u32)InterlockedIncrement(&g_dir.next_slot) % REPORT_SLOTS;
-    buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
     list->CopyBufferRegion(g_dir.readback, (u64)slot * REPORT_SLOT_BYTES, g_dir.misses, 0,
                            SHADER_DIRECTORY_MISS_BYTES);
     buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                   D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+                   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 }
