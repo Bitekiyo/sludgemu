@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/address_directory.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
@@ -304,6 +305,18 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
         graphics ? l->SetGraphicsRootShaderResourceView(rs->shadow_parameter, resources->shadow_gpu)
                  : l->SetComputeRootShaderResourceView(rs->shadow_parameter, resources->shadow_gpu);
     }
+    // The address directory and its miss record (gpu/address_directory.h), the same for every heap.
+    u64 directory = gpu_directory_address();
+    if (rs->directory_parameter >= 0 && directory) {
+        u64 misses = gpu_directory_misses_address();
+        if (graphics) {
+            l->SetGraphicsRootShaderResourceView(rs->directory_parameter, directory);
+            l->SetGraphicsRootUnorderedAccessView(rs->directory_parameter + 1, misses);
+        } else {
+            l->SetComputeRootShaderResourceView(rs->directory_parameter, directory);
+            l->SetComputeRootUnorderedAccessView(rs->directory_parameter + 1, misses);
+        }
+    }
 }
 
 // Sets everything the list had set on a fresh desktop list.
@@ -402,6 +415,8 @@ static void release_segment_fences(ConsoleCommandList* self) {
 // submissions (see ListSegment::closed), logged with what desktop D3D12 said.
 static void close_segment(ConsoleCommandList* self) {
     ListSegment& seg = self->segments[self->segment_count - 1];
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
+        gpu_directory_report(self->desktop, false);
     HRESULT hr = self->desktop->Close();
     seg.closed = SUCCEEDED(hr);
     if (FAILED(hr) && !gpu_device_lost(hr)) {

@@ -5,6 +5,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/address_directory.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
 #include "gpu/tile_pool.h"
@@ -122,6 +123,7 @@ static struct {
     Array<u64> work;  // unit keys (UNIT_LISTED)
     Array<PendingMap> maps;
     Array<StalePage> stale;
+    Array<u64> directory_pages; // title pages whose way changed: the address directory follows at the flush
     // The page tables' queue (a copy queue) and what runs on it.
     ID3D12CommandQueue* queue;
     u32 slot;
@@ -348,7 +350,17 @@ static bool entry_mapped(u32 entry) {
     return entry && value != ENTRY_EMPTY && value != ENTRY_STALE && value != ENTRY_WINDOW;
 }
 
+// The address directory follows the page at `va` at the next flush. Page tables lock held.
+static void directory_mark(u64 va) {
+    g_pt.directory_pages.push(va);
+}
+
+static u64 page_address(u32 index, u32 page) {
+    return ((u64)index << SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
+}
+
 static void set_entry(u32 index, u32 page, u32 entry) {
+    directory_mark(page_address(index, page));
     Segment& s = g_pt.segments[index];
     u32 old = s.entries[page];
     s.entries[page] = entry;
@@ -475,8 +487,10 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     if (ok && !any_tiled && (any_window || prefers_window(address, size))) {
         GpuAddress w;
         if (gpu_translate_contiguous(address, size, &w)) {
-            for (u32 p = first; p <= last; p++)
+            for (u32 p = first; p <= last; p++) {
                 s.entries[p] = ENTRY_WINDOW;
+                directory_mark(page_address((u32)index, p));
+            }
             ReleaseSRWLockExclusive(&g_pt.lock);
             *out = w;
             return true;
@@ -573,6 +587,7 @@ static void stale_pages(u32 index, u64 base, u64 size) {
             continue;
         if (value == ENTRY_WINDOW) {
             s.entries[page] = 0; // windows follow mappings themselves; the next access routes it again
+            directory_mark(va);
             continue;
         }
         if (value != ENTRY_EMPTY) {
@@ -918,6 +933,31 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
 
 // Maps what was translated and uploads what the CPU wrote since the last time, on the page tables'
 // queue; title work submitted from then on waits for it (g_pt.last_submission). Page tables lock held.
+// Where the GPU reads title page `va` now, for the address directory: through a segment page mapped to a
+// tile (the segment starting in the page's granule, else the one reaching into it), through a window, or
+// nowhere (routed nowhere yet, or nothing mapped there). Page tables lock held.
+static void directory_update(u64 va) {
+    u64 index = va >> SEGMENT_SHIFT;
+    u32 entries[2] = {};
+    for (u64 k = 0; k < 2 && k <= index; k++) {
+        if (index - k >= MAX_SEGMENTS || !g_pt.segments[index - k].buffer)
+            continue;
+        const Segment& s = g_pt.segments[index - k];
+        u64 offset = va - ((index - k) << SEGMENT_SHIFT);
+        entries[k] = s.entries[offset >> MEM_PAGE_SHIFT];
+        if (entry_mapped(entries[k])) {
+            gpu_directory_set(va, s.buffer, offset);
+            return;
+        }
+    }
+    GpuAddress w;
+    bool windowed = (entries[0] & ENTRY_VALUE) == ENTRY_WINDOW || (entries[1] & ENTRY_VALUE) == ENTRY_WINDOW;
+    if (windowed && gpu_window_find(va, &w))
+        gpu_directory_set(va, w.buffer, w.offset);
+    else
+        gpu_directory_set(va, nullptr, 0);
+}
+
 static void flush_locked() {
     for (u32 i = 0; i < g_pt.stale.count; i++) {
         const StalePage& p = g_pt.stale.items[i];
@@ -927,11 +967,16 @@ static void flush_locked() {
             set_entry(p.segment, p.page, ENTRY_EMPTY); // no longer graphics memory
     }
     g_pt.stale.count = 0;
-    if (!g_pt.work.count && !g_pt.maps.count)
+    // Entries change on the CPU now and go up with this flush's list, after its mappings and uploads.
+    for (u32 i = 0; i < g_pt.directory_pages.count; i++)
+        directory_update(g_pt.directory_pages.items[i]);
+    g_pt.directory_pages.count = 0;
+    if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending())
         return;
     CopyList& l = g_pt.lists[g_pt.next_list];
     bool recording = begin_list(l);
     bool copied = recording && record_units(l.list);
+    copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
     if (recording)
         l.list->Close();
     if (!copied && !g_pt.maps.count)
@@ -957,7 +1002,8 @@ static void flush_locked() {
 }
 
 static bool work_pending() {
-    return g_pt.work.count || g_pt.maps.count || g_pt.stale.count;
+    return g_pt.work.count || g_pt.maps.count || g_pt.stale.count || g_pt.directory_pages.count ||
+           gpu_directory_pending();
 }
 
 // Flushes what is pending and returns the page table work submitted so far. Under the lock: another
@@ -986,6 +1032,14 @@ void gpu_page_tables_release() {
     u64 last = flush();
     if (last && gpu_queue_completed(g_pt.slot) < last)
         gpu_queue_wait(g_pt.slot, last); // the page tables' queue never waits for anything: no deadlock
+}
+
+bool gpu_page_tables_route(u64 address) {
+    MemRange range;
+    if (!g_pt.live || !mem_query_range((const void*)address, &range) || !(range.flags & MEM_RANGE_GPU))
+        return false;
+    GpuAddress out;
+    return gpu_translate(ALIGN_DOWN(address, MEM_PAGE_SIZE), MEM_PAGE_SIZE, GPU_READ, &out);
 }
 
 // --- taken pages -------------------------------------------------------------------------------------

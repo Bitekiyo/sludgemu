@@ -1,0 +1,392 @@
+#include "gpu/address_directory.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "common/log.h"
+#include "gpu/page_tables.h"
+#include "shader/translate.h"
+
+// --- layout ------------------------------------------------------------------------------------------
+
+#define BLOCK_ENTRIES (SHADER_DIRECTORY_BLOCK_BYTES / 4)
+#define MAX_BLOCKS    64 // block 0 (zeros) and a block per granule in use: 126 GiB of graphics address space
+#define CHUNK_ENTRIES 1024 // entries uploaded together (4 KiB)
+#define BLOCK_CHUNKS  (BLOCK_ENTRIES / CHUNK_ENTRIES)
+#define HEADER_DWORDS (SHADER_DIRECTORY_BLOCKS_OFFSET / 4)
+#define GRANULE_DWORD (SHADER_DIRECTORY_GRANULES_OFFSET / 4)
+#define DIRECTORY_BYTES ((u64)SHADER_DIRECTORY_BLOCKS_OFFSET + (u64)MAX_BLOCKS * SHADER_DIRECTORY_BLOCK_BYTES)
+
+static_assert(BLOCK_CHUNKS <= 32, "a block's dirty chunks are bits of a u32");
+static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "the granule table fits");
+
+// Views are raw views of at most 2^27 dwords (the desktop's buffer view limit): a buffer is seen through a
+// view per 512 MiB part, and a page's index in its view takes 13 bits of the entry's 16.
+#define VIEW_PART_SHIFT 29
+
+// The miss record's copies for the CPU (see gpu_directory_report).
+#define REPORT_SLOTS       4
+#define REPORT_SLOT_BYTES  256
+#define REPORT_INTERVAL_MS 1000
+
+static_assert(SHADER_DIRECTORY_MISS_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
+
+struct View {
+    ID3D12Resource* buffer; // a reference of ours, null for a free slot
+    u32 part;               // which 512 MiB of it
+    u32 users;              // entries naming it
+    GpuRetirePoint freed;   // free slots: when the GPU is done with work that may still read the view
+    bool used;              // ever held a view (else free right away)
+};
+
+#define MAX_HEAPS 16
+
+static struct {
+    SRWLOCK lock;
+    ID3D12Resource* directory;
+    ID3D12Resource* misses;
+    ID3D12Resource* readback;
+    const u32* copies;                // the readback's slots, mapped
+    ID3D12DescriptorHeap* views_heap; // CPU-only: each view as written into the shader-visible heaps
+    u64 views_cpu;
+    u32 stride;
+    View views[GPU_DIRECTORY_VIEWS];
+    u32 views_high; // slots below it have been used
+    u32 last_view;  // the view the last change named (changes come in runs over one buffer)
+    ID3D12DescriptorHeap* heaps[MAX_HEAPS];
+    u32 heap_count;
+    // The CPU's copy: the header (view base, granule table) and the blocks, with what changed since the
+    // last upload.
+    u32 header[HEADER_DWORDS];
+    bool header_dirty;
+    u32* blocks[MAX_BLOCKS];
+    u32 block_count;
+    u32 dirty[MAX_BLOCKS]; // per block, a bit per chunk
+    bool pending;
+    // Reports.
+    volatile s64 next_report;
+    volatile long next_slot;
+    u32 reported; // misses counted by the last report
+} g_dir = {SRWLOCK_INIT};
+
+static ID3D12Resource* create_buffer(D3D12_HEAP_TYPE type, u64 size, D3D12_RESOURCE_FLAGS flags,
+                                     const char* name) {
+    D3D12_HEAP_PROPERTIES heap = {type};
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    ID3D12Resource* buffer = nullptr;
+    if (FAILED(gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                      D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                      nullptr, IID_PPV_ARGS(&buffer))))
+        return nullptr;
+    gpu_set_name(buffer, "%s", name);
+    return buffer;
+}
+
+void gpu_directory_init() {
+    ID3D12Device13* device = gpu_device();
+    if (!device || g_dir.directory)
+        return;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, GPU_DIRECTORY_VIEWS,
+                                     D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    ID3D12Resource* directory = create_buffer(D3D12_HEAP_TYPE_DEFAULT, DIRECTORY_BYTES,
+                                              D3D12_RESOURCE_FLAG_NONE, "address directory");
+    g_dir.misses = create_buffer(D3D12_HEAP_TYPE_DEFAULT, REPORT_SLOT_BYTES,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, "address directory misses");
+    g_dir.readback = create_buffer(D3D12_HEAP_TYPE_READBACK, REPORT_SLOTS * REPORT_SLOT_BYTES,
+                                   D3D12_RESOURCE_FLAG_NONE, "address directory miss copies");
+    void* copies = nullptr;
+    if (!directory || !g_dir.misses || !g_dir.readback ||
+        FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dir.views_heap))) ||
+        FAILED(g_dir.readback->Map(0, nullptr, &copies))) {
+        LOG_E("gpu", "cannot create the address directory; translated programs reading memory at computed "
+                     "addresses read zeros");
+        if (directory)
+            directory->Release();
+        return;
+    }
+    memset(copies, 0, REPORT_SLOTS * REPORT_SLOT_BYTES);
+    g_dir.copies = (const u32*)copies;
+    g_dir.views_cpu = g_dir.views_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    g_dir.stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    // View 0, the null view: reads through it return zeros.
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    device->CreateShaderResourceView(nullptr, &d, {g_dir.views_cpu});
+    g_dir.views[0].used = true;
+    g_dir.views_high = 1;
+    g_dir.block_count = 1; // block 0: zeros
+    g_dir.header[0] = GPU_DIRECTORY_VIEW_BASE;
+    g_dir.header_dirty = true;
+    g_dir.pending = true;
+    g_dir.directory = directory; // published last
+}
+
+u64 gpu_directory_address() {
+    return g_dir.directory ? g_dir.directory->GetGPUVirtualAddress() : 0;
+}
+
+u64 gpu_directory_misses_address() {
+    return g_dir.directory ? g_dir.misses->GetGPUVirtualAddress() : 0;
+}
+
+// Writes view `slot` into heap `heap`. Directory lock held.
+static void copy_view(ID3D12DescriptorHeap* heap, u32 slot) {
+    u64 at =
+        heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)(GPU_DIRECTORY_VIEW_BASE + slot) * g_dir.stride;
+    gpu_device()->CopyDescriptorsSimple(1, {at}, {g_dir.views_cpu + (u64)slot * g_dir.stride},
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+}
+
+void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
+    if (!g_dir.directory)
+        return;
+    AcquireSRWLockExclusive(&g_dir.lock);
+    if (g_dir.heap_count < MAX_HEAPS) {
+        g_dir.heaps[g_dir.heap_count++] = heap;
+        // Every slot ever used: free slots keep their last view, which work submitted before may still read.
+        for (u32 i = 0; i < g_dir.views_high; i++)
+            copy_view(heap, i);
+    } else {
+        LOG_E("gpu",
+              "more than %u shader-visible resource heaps: the address directory's views are missing "
+              "from the others",
+              MAX_HEAPS);
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+}
+
+void gpu_directory_remove_heap(ID3D12DescriptorHeap* heap) {
+    AcquireSRWLockExclusive(&g_dir.lock);
+    for (u32 i = 0; i < g_dir.heap_count; i++)
+        if (g_dir.heaps[i] == heap) {
+            g_dir.heaps[i] = g_dir.heaps[--g_dir.heap_count];
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+}
+
+// The view of part `part` of `buffer`, made if there is none; 0 if no slot is free. Directory lock held.
+static u32 view_of(ID3D12Resource* buffer, u32 part) {
+    const View& last = g_dir.views[g_dir.last_view];
+    if (last.buffer == buffer && last.part == part)
+        return g_dir.last_view;
+    u32 free_slot = 0;
+    for (u32 i = 1; i < g_dir.views_high; i++) {
+        const View& v = g_dir.views[i];
+        if (v.buffer == buffer && v.part == part)
+            return g_dir.last_view = i;
+        if (!v.buffer && !free_slot && gpu_retire_point_reached(v.freed))
+            free_slot = i;
+    }
+    if (!free_slot && g_dir.views_high < GPU_DIRECTORY_VIEWS)
+        free_slot = g_dir.views_high++;
+    if (!free_slot) {
+        LOG_W_ONCE("gpu", "the address directory is out of views; pages of further buffers read as zeros");
+        return 0;
+    }
+    u64 width = buffer->GetDesc().Width;
+    u64 first = (u64)part << VIEW_PART_SHIFT;
+    u64 bytes = width - first < (1ull << VIEW_PART_SHIFT) ? width - first : (1ull << VIEW_PART_SHIFT);
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.FirstElement = first / 4;
+    d.Buffer.NumElements = (u32)(bytes / 4);
+    d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    gpu_device()->CreateShaderResourceView(buffer, &d, {g_dir.views_cpu + (u64)free_slot * g_dir.stride});
+    // The slot is free of earlier work (its retire point passed): the heaps' copies can change now.
+    for (u32 h = 0; h < g_dir.heap_count; h++)
+        copy_view(g_dir.heaps[h], free_slot);
+    buffer->AddRef(); // views name the buffer as long as entries do
+    View& v = g_dir.views[free_slot];
+    v.buffer = buffer;
+    v.part = part;
+    v.users = 0;
+    v.used = true;
+    return g_dir.last_view = free_slot;
+}
+
+// An entry stops naming view `slot`. Directory lock held.
+static void release_view(u32 slot) {
+    View& v = g_dir.views[slot];
+    if (slot == 0 || !v.buffer || --v.users)
+        return;
+    gpu_retire_point(&v.freed); // work submitted until now may still read through the view
+    gpu_retire(v.buffer);
+    v.buffer = nullptr;
+    if (g_dir.last_view == slot)
+        g_dir.last_view = 0;
+}
+
+void gpu_directory_set(u64 address, ID3D12Resource* buffer, u64 offset) {
+    if (!g_dir.directory)
+        return;
+    u64 page = address >> SHADER_DIRECTORY_PAGE_SHIFT;
+    u64 granule = address >> SHADER_DIRECTORY_GRANULE_SHIFT;
+    if (granule >= SHADER_DIRECTORY_GRANULES)
+        return; // nothing is read there (translated programs read past the granules as zeros)
+    AcquireSRWLockExclusive(&g_dir.lock);
+    u32 entry = 0, view = 0;
+    if (buffer && (offset & 0xFFFF)) {
+        LOG_W_ONCE("gpu",
+                   "title page 0x%llx sits at 0x%llx in its buffer, off a page boundary: translated "
+                   "programs read it as zeros",
+                   address, offset);
+    } else if (buffer) {
+        view = view_of(buffer, (u32)(offset >> VIEW_PART_SHIFT));
+        if (view)
+            entry = view << 16 | (u32)((offset & ((1ull << VIEW_PART_SHIFT) - 1)) >> 16);
+    }
+    u32& block = g_dir.header[GRANULE_DWORD + granule];
+    if (!block && entry) {
+        u32* entries = g_dir.block_count < MAX_BLOCKS ? (u32*)calloc(BLOCK_ENTRIES, sizeof(u32)) : nullptr;
+        if (entries) {
+            g_dir.blocks[g_dir.block_count] = entries;
+            block = g_dir.block_count++;
+            g_dir.header_dirty = true;
+            g_dir.pending = true;
+        } else {
+            LOG_W_ONCE("gpu",
+                       "the address directory has no room for granule 0x%llx; translated programs read "
+                       "its pages as zeros",
+                       granule << SHADER_DIRECTORY_GRANULE_SHIFT);
+        }
+    }
+    if (block) {
+        u32 at = (u32)(page % BLOCK_ENTRIES);
+        u32& e = g_dir.blocks[block][at];
+        if (e != entry) {
+            if (view)
+                g_dir.views[view].users++;
+            release_view(e >> 16);
+            e = entry;
+            g_dir.dirty[block] |= 1u << (at / CHUNK_ENTRIES);
+            g_dir.pending = true;
+        }
+    }
+    // A view made for an entry that didn't keep it (no block) has no users: dropped again.
+    if (view && !g_dir.views[view].users) {
+        g_dir.views[view].users = 1;
+        release_view(view);
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+}
+
+bool gpu_directory_pending() {
+    return g_dir.directory && g_dir.pending;
+}
+
+bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
+    if (!g_dir.directory)
+        return false;
+    AcquireSRWLockExclusive(&g_dir.lock);
+    u64 bytes = g_dir.header_dirty ? SHADER_DIRECTORY_BLOCKS_OFFSET : 0;
+    for (u32 b = 1; b < g_dir.block_count; b++)
+        for (u32 c = 0; c < BLOCK_CHUNKS; c++)
+            bytes += (g_dir.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
+    u64 at = 0;
+    bool recorded = bytes && gpu_ring_alloc(staging, bytes, 256, &at);
+    if (recorded) {
+        if (g_dir.header_dirty) {
+            memcpy(staging->mapped + at, g_dir.header, SHADER_DIRECTORY_BLOCKS_OFFSET);
+            list->CopyBufferRegion(g_dir.directory, 0, staging->buffer, at, SHADER_DIRECTORY_BLOCKS_OFFSET);
+            at += SHADER_DIRECTORY_BLOCKS_OFFSET;
+        }
+        for (u32 b = 1; b < g_dir.block_count; b++) {
+            for (u32 c = 0; c < BLOCK_CHUNKS; c++) {
+                if (!(g_dir.dirty[b] >> c & 1))
+                    continue;
+                memcpy(staging->mapped + at, &g_dir.blocks[b][c * CHUNK_ENTRIES], CHUNK_ENTRIES * 4);
+                list->CopyBufferRegion(g_dir.directory,
+                                       SHADER_DIRECTORY_BLOCKS_OFFSET +
+                                           (u64)b * SHADER_DIRECTORY_BLOCK_BYTES + (u64)c * CHUNK_ENTRIES * 4,
+                                       staging->buffer, at, CHUNK_ENTRIES * 4);
+                at += CHUNK_ENTRIES * 4;
+            }
+            g_dir.dirty[b] = 0;
+        }
+        g_dir.header_dirty = false;
+        g_dir.pending = false;
+    } else if (!bytes) {
+        g_dir.pending = false;
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+    return recorded;
+}
+
+// --- misses ------------------------------------------------------------------------------------------
+
+static void buffer_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* buffer,
+                           D3D12_BARRIER_SYNC sync_before, D3D12_BARRIER_ACCESS access_before,
+                           D3D12_BARRIER_SYNC sync_after, D3D12_BARRIER_ACCESS access_after) {
+    D3D12_BUFFER_BARRIER b = {sync_before, sync_after, access_before, access_after, buffer, 0, UINT64_MAX};
+    D3D12_BARRIER_GROUP group = {};
+    group.Type = D3D12_BARRIER_TYPE_BUFFER;
+    group.NumBarriers = 1;
+    group.pBufferBarriers = &b;
+    list->Barrier(1, &group);
+}
+
+// Hands the pages the latest finished copy noted to the page tables. Counts only grow, so the copy with the
+// highest count is the latest the GPU finished.
+static void route_misses() {
+    const u32* best = nullptr;
+    for (u32 s = 0; s < REPORT_SLOTS; s++) {
+        const u32* c = g_dir.copies + s * (REPORT_SLOT_BYTES / 4);
+        if (!best || c[0] > best[0])
+            best = c;
+    }
+    u32 count = best[0];
+    if (count <= g_dir.reported)
+        return;
+    u32 pages[SHADER_DIRECTORY_MISS_PAGES + 1];
+    u32 n = 0;
+    for (u32 i = 0; i < SHADER_DIRECTORY_MISS_PAGES + 1 && i < count; i++)
+        pages[n++] = best[1 + (i < SHADER_DIRECTORY_MISS_PAGES ? i : SHADER_DIRECTORY_MISS_PAGES)];
+    LOG_W_ONCE("gpu",
+               "translated programs read title memory the address directory had no entry for (first at "
+               "0x%llx): zeros this time, routed for later work",
+               (u64)pages[0] << SHADER_DIRECTORY_PAGE_SHIFT);
+    LOG_D("gpu", "address directory misses: %u so far", count);
+    g_dir.reported = count;
+    for (u32 i = 0; i < n; i++) {
+        if (pages[i] == 0xFFFFFFFFu)
+            continue; // past the granules: nothing is mapped there
+        u64 address = (u64)pages[i] << SHADER_DIRECTORY_PAGE_SHIFT;
+        if (!gpu_page_tables_route(address))
+            LOG_W_ONCE("gpu",
+                       "translated programs read title GPU memory nothing is mapped at (0x%llx): it reads "
+                       "as zeros",
+                       address);
+    }
+}
+
+void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
+    if (!g_dir.directory)
+        return;
+    s64 now = (s64)GetTickCount64();
+    s64 due = g_dir.next_report;
+    if (!force &&
+        (now < due || InterlockedCompareExchange64(&g_dir.next_report, now + REPORT_INTERVAL_MS, due) != due))
+        return;
+    route_misses(); // from copies recorded before
+    u32 slot = (u32)InterlockedIncrement(&g_dir.next_slot) % REPORT_SLOTS;
+    buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+    list->CopyBufferRegion(g_dir.readback, (u64)slot * REPORT_SLOT_BYTES, g_dir.misses, 0,
+                           SHADER_DIRECTORY_MISS_BYTES);
+    buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                   D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+}
