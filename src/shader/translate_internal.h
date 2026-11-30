@@ -393,6 +393,10 @@ inline bool in_xor_swap(const Translator& t) {
 // A v_readlane/v_writelane lane operand known at translation time (a literal or inline integer), in the
 // wave's lane range.
 bool constant_lane(const Translator& t, const RdnaOperand& o, u32* lane);
+// Wave64 programs: whether the v_readlane_b32 at instruction `index` reads an upper lane holding the result
+// of a whole-wave reduction as compilers emit it; `*combine` is the VALU operation it combines lanes with.
+// translate.cpp
+bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine);
 // Exact lanes: whether a register holding `out` where a block ends goes into a block starting with
 // `entry` as a mask converted to its bits (see merge_tag in translate.cpp).
 bool edge_converts(const Translator& t, Tag out, Tag entry);

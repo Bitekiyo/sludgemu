@@ -1186,12 +1186,61 @@ static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
 
 // Access to one particular lane. Without exact lanes (graphics) the desktop wave size is not known, and
 // where desktop waves are 32 wide a wave64 program's wave spans two of them: either half may name a lane of
-// the other, so this is only exact for wave32 programs.
+// the other, so this is only exact for wave32 programs (but see emit_readlane_wave64).
 static bool lane_in_desktop_wave(IrTranslator& x, const RdnaInst& in) {
     if (!x.t.exact && !x.t.wave32) {
         translator_fail(x.t, "%s in a wave64 program at 0x%x", rdna_op_name(in.op), in.offset);
         return false;
     }
+    return true;
+}
+
+// v_readlane_b32 in a wave64 program without exact lanes: a low lane reads the desktop lane, an upper one
+// only a whole-wave reduction's result, the desktop wave's reduction (see the HLSL emitter's).
+static bool emit_readlane_wave64(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    u32 lane;
+    RdnaOp combine = OP_INVALID;
+    if (!constant_lane(t, in.src[1], &lane)) {
+        translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
+                        in.offset);
+        return false;
+    }
+    if (in.src[0].kind != OPND_VGPR) {
+        ti_write_sgpr(x, in.dst[0], 0, u(x, in, 0)); // the same in every lane
+        return true;
+    }
+    if (lane < 32) {
+        ti_write_sgpr(x, in.dst[0], 0, ti_read_lane(x, u(x, in, 0), x.k(lane)));
+        return true;
+    }
+    if (!wave64_reduction_read(t, t.inst_index, &combine)) {
+        translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
+                        rdna_op_name(in.op), lane, in.offset);
+        return false;
+    }
+    IrVal v = u(x, in, 0), value = IR_NONE;
+    switch (combine) {
+    case OP_V_MIN_U32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(2), x.k(1)); // min, unsigned
+        break;
+    case OP_V_MAX_U32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(3), x.k(1)); // max, unsigned
+        break;
+    case OP_V_MIN_I32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(2), x.k(0)); // min, signed
+        break;
+    case OP_V_MAX_I32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(3), x.k(0)); // max, signed
+        break;
+    case OP_V_OR_B32:
+        value = x.dx(DXOP_WaveActiveBit, IR_I32, v, x.k(1));
+        break;
+    default: // OP_V_AND_B32
+        value = x.dx(DXOP_WaveActiveBit, IR_I32, v, x.k(0));
+        break;
+    }
+    ti_write_sgpr(x, in.dst[0], 0, value);
     return true;
 }
 
@@ -1260,8 +1309,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             t.exec_bits = false;
             return true;
         }
-        if (!lane_in_desktop_wave(x, in))
-            return false;
+        if (!t.exact && !t.wave32)
+            return emit_readlane_wave64(x, in);
         t.exec_bits = t.exact;
         IrVal value;
         if (t.lanes == 2 && in.src[0].kind == OPND_VGPR) {
