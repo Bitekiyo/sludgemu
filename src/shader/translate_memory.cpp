@@ -292,7 +292,7 @@ s32 register_pc_pool(Translator& t, u32 rsrc_reg) {
             dwords = (u32)d;
     }
     for (u32 i = 0; i < t.pc_pool_count; i++) {
-        if (t.pc_pools[i].base_off == base_off) {
+        if (!t.pc_pools[i].code && t.pc_pools[i].base_off == base_off) {
             if (dwords > t.pc_pools[i].dwords)
                 t.pc_pools[i].dwords = dwords;
             return (s32)i;
@@ -301,8 +301,50 @@ s32 register_pc_pool(Translator& t, u32 rsrc_reg) {
     if (t.pc_pool_count >= SHADER_MAX_PC_POOLS)
         return -1;
     u32 idx = t.pc_pool_count++;
-    t.pc_pools[idx] = {base_off, dwords};
+    t.pc_pools[idx] = {base_off, dwords, false};
     return (s32)idx;
+}
+
+// The lowest code address the program makes from s_getpc_b64: the address after one, plus the constant
+// the next instruction adds to it where it does (as compilers address constant data). Data tables follow
+// the code, so the pool starts at the first table rather than at the program's start.
+static u32 code_data_base(const Translator& t) {
+    const Program& p = t.program;
+    u32 base = t.code_size;
+    for (u32 i = 0; i < p.count; i++) {
+        const RdnaInst& in = p.insts[i];
+        if (in.op != OP_S_GETPC_B64)
+            continue;
+        u32 at = in.offset + 4;
+        const RdnaInst* next = i + 1 < p.count ? &p.insts[i + 1] : nullptr;
+        u32 add = 0;
+        if (next && next->op == OP_S_ADD_U32 && next->dst[0].kind == OPND_SGPR &&
+            next->dst[0].reg == in.dst[0].reg && next->src[0].kind == OPND_SGPR &&
+            next->src[0].reg == in.dst[0].reg && next->src[1].kind == OPND_LITERAL &&
+            (s32)next->src[1].value >= 0)
+            add = next->src[1].value;
+        at += add;
+        if (at < base)
+            base = at;
+    }
+    return base & ~3u;
+}
+
+s32 register_code_pool(Translator& t) {
+    for (u32 i = 0; i < t.pc_pool_count; i++)
+        if (t.pc_pools[i].code)
+            return (s32)i;
+    u32 base_off = code_data_base(t);
+    if (base_off >= t.code_size || t.pc_pool_count >= SHADER_MAX_PC_POOLS)
+        return -1;
+    u32 idx = t.pc_pool_count++;
+    t.pc_pools[idx] = {base_off, (t.code_size - base_off) / 4u, true};
+    return (s32)idx;
+}
+
+bool reads_code_pool(const Translator& t, u32 rsrc_reg) {
+    u32 base_off = 0;
+    return tag_kind(sgpr_tag(t, rsrc_reg)) == TAG_PC && !sgpr_constant(t.tags, rsrc_reg, &base_off);
 }
 
 static void write_loaded(Translator& t, const RdnaInst& in, u32 dwords, const char* value) {
@@ -418,6 +460,34 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
             emit(t, "}");
             return true;
         }
+        pid = reads_code_pool(t, base) ? register_code_pool(t) : -1;
+        if (pid >= 0) {
+            // The descriptor's base is known only at run time: dwords at or past its size read 0.
+            emit(t, "{ uint o_ = 0x%xu + %s;", (u32)in.mem.offset, soffset(t, in, 1));
+            t.depth++;
+            emit(t, "uint wi_ = (%s + o_ - 0x%xu) >> 2;", sgpr(t, base), t.pc_pools[pid].base_off);
+            emit(t, "uint n_ = %s * max((%s >> 16) & 0x3fffu, 1u);", sgpr_data(t, base + 2),
+                 sgpr_data(t, base + 1));
+            for (u32 i = 0; i < dwords; i++)
+                write_sgpr(
+                    t, in.dst[0], i,
+                    fmt(t, "o_ + %uu < n_ ? g_pc_%d[min(wi_ + %uu, g_pc_%d_end)] : 0u", 4 * i, pid, i, pid));
+            t.depth--;
+            emit(t, "}");
+            return true;
+        }
+    }
+    // Constant data in the code at a code address plus an offset.
+    s32 code_pool = !buffer && tag_kind(lo) == TAG_PC ? register_code_pool(t) : -1;
+    if (code_pool >= 0) {
+        emit(t, "{ uint wi_ = (%s - 0x%xu) >> 2;", offset, t.pc_pools[code_pool].base_off);
+        t.depth++;
+        for (u32 i = 0; i < dwords; i++)
+            write_sgpr(t, in.dst[0], i,
+                       fmt(t, "g_pc_%d[min(wi_ + %uu, g_pc_%d_end)]", code_pool, i, code_pool));
+        t.depth--;
+        emit(t, "}");
+        return true;
     }
     // Nothing else holds the address: an acceleration structure's memory, if computed from its descriptor.
     if (!buffer && bvh_address(t, lo, hi)) {
@@ -1174,6 +1244,22 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
             for (u32 i = 0; i < dwords; i++)
                 write_vgpr(t, in, in.dst[0].reg + i,
                            fmt(t, "g_pc_%d[min(wi_ + %uu, g_pc_%d_end)]", pid, i, pid));
+            t.depth--;
+            emit(t, "}");
+            return true;
+        }
+        pid = reads_code_pool(t, rsrc) ? register_code_pool(t) : -1;
+        if (pid >= 0) {
+            // The descriptor's base is known only at run time: dwords at or past its size read 0.
+            emit(t, "{ uint o_ = %s * ((%s >> 16) & 0x3fffu) + %s;", index, sgpr_data(t, rsrc + 1), offset);
+            t.depth++;
+            emit(t, "uint wi_ = (%s + o_ - 0x%xu) >> 2;", sgpr(t, rsrc), t.pc_pools[pid].base_off);
+            emit(t, "uint n_ = %s * max((%s >> 16) & 0x3fffu, 1u);", sgpr_data(t, rsrc + 2),
+                 sgpr_data(t, rsrc + 1));
+            for (u32 i = 0; i < dwords; i++)
+                write_vgpr(
+                    t, in, in.dst[0].reg + i,
+                    fmt(t, "o_ + %uu < n_ ? g_pc_%d[min(wi_ + %uu, g_pc_%d_end)] : 0u", 4 * i, pid, i, pid));
             t.depth--;
             emit(t, "}");
             return true;
@@ -2410,6 +2496,28 @@ static bool emit_bvh_global(Translator& t, const RdnaInst& in) {
     return true;
 }
 
+// A global load at a code address (TAG_PC, which translated code holds as an offset into the program) plus a
+// per-lane offset: constant data in the code, from the code pool. The address' high dword is the code's
+// (translated code has no other), so only the low dword decides.
+static bool emit_code_global(Translator& t, const RdnaInst& in) {
+    s32 pid = in.op >= OP_GLOBAL_LOAD_DWORD && in.op <= OP_GLOBAL_LOAD_DWORDX3 ? register_code_pool(t) : -1;
+    if (pid < 0) {
+        translator_fail(t, "%s at 0x%x from a code address", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    const RdnaOperand& saddr = in.src[2];
+    const char* address = saddr.kind == OPND_SGPR
+                              ? fmt(t, "%s + %s", sgpr(t, saddr.reg), vgpr_data(t, in.src[0].reg))
+                              : vgpr_data(t, in.src[0].reg);
+    emit(t, "{ uint wi_ = (%s + 0x%xu - 0x%xu) >> 2;", address, (u32)in.mem.offset, t.pc_pools[pid].base_off);
+    t.depth++;
+    for (u32 i = 0; i < in.dst[0].count; i++)
+        write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "g_pc_%d[min(wi_ + %uu, g_pc_%d_end)]", pid, i, pid));
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
 static bool emit_global(Translator& t, const RdnaInst& in) {
     const RdnaOperand& saddr = in.src[2];
     u32 parameter = ~0u;
@@ -2444,6 +2552,8 @@ static bool emit_global(Translator& t, const RdnaInst& in) {
         Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
         if (bvh_address(t, lo, hi))
             return emit_bvh_global(t, in);
+                if (tag_kind(lo) == TAG_PC)
+            return emit_code_global(t, in);
         char why[96];
         if (saddr.kind == OPND_SGPR)
             describe_tag_loss(t, false, saddr.reg, why, sizeof(why));

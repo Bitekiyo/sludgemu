@@ -717,8 +717,73 @@ static const u32 k_ray_tracing_program[] = {
     0xbf810000,             // 0x15c: s_endpgm
 };
 
+// Program Q: one console wave of 64 lanes, regions as in program A. Constant data in the code at code
+// addresses known only at run time. Region 0: a global load at a table's code address (s_getpc_b64 plus an
+// offset) plus (lane & 7) * 4. Regions 1 and 2: scalar buffer loads through a descriptor whose base is one
+// of two tables' code addresses, picked by a branch the translator can't decide (s6 is lane 0's index, 0,
+// at run time: the second table), at (3 & 7) * 4 (the fourth dword) and at 16, the descriptor's size
+// (zero).
+static const u32 k_code_data_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32 v2, 2, v1
+    0x36060287,             // 0x1c: v_and_b32 v3, 7, v1
+    0x34060682,             // 0x20: v_lshlrev_b32 v3, 2, v3
+    0xbe841f00,             // 0x24: s_getpc_b64 s[4:5]
+    0x8004ff04, 0x000000a0, // 0x28: s_add_u32 s4, s4, 0xa0 (table)
+    0x82058005,             // 0x30: s_addc_u32 s5, s5, 0
+    0xd70f6a06, 0x02000903, // 0x34: v_add_co_u32 v6, vcc_lo, v3, s4
+    0xd5286a07, 0x01a80a80, // 0x3c: v_add_co_ci_u32 v7, vcc_lo, 0, s5, vcc_lo
+    0xdc308000, 0x087d0006, // 0x44: global_load_dword v8, v[6:7], off
+    0x7e0c0501,             // 0x4c: v_readfirstlane_b32 s6, v1
+    0x4a160283,             // 0x50: v_add_nc_u32 v11, 3, v1
+    0x7e0e050b,             // 0x54: v_readfirstlane_b32 s7, v11
+    0xbf068006,             // 0x58: s_cmp_eq_u32 s6, 0
+    0xbf850004,             // 0x5c: s_cbranch_scc1 0x70
+    0xbe881f00,             // 0x60: s_getpc_b64 s[8:9]
+    0x8008ff08, 0x00000064, // 0x64: s_add_u32 s8, s8, 0x64 (table)
+    0xbf820003,             // 0x6c: s_branch 0x7c
+    0xbe881f00,             // 0x70: s_getpc_b64 s[8:9]
+    0x8008ff08, 0x00000074, // 0x74: s_add_u32 s8, s8, 0x74 (table 2)
+    0xbe890380,             // 0x7c: s_mov_b32 s9, 0
+    0xbe8a0390,             // 0x80: s_mov_b32 s10, 16
+    0xbe8b0380,             // 0x84: s_mov_b32 s11, 0
+    0x870c8707,             // 0x88: s_and_b32 s12, s7, 7
+    0x8f0c820c,             // 0x8c: s_lshl_b32 s12, s12, 2
+    0xf4200344, 0x18000000, // 0x90: s_buffer_load_dword s13, s[8:11], s12
+    0xf4200384, 0xfa000010, // 0x98: s_buffer_load_dword s14, s[8:11], 0x10
+    0xbf8c0070,             // 0xa0: s_waitcnt vmcnt(0) lgkmcnt(0)
+    0x7e12020d,             // 0xa4: v_mov_b32 v9, s13
+    0x7e14020e,             // 0xa8: v_mov_b32 v10, s14
+    0xe0701000, 0x80000802, // 0xac: buffer_store_dword v8, v2, s[0:3], 0 offen
+    0xe0701100, 0x80000902, // 0xb4: buffer_store_dword v9, v2, s[0:3], 0 offen offset:256
+    0xe0701200, 0x80000a02, // 0xbc: buffer_store_dword v10, v2, s[0:3], 0 offen offset:512
+    0xbf810000,             // 0xc4: s_endpgm
+    0x11111111, 0x22222222, 0x33333333, 0x44444444, // 0xc8: table
+    0x55555555, 0x66666666, 0x77777777, 0x88888888,
+    0xa1a1a1a1, 0xa2a2a2a2, 0xa3a3a3a3, 0xa4a4a4a4, // 0xe8: table 2
+    0xa5a5a5a5, 0xa6a6a6a6, 0xa7a7a7a7, 0xa8a8a8a8,
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
+
+static u32 code_data_expected(u32 r, u32 i) {
+    static const u32 k_table[8] = {0x11111111, 0x22222222, 0x33333333, 0x44444444,
+                                   0x55555555, 0x66666666, 0x77777777, 0x88888888};
+    switch (r) {
+    case 0:
+        return k_table[i & 7];
+    case 1:
+        return 0xa4a4a4a4u;
+    case 2:
+        return 0;
+    default:
+        return UNWRITTEN;
+    }
+}
 
 // What program A stores in region `r` for lane `i`.
 static u32 lanes_expected(u32 r, u32 i) {
@@ -1460,6 +1525,9 @@ static u32 ray_tracing_at(const void*, u32 n) {
 }
 static u32 lds_signed_at(const void*, u32 n) {
     return lds_signed_expected(n / 64, n % 64);
+}
+static u32 code_data_at(const void*, u32 n) {
+    return code_data_expected(n / 64, n % 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -2545,6 +2613,8 @@ void test_shader_lanes() {
          lds_signed_at, nullptr},
         {"program O", k_ray_tracing_program, sizeof(k_ray_tracing_program), traced, ray_tracing_at,
          k_empty_structure},
+        {"program Q", k_code_data_program, sizeof(k_code_data_program), compute_info(64, 0), code_data_at,
+         nullptr},
     };
     for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
         const Fixed& f = fixed[i];

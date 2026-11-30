@@ -205,6 +205,7 @@ extern const u8 k_ps_input_vgprs[16];
 struct PcPool {
     u32 base_off;
     u32 dwords;
+    bool code; // the code pool (register_code_pool), read at offsets known only at run time
 };
 
 // What a program does with the descriptor at a known place in a table (see find_slot_uses).
@@ -594,6 +595,15 @@ void note_table_reach(Translator& t, const RdnaInst& in);
 // Constant data in the code (a buffer descriptor based on s_getpc_b64 plus an offset): its pool in
 // t.pc_pools, added on first use, or -1.
 s32 register_pc_pool(Translator& t, u32 rsrc_reg);
+// Constant data in the code at a code address known only at run time (one of several picked on different
+// paths, or one plus a per-lane index): the pool of the code's dwords from the lowest address the program
+// makes from s_getpc_b64 to the end of the code (registered on first use), or -1. Translated code holds code
+// addresses as offsets into the program, so a read at run-time offset A takes dword (A - base) / 4; reads
+// below the base or past the end read 0.
+s32 register_code_pool(Translator& t);
+// Whether a load through a code address descriptor (TAG_PC) reads the code pool: its address is known only
+// at run time.
+bool reads_code_pool(const Translator& t, u32 rsrc_reg);
 
 // Buffer instructions.
 u32 buffer_dwords(const RdnaInst& in); // data registers a load writes (without the TFE status)
