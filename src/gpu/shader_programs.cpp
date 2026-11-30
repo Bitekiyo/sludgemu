@@ -12,7 +12,9 @@
 #include "core/memory.h"
 #include "generated/shader_translator_hash.h"
 #include "gpu/shader_schedule.h"
+#include "shader/dxil/dxil_from_ir.h"
 #include "shader/rdna.h"
+#include "shader/translate_ir.h"
 
 // --- jobs --------------------------------------------------------------------------------------------
 
@@ -27,9 +29,15 @@ struct UrgentLane {
     u32 head, count;
 };
 
-// Each worker has its own compiler: DXC compiler objects are not thread safe.
+// Each worker has its own compiler (DXC compiler objects are not thread safe) and its own IR module and
+// DXIL lowering, reused from program to program.
 struct Worker {
     IDxcCompiler3* compiler;
+    IrModule* ir;
+    IrShaderDesc* ir_desc; // the DXIL description of the program in `ir`
+    DxilLowering* lowering;
+    DxilBytes dxil;           // the container being written
+    IDxcValidator* validator; // SLUDGE_DXIL_VALIDATE=1 only
     HANDLE thread;
     DWORD thread_id;
     u32 index;
@@ -70,10 +78,12 @@ struct ProgramThen {
 // What the workers did, for the report when the queue drains.
 static struct {
     volatile long cached, built, failed;
-    long reported;       // cached + built + failed at the last report (under g_job_lock)
-    LARGE_INTEGER start; // when the queue last went from idle to busy (under g_job_lock)
-    long compile_waits;  // compiles that waited for memory (under g_job_lock)
-    u64 compile_peak;    // the most compile memory estimated at once (under g_job_lock)
+    volatile long dxil;      // of the built ones, compute programs written as DXIL directly
+    volatile long fallbacks; // compute programs the DXIL backend refused, built through HLSL instead
+    long reported;           // cached + built + failed at the last report (under g_job_lock)
+    LARGE_INTEGER start;     // when the queue last went from idle to busy (under g_job_lock)
+    long compile_waits;      // compiles that waited for memory (under g_job_lock)
+    u64 compile_peak;        // the most compile memory estimated at once (under g_job_lock)
 } g_stats;
 
 // --- worker speed ---
@@ -427,6 +437,22 @@ static bool g_cache_open;         // the disk cache is in use
 static ShaderTarget g_target;     // what the device runs, for the translator
 static char g_dump_dir[MAX_PATH]; // SLUDGE_SHADER_DUMP, or empty
 
+// How compute programs are built (SLUDGE_SHADER_BACKEND=dxil|hlsl). DXIL, the default: the IR front end,
+// ir_optimize and the DXIL lowering write the program directly, in a small fraction of a DXC compile's
+// time and memory; a program the IR front end doesn't handle yet takes the HLSL path. HLSL: everything
+// through DXC. Other stages always take the HLSL path for now.
+enum ShaderBackend : u8 {
+    BACKEND_DXIL,
+    BACKEND_HLSL,
+};
+
+static ShaderBackend g_compute_backend;
+static DxilHashMode g_dxil_hash; // BYPASS where the runtime takes it, else DXC's retail hash
+// DXIL_FLAG_* of optional features the device lacks: a program needing one takes the HLSL path, where
+// the same need fails the program as it always did (logged there).
+static u64 g_dxil_unsupported;
+static DxcCreateInstanceProc g_dxil_create; // dxil.dll, only with SLUDGE_DXIL_VALIDATE=1
+
 static const wchar_t* profile_of(ShaderStage stage) {
     switch (stage) {
     case SHADER_VERTEX:
@@ -440,26 +466,27 @@ static const wchar_t* profile_of(ShaderStage stage) {
     }
 }
 
+static void dump_file(const ShaderProgram* p, const char* extension, const void* data, usize size) {
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof(path), "%s\\%016llx.%s", g_dump_dir, (unsigned long long)p->key, extension);
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(data, 1, size, f);
+        fclose(f);
+    }
+}
+
 // Programs (code, what the translator was told about them, and HLSL with the error for failures) are
-// written to SLUDGE_SHADER_DUMP=<directory>; shader_tool retranslate translates them again.
+// written to SLUDGE_SHADER_DUMP=<directory>; shader_tool retranslate translates them again. Programs
+// the DXIL backend builds leave their container (<key>.dxil) instead of HLSL.
 static void dump(const ShaderProgram* p, const char* hlsl, const char* reason) {
     if (!g_dump_dir[0])
         return;
+    dump_file(p, "bin", p->code, p->code_size);
+    dump_file(p, "info", &p->info, sizeof(p->info));
     char path[MAX_PATH + 64];
-    snprintf(path, sizeof(path), "%s\\%016llx.bin", g_dump_dir, (unsigned long long)p->key);
-    FILE* f = fopen(path, "wb");
-    if (f) {
-        fwrite(p->code, 1, p->code_size, f);
-        fclose(f);
-    }
-    snprintf(path, sizeof(path), "%s\\%016llx.info", g_dump_dir, (unsigned long long)p->key);
-    f = fopen(path, "wb");
-    if (f) {
-        fwrite(&p->info, sizeof(p->info), 1, f);
-        fclose(f);
-    }
     snprintf(path, sizeof(path), "%s\\%016llx.hlsl", g_dump_dir, (unsigned long long)p->key);
-    f = fopen(path, "w");
+    FILE* f = fopen(path, "w");
     if (f) {
         if (reason)
             fprintf(f, "// %s\n", reason);
@@ -469,13 +496,25 @@ static void dump(const ShaderProgram* p, const char* hlsl, const char* reason) {
     }
 }
 
+static void dump_dxil(const ShaderProgram* p, const DxilBytes& dxil) {
+    if (!g_dump_dir[0])
+        return;
+    dump_file(p, "bin", p->code, p->code_size);
+    dump_file(p, "info", &p->info, sizeof(p->info));
+    dump_file(p, "dxil", dxil.data, dxil.size);
+}
+
+// The pipeline's wave size (unverified) against what the code proves, where both tell; the code wins.
+static void check_wave_size(const ShaderProgram* p, const TranslatedShader& t) {
+    if (p->info.wave_size && t.code_wave_size && t.code_wave_size != p->info.wave_size)
+        LOG_W("gpu", "shader %016llx: launched as wave%u, but its code is wave%u", (unsigned long long)p->key,
+              p->info.wave_size, t.code_wave_size);
+}
+
 // Translates the program to HLSL in `t`; false (logged, and the HLSL released) if it can't be.
 static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
     bool translated = shader_translate(p->code, p->code_size, p->info, g_target, t);
-    // The pipeline's wave size (unverified) against what the code proves, where both tell; the code wins.
-    if (p->info.wave_size && t->code_wave_size && t->code_wave_size != p->info.wave_size)
-        LOG_W("gpu", "shader %016llx: launched as wave%u, but its code is wave%u", (unsigned long long)p->key,
-              p->info.wave_size, t->code_wave_size);
+    check_wave_size(p, *t);
     if (!translated) {
         LOG_W("gpu", "shader %016llx: translation failed: %s", (unsigned long long)p->key, t->error);
         dump(p, t->hlsl.data, t->error);
@@ -489,6 +528,25 @@ static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
     if (!translated)
         t->hlsl.release();
     return translated;
+}
+
+// The built program `dxil` with what pipelines need to know about it from its translation into `out`;
+// false if out of memory.
+static bool make_binary(const TranslatedShader& t, const void* dxil, usize size, ShaderBinary* out) {
+    out->dxil = malloc(size);
+    if (!out->dxil)
+        return false;
+    memcpy(out->dxil, dxil, size);
+    out->dxil_size = size;
+    out->vertex_element_mask = t.vertex_element_mask;
+    memcpy(out->element_format, t.element_format, sizeof(out->element_format));
+    out->ps_target_mask = t.ps_target_mask;
+    out->ps_writes_depth = t.ps_writes_depth;
+    out->sampler_count = t.sampler_count;
+    memcpy(out->samplers, t.samplers, sizeof(out->samplers));
+    memcpy(out->table_reach, t.table_reach, sizeof(out->table_reach));
+    out->vs_param_mask = t.vs_param_mask;
+    return true;
 }
 
 // Compiles the translation into `out`; false (logged) if it can't be.
@@ -512,21 +570,9 @@ static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedS
         result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
     bool ok = false;
     if (object && object->GetBufferSize()) {
-        out->dxil = malloc(object->GetBufferSize());
-        if (out->dxil) {
-            memcpy(out->dxil, object->GetBufferPointer(), object->GetBufferSize());
-            out->dxil_size = object->GetBufferSize();
-            out->vertex_element_mask = t.vertex_element_mask;
-            memcpy(out->element_format, t.element_format, sizeof(out->element_format));
-            out->ps_target_mask = t.ps_target_mask;
-            out->ps_writes_depth = t.ps_writes_depth;
-            out->sampler_count = t.sampler_count;
-            memcpy(out->samplers, t.samplers, sizeof(out->samplers));
-            memcpy(out->table_reach, t.table_reach, sizeof(out->table_reach));
-            out->vs_param_mask = t.vs_param_mask;
-            ok = true;
+        ok = make_binary(t, object->GetBufferPointer(), object->GetBufferSize(), out);
+        if (ok)
             dump(p, t.hlsl.data, nullptr);
-        }
     } else {
         IDxcBlobUtf8* errors = nullptr;
         if (result)
@@ -566,6 +612,15 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
     }
 }
 
+// A program built (into `b`) or failed: counted, kept in the disk cache, finished.
+static void finish_built(ShaderProgram* p, bool ready, const ShaderBinary& b) {
+    InterlockedIncrement(ready ? &g_stats.built : &g_stats.failed);
+    if (ready && g_cache_open && !shader_cache_store(p->key, p->code_size, b))
+        LOG_W_ONCE("gpu", "shader cache: cannot write to %ls; programs are translated again next run",
+                   shader_cache_folder());
+    finish_program(p, ready, b);
+}
+
 // Compiles the translation, whose memory is reserved as `cost`, and finishes the program.
 static void compile_and_finish(Worker& w, ShaderProgram* p, TranslatedShader& t, u64 cost) {
     ShaderBinary b;
@@ -575,11 +630,149 @@ static void compile_and_finish(Worker& w, ShaderProgram* p, TranslatedShader& t,
     AcquireSRWLockExclusive(&g_job_lock);
     g_compile_in_flight -= cost;
     ReleaseSRWLockExclusive(&g_job_lock);
-    InterlockedIncrement(ready ? &g_stats.built : &g_stats.failed);
-    if (ready && g_cache_open && !shader_cache_store(p->key, p->code_size, b))
-        LOG_W_ONCE("gpu", "shader cache: cannot write to %ls; programs are translated again next run",
-                   shader_cache_folder());
-    finish_program(p, ready, b);
+    finish_built(p, ready, b);
+}
+
+// --- the DXIL backend ---
+
+// Why programs fall back to HLSL is logged once per kind of reason: numbers in a reason (sizes, offsets,
+// registers) don't make another kind. Reasons past the table are counted but not logged.
+#define FALLBACK_KINDS 256
+
+static struct {
+    SRWLOCK lock;
+    u32 count;
+    u64 kinds[FALLBACK_KINDS];
+} g_fallback = {SRWLOCK_INIT};
+
+// The reason with free-standing numbers left out ("1234 bytes" and "0x1f" go, "v_mad_u32_u16" stays).
+static u64 reason_kind(const char* reason) {
+    u64 h = 0xcbf29ce484222325ull;
+    char previous = ' ';
+    for (const char* c = reason; *c; c++) {
+        bool word = (previous >= 'a' && previous <= 'z') || (previous >= 'A' && previous <= 'Z') ||
+                    (previous >= '0' && previous <= '9') || previous == '_';
+        if (*c >= '0' && *c <= '9' && !word) {
+            while ((c[1] >= '0' && c[1] <= '9') || (c[1] >= 'a' && c[1] <= 'z') ||
+                   (c[1] >= 'A' && c[1] <= 'Z'))
+                c++;
+            previous = '0';
+            continue;
+        }
+        h = (h ^ (u8)*c) * 0x100000001b3ull;
+        previous = *c;
+    }
+    return h;
+}
+
+// The DXIL backend refused `p` for `reason`: it takes the HLSL path.
+static void note_fallback(const ShaderProgram* p, const char* what, const char* reason) {
+    InterlockedIncrement(&g_stats.fallbacks);
+    u64 kind = reason_kind(reason);
+    AcquireSRWLockExclusive(&g_fallback.lock);
+    bool seen = false;
+    for (u32 i = 0; i < g_fallback.count && !seen; i++)
+        seen = g_fallback.kinds[i] == kind;
+    bool log = !seen && g_fallback.count < FALLBACK_KINDS;
+    if (log)
+        g_fallback.kinds[g_fallback.count++] = kind;
+    ReleaseSRWLockExclusive(&g_fallback.lock);
+    if (log)
+        LOG_W("gpu",
+              "shader %016llx: compute program takes the HLSL path (%s: %s); not logged again for this "
+              "reason",
+              (unsigned long long)p->key, what, reason);
+}
+
+// A blob over a container we own, for the validator.
+struct ContainerBlob : IDxcBlob {
+    const DxilBytes* bytes;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDxcBlob)) {
+            *out = this;
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return bytes->data; }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return bytes->size; }
+};
+
+// SLUDGE_DXIL_VALIDATE=1: dxil.dll checks every container the backend writes (as DXC's output is checked
+// when it is compiled). False with the validator's first complaint in `error`.
+static bool validate_dxil(Worker& w, const DxilBytes& dxil, char* error, u32 error_size) {
+    ContainerBlob blob;
+    blob.bytes = &dxil;
+    IDxcOperationResult* result = nullptr;
+    HRESULT status = E_FAIL;
+    if (SUCCEEDED(w.validator->Validate(&blob, DxcValidatorFlags_Default, &result)) && result)
+        result->GetStatus(&status);
+    if (FAILED(status)) {
+        IDxcBlobEncoding* errors = nullptr;
+        if (result)
+            result->GetErrorBuffer(&errors);
+        const char* text = errors ? (const char*)errors->GetBufferPointer() : nullptr;
+        u32 length = errors ? (u32)errors->GetBufferSize() : 0;
+        // The first line; the rest repeats it for every instruction concerned.
+        u32 n = 0;
+        while (n < length && text[n] && text[n] != '\n' && n + 1 < error_size)
+            n++;
+        snprintf(error, error_size, "%.*s", (int)n, text ? text : "");
+        if (!n)
+            snprintf(error, error_size, "invalid (no message)");
+        if (errors)
+            errors->Release();
+    }
+    if (result)
+        result->Release();
+    return SUCCEEDED(status);
+}
+
+enum DxilBuild : u32 {
+    DXIL_BUILT,
+    DXIL_REFUSED, // the HLSL path builds it
+    DXIL_OUT_OF_MEMORY,
+};
+
+// Builds compute program `p` through the IR front end and the DXIL lowering into `out`, with its
+// translation in `t`. Programs the front end doesn't handle yet, and the few the lowering or the device
+// can't take, are refused (logged once per reason).
+static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader* t, ShaderBinary* out) {
+    if (!shader_translate_ir(p->code, p->code_size, p->info, g_target, w.ir, w.ir_desc, t)) {
+        note_fallback(p, "IR front end", t->error);
+        return DXIL_REFUSED;
+    }
+    check_wave_size(p, *t);
+    char error[256];
+    w.dxil.clear();
+    if (!dxil_from_ir(w.lowering, w.ir, w.ir_desc->desc, g_dxil_hash, &w.dxil, error, sizeof(error))) {
+        note_fallback(p, "DXIL lowering", error);
+        return DXIL_REFUSED;
+    }
+    u64 lacking =
+        (w.ir_desc->desc.flags | dxil_lowering_stats(w.lowering).implied_flags) & g_dxil_unsupported;
+    if (lacking) {
+        snprintf(error, sizeof(error), "needs features the adapter lacks (DXIL shader flags 0x%llx)",
+                 (unsigned long long)lacking);
+        note_fallback(p, "device", error);
+        return DXIL_REFUSED;
+    }
+    if (w.validator && !validate_dxil(w, w.dxil, error, sizeof(error))) {
+        LOG_W("gpu", "shader %016llx: the DXIL backend's program does not validate: %s",
+              (unsigned long long)p->key, error);
+        dump_dxil(p, w.dxil);
+        note_fallback(p, "validation", error);
+        return DXIL_REFUSED;
+    }
+    if (!make_binary(*t, w.dxil.data, w.dxil.size, out)) {
+        LOG_W("gpu", "shader %016llx: out of memory for its DXIL", (unsigned long long)p->key);
+        return DXIL_OUT_OF_MEMORY;
+    }
+    dump_dxil(p, w.dxil);
+    return DXIL_BUILT;
 }
 
 // The worker has the program from here on: a thread waiting since before hurries it (it may run in
@@ -643,6 +836,16 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
         return;
     }
     TranslatedShader t = {};
+    // DXIL builds take a fraction of a compile's time and memory: nothing to put aside for memory.
+    if (p->stage == SHADER_COMPUTE && g_compute_backend == BACKEND_DXIL) {
+        DxilBuild r = build_dxil(w, p, &t, &b);
+        if (r != DXIL_REFUSED) {
+            if (r == DXIL_BUILT)
+                InterlockedIncrement(&g_stats.dxil);
+            finish_built(p, r == DXIL_BUILT, b);
+            return;
+        }
+    }
     if (!translate_program(p, &t)) {
         InterlockedIncrement(&g_stats.failed);
         finish_program(p, false, b);
@@ -707,10 +910,10 @@ static void report_drained(const LARGE_INTEGER& start) {
     QueryPerformanceFrequency(&frequency);
     LOG_I("gpu",
           "shader queue drained (busy %.1f s): %ld programs since the last report; in all %ld from the disk "
-          "cache, %ld translated, %ld failed; %ld compiles waited for memory, at most %llu MiB of compiles "
-          "estimated at once",
-          (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, failed,
-          compile_waits, (unsigned long long)(compile_peak >> 20));
+          "cache, %ld translated (%ld compute programs written as DXIL directly, %ld more through HLSL), "
+          "%ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at once",
+          (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
+          g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20));
 }
 
 static DWORD WINAPI worker_main(void* param) {
@@ -864,8 +1067,9 @@ static u64 hash_bytes(const void* data, usize size, u64 h) {
 }
 
 // The cache generation: everything besides a program's code and inputs (its key) that decides what
-// its translation comes out as. The translator's sources (hashed at build time), what the device runs,
-// and the compiler's version.
+// its translation comes out as. The translator's sources (hashed at build time, the IR front end and the
+// DXIL writer included), what the device runs, the backend and how it writes containers, and the
+// compiler's version (programs the DXIL backend refuses are compiled).
 static u64 cache_generation(IDxcCompiler3* compiler) {
     u64 h = hash_bytes("sludgemu shader cache", 21, 0xcbf29ce484222325ull);
     u64 translator = SHADER_TRANSLATOR_HASH;
@@ -873,6 +1077,9 @@ static u64 cache_generation(IDxcCompiler3* compiler) {
     h = hash_bytes(&g_target, sizeof(g_target), h);
     bool int64_atomics = gpu_int64_image_atomics();
     h = hash_bytes(&int64_atomics, sizeof(int64_atomics), h);
+    u8 backend[3] = {g_compute_backend, g_dxil_hash, g_dxil_create != nullptr};
+    h = hash_bytes(backend, sizeof(backend), h);
+    h = hash_bytes(&g_dxil_unsupported, sizeof(g_dxil_unsupported), h);
     IDxcVersionInfo2* version = nullptr;
     if (SUCCEEDED(compiler->QueryInterface(IID_PPV_ARGS(&version)))) {
         UINT32 numbers[3] = {};
@@ -932,7 +1139,72 @@ static u32 count_physical_cores() {
     return cores;
 }
 
-bool shader_programs_init(const ShaderTarget& target, const wchar_t* cache_root) {
+// The backend for compute programs, and for the DXIL one what the device takes: how containers are
+// hashed and which optional shader features programs may use.
+static void choose_backend(ID3D12Device* device) {
+    // GetEnvironmentVariableA leaves the buffer untouched when the variable is unset or too long.
+    char setting[16];
+    DWORD n = GetEnvironmentVariableA("SLUDGE_SHADER_BACKEND", setting, sizeof(setting));
+    bool set = n > 0;
+    bool known = set && n < sizeof(setting) && (!_stricmp(setting, "dxil") || !_stricmp(setting, "hlsl"));
+    if (set && !known)
+        LOG_W("gpu", "SLUDGE_SHADER_BACKEND: unknown value (dxil or hlsl); compute programs use DXIL");
+    g_compute_backend = known && !_stricmp(setting, "hlsl") ? BACKEND_HLSL : BACKEND_DXIL;
+    if (g_compute_backend == BACKEND_HLSL) {
+        LOG_I("gpu", "shader backend: HLSL for every program (SLUDGE_SHADER_BACKEND=hlsl)");
+        return;
+    }
+    D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED bypass = {};
+    bool bypass_ok = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED,
+                                                           &bypass, sizeof(bypass))) &&
+                     bypass.Supported;
+    g_dxil_hash = bypass_ok ? DXIL_HASH_BYPASS : DXIL_HASH_RETAIL;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS o0 = {};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 o9 = {};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS11 o11 = {};
+    // A query that fails leaves its features unsupported.
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &o9, sizeof(o9));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, &o11, sizeof(o11));
+    // Programs declare shader model 6.6: features of later models are never theirs to use.
+    u64 unsupported = DXIL_FLAG_ADVANCED_TEXTURE_OPS | DXIL_FLAG_WRITEABLE_MSAA |
+                      DXIL_FLAG_SAMPLECMP_GRADIENT_BIAS | DXIL_FLAG_EXTENDED_COMMAND_INFO;
+    if (!o0.DoublePrecisionFloatShaderOps)
+        unsupported |= DXIL_FLAG_DOUBLES | DXIL_FLAG_DOUBLE_EXTENSIONS;
+    if (!o0.TypedUAVLoadAdditionalFormats)
+        unsupported |= DXIL_FLAG_TYPED_UAV_LOAD_FORMATS;
+    if (!o1.WaveOps)
+        unsupported |= DXIL_FLAG_WAVE_OPS;
+    if (!o1.Int64ShaderOps)
+        unsupported |= DXIL_FLAG_INT64;
+    if (!o4.Native16BitShaderOpsSupported)
+        unsupported |= DXIL_FLAG_NATIVE_LOW_PRECISION;
+    if (!o9.AtomicInt64OnTypedResourceSupported)
+        unsupported |= DXIL_FLAG_ATOMIC64_TYPED;
+    if (!o9.AtomicInt64OnGroupSharedSupported)
+        unsupported |= DXIL_FLAG_ATOMIC64_GROUPSHARED;
+    if (!o11.AtomicInt64OnDescriptorHeapResourceSupported)
+        unsupported |= DXIL_FLAG_ATOMIC64_HEAP;
+    g_dxil_unsupported = unsupported;
+    char validate[8];
+    DWORD v = GetEnvironmentVariableA("SLUDGE_DXIL_VALIDATE", validate, sizeof(validate));
+    if (v && v < sizeof(validate) && validate[0] == '1') {
+        HMODULE dxil = LoadLibraryW(L"dxil.dll");
+        g_dxil_create = dxil ? (DxcCreateInstanceProc)GetProcAddress(dxil, "DxcCreateInstance") : nullptr;
+        if (!g_dxil_create)
+            LOG_W("gpu", "SLUDGE_DXIL_VALIDATE=1, but dxil.dll is missing: programs are not validated");
+    }
+    LOG_I("gpu",
+          "shader backend: DXIL for compute programs (HLSL where it can't yet, and for other stages); "
+          "%s container hash%s",
+          bypass_ok ? "bypass" : "retail", g_dxil_create ? "; every program validated by dxil.dll" : "");
+}
+
+bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, const wchar_t* cache_root) {
     rdna_init();
     g_target = target;
     if (!GetEnvironmentVariableA("SLUDGE_SHADER_DUMP", g_dump_dir, sizeof(g_dump_dir)))
@@ -943,6 +1215,7 @@ bool shader_programs_init(const ShaderTarget& target, const wchar_t* cache_root)
         LOG_E("gpu", "dxcompiler.dll is missing: shaders cannot be translated");
         return false;
     }
+    choose_backend(device);
     g_urgent.jobs = (ShaderJob*)calloc(JOB_CAPACITY, sizeof(ShaderJob));
     g_programs = (ShaderProgram**)calloc(PROGRAM_TABLE_SIZE, sizeof(ShaderProgram*));
     if (!g_urgent.jobs || !g_programs || !shader_job_heap_init(&g_background, JOB_CAPACITY) ||
@@ -962,6 +1235,17 @@ bool shader_programs_init(const ShaderTarget& target, const wchar_t* cache_root)
         if (FAILED(g_dxc_create(CLSID_DxcCompiler, IID_PPV_ARGS(&w.compiler)))) {
             LOG_E("gpu", "cannot create a shader compiler: shaders cannot be translated");
             return false;
+        }
+        if (g_compute_backend == BACKEND_DXIL) {
+            w.ir = ir_create();
+            w.ir_desc = (IrShaderDesc*)calloc(1, sizeof(IrShaderDesc));
+            w.lowering = dxil_lowering_create();
+            if (!w.ir || !w.ir_desc || !w.lowering) {
+                LOG_E("gpu", "out of memory for the shader workers");
+                return false;
+            }
+            if (g_dxil_create && FAILED(g_dxil_create(CLSID_DxcValidator, IID_PPV_ARGS(&w.validator))))
+                LOG_W("gpu", "cannot create a DXIL validator: programs are not validated");
         }
     }
     g_ready = true; // jobs can be queued from here on; the workers take them once started
