@@ -7,9 +7,15 @@
 // control flow as the translator structures it: EXEC skip-overs, if/else on EXEC, scalar loops,
 // waterfall loops, loops lanes leave one by one, jumps out of several loops, and the dispatcher that
 // takes the graphs it can't structure; random graphs of scalar jumps against a walk on the CPU. And the
-// lanes outside EXEC: which writes keep them (a later read sees them) and which write every lane.
-// Skipped without a D3D12 device that runs waves of 32 lanes.
+// lanes outside EXEC: which writes keep them (a later read sees them) and which write every lane. And
+// random ALU code of every encoding, where the two translations check each other.
+//
+// Every program runs through both translations: HLSL compiled by DXC, and the IR front end lowered to
+// DXIL directly (validated by dxil.dll); see run_program. Skipped without a D3D12 device that runs waves
+// of 32 lanes.
 
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -18,6 +24,8 @@
 #include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
 #include <dxcapi.h>
 
+#include "dxil_test_gpu.h"
+#include "shader/dxil/dxil_from_ir.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
 #include "shader/translate_ir.h"
@@ -537,6 +545,63 @@ static const u32 k_spill_reuse_program[] = {
     0xbf810000,             // 0x80: s_endpgm
 };
 
+// Program L: one console wave of 64 lanes, regions as in program A. v_rndne_f32 of constants (ties at
+// -0.5, 2.5, -1.5, 0.5) and of per-lane values (lane - 32) / 2, ties every other lane.
+static const u32 k_round_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32 v2, 2, v1
+    0x7e0846f1,             // 0x1c: v_rndne_f32 v4, -0.5
+    0xe0701000, 0x80000402, // 0x20: buffer_store_dword v4, v2, s[0:3], 0 offen
+    0x7e0846ff, 0x40200000, // 0x28: v_rndne_f32 v4, 2.5
+    0xe0701100, 0x80000402, // 0x30: buffer_store_dword v4, v2, s[0:3], 0 offen offset:256
+    0x7e0846ff, 0xbfc00000, // 0x38: v_rndne_f32 v4, -1.5
+    0xe0701200, 0x80000402, // 0x40: buffer_store_dword v4, v2, s[0:3], 0 offen offset:512
+    0x7e0846f0,             // 0x48: v_rndne_f32 v4, 0.5
+    0xe0701300, 0x80000402, // 0x4c: buffer_store_dword v4, v2, s[0:3], 0 offen offset:768
+    0x4e0a02a0,             // 0x54: v_subrev_nc_u32 v5, 32, v1
+    0x7e0a0b05,             // 0x58: v_cvt_f32_i32 v5, v5
+    0x100a0af0,             // 0x5c: v_mul_f32 v5, 0.5, v5
+    0x7e0c4705,             // 0x60: v_rndne_f32 v6, v5
+    0xe0701400, 0x80000602, // 0x64: buffer_store_dword v6, v2, s[0:3], 0 offen offset:1024
+    0x7e0e4105,             // 0x6c: v_fract_f32 v7, v5
+    0x7e104707,             // 0x70: v_rndne_f32 v8, v7
+    0xe0701500, 0x80000802, // 0x74: buffer_store_dword v8, v2, s[0:3], 0 offen offset:1280
+    0xbf810000,             // 0x7c: s_endpgm
+};
+
+// Program M: one console wave of 64 lanes, regions as in program A. Signed integer instructions whose
+// results wrap at 32 bits: v_mul_i32_i24, v_mad_i32_i24 and v_mad_i32_i16 of per-lane values, and
+// s_absdiff_i32 of a difference that overflows. The HLSL path computes them with signed arithmetic DXC
+// may assume doesn't overflow (its output must stay as it is while it is the oracle), so only the DXIL
+// path has to get them right here.
+static const u32 k_wrap_program[] = {
+    0xbe8203c1,                         // 0x0: s_mov_b32 s2, -1
+    0xbe830380,                         // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1,             // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1,             // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,                         // 0x18: v_lshlrev_b32 v2, 2, v1
+    0xd5690004, 0x0201ff01, 0x00abcdef, // 0x1c: v_mul_lo_u32 v4, v1, 0xabcdef
+    0x4a0808ff, 0x007ffff0,             // 0x28: v_add_nc_u32 v4, 0x7ffff0, v4
+    0xd5690005, 0x0201ff01, 0x00013579, // 0x30: v_mul_lo_u32 v5, v1, 0x13579
+    0x4a0a0aff, 0x00700000,             // 0x3c: v_add_nc_u32 v5, 0x700000, v5
+    0x4a0e02ff, 0x80000010,             // 0x44: v_add_nc_u32 v7, 0x80000010, v1
+    0x120c0b04,                         // 0x4c: v_mul_i32_i24 v6, v4, v5
+    0xe0701000, 0x80000602,             // 0x50: buffer_store_dword v6, v2, s[0:3], 0 offen
+    0xd5420006, 0x041e0b04,             // 0x58: v_mad_i32_i24 v6, v4, v5, v7
+    0xe0701100, 0x80000602,             // 0x60: buffer_store_dword v6, v2, s[0:3], 0 offen offset:256
+    0xd7750006, 0x041e0b04,             // 0x68: v_mad_i32_i16 v6, v4, v5, v7
+    0xe0701200, 0x80000602,             // 0x70: buffer_store_dword v6, v2, s[0:3], 0 offen offset:512
+    0xbe8403ff, 0x7ffffff0,             // 0x78: s_mov_b32 s4, 0x7ffffff0
+    0xd7600005, 0x02010107,             // 0x80: v_readlane_b32 s5, v7, 0
+    0x96060504,                         // 0x88: s_absdiff_i32 s6, s4, s5
+    0x7e100206,                         // 0x8c: v_mov_b32 v8, s6
+    0xe0701300, 0x80000802,             // 0x90: buffer_store_dword v8, v2, s[0:3], 0 offen offset:768
+    0xbf810000,                         // 0x98: s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -696,6 +761,51 @@ static u32 alu16_lds_expected(u32 r, u32 i) {
         return (i & 1) ? 500 + i : i;
     case 12: // ds_cmpst_b32 comparing with 500 + i: the odd lanes store 7
         return (i & 1) ? 7 : i;
+    default:
+        return UNWRITTEN;
+    }
+}
+
+// What program L stores in region `r` for lane `i`.
+static u32 round_expected(u32 r, u32 i) {
+    switch (r) {
+    case 0: // -0.5 to -0
+        return 0x80000000u;
+    case 1: // 2.5 to 2
+        return 0x40000000u;
+    case 2: // -1.5 to -2
+        return 0xC0000000u;
+    case 3: // 0.5 to 0
+        return 0;
+    case 4: { // (i - 32) / 2: a tie when i is odd, to the even neighbour (-0.5 to -0)
+        f32 f = rintf((f32)((s32)i - 32) * 0.5f); // the C runtime rounds to nearest even
+        u32 bits;
+        memcpy(&bits, &f, 4);
+        return bits;
+    }
+    case 5: // the fraction of that (0 or 0.5), rounded: 0
+        return 0;
+    default:
+        return UNWRITTEN;
+    }
+}
+
+// What program M stores in region `r` for lane `i`: every result wraps at 32 bits.
+static u32 wrap_expected(u32 r, u32 i) {
+    u32 a = i * 0xABCDEFu + 0x7FFFF0u, b = i * 0x13579u + 0x700000u, c = 0x80000010u + i;
+    s64 a24 = (s32)(a << 8) >> 8, b24 = (s32)(b << 8) >> 8;
+    s64 a16 = (s16)(a & 0xFFFF), b16 = (s16)(b & 0xFFFF);
+    switch (r) {
+    case 0: // v_mul_i32_i24: the low 32 bits of the 48-bit product
+        return (u32)(a24 * b24);
+    case 1: // v_mad_i32_i24
+        return (u32)(a24 * b24) + c;
+    case 2: // v_mad_i32_i16
+        return (u32)(a16 * b16) + c;
+    case 3: { // s_absdiff_i32: 0x7ffffff0 - 0x80000010 wraps to -32
+        s32 d = (s32)(0x7FFFFFF0u - 0x80000010u);
+        return (u32)(d < 0 ? -d : d);
+    }
     default:
         return UNWRITTEN;
     }
@@ -866,88 +976,72 @@ static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RE
     list->ResourceBarrier(1, &rb);
 }
 
-// The IR front end on the same program: it must translate to a module ir_verify accepts, except programs
-// whose graphs the HLSL dispatches because they can't be kept (irreducible, a loop with no way out), which
-// it refuses. Until the IR runs on the GPU this checks structure only. False if it failed (reported).
-static IrModule* g_ir;
-static u32 g_ir_programs;
+// Every program runs twice: through the HLSL front end and DXC, and through the IR front end, the IR
+// optimizer and the DXIL lowering (validated by dxil.dll). Both outputs are checked against what the
+// console computes, and against each other dword by dword. The IR front end refuses only the graphs the
+// HLSL path dispatches (irreducible, a loop with no way out); anything else it refuses is a failure.
 
-static bool check_ir_front_end(const u32* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
-                               const char* hlsl) {
-    if (!g_ir)
-        g_ir = ir_create();
-    TranslatedShader t = {};
-    IrShaderDesc desc;
-    IrTranslateOptions options = {};
-    bool dispatched = strstr(hlsl, "blocks dispatched: a loop with several entries") != nullptr ||
-                      strstr(hlsl, "blocks dispatched: a loop with no way out") != nullptr;
-    bool ok = shader_translate_ir(code, size, info, target, g_ir, &desc, &t, &options);
-    char error[256] = {};
-    bool good = ok ? !dispatched && ir_verify(g_ir, error, sizeof(error))
-                   : dispatched && strstr(t.error, "IR: control flow") != nullptr;
-    if (!good)
-        printf("FAIL shader lanes: IR front end: %s\n",
-               ok ? (dispatched ? "took a dispatched graph" : error) : t.error);
-    g_ir_programs += good;
-    return good;
+// The expected output dword at `index` (UNWRITTEN where the program stores nothing). Null for programs
+// that have no model on the CPU: the paths are only compared with each other.
+typedef u32 (*Expected)(const void* context, u32 index);
+
+// Reasons the DXIL path gave for programs it did not run, with counts.
+#define DXIL_REASONS 16
+struct DxilReason {
+    char text[120];
+    u32 count;
+};
+
+struct DxilTally {
+    u32 programs; // run through the HLSL path
+    u32 ran;      // run through the DXIL path too
+    u32 matched;  // ... both right and identical
+    u32 differed; // ... wrong (against the expectation or the HLSL output)
+    u32 refused;  // the IR front end refused (dispatched graphs)
+    u32 failed;   // translation, lowering, validation or the pipeline failed
+    u32 reports;  // programs whose failures were printed in full
+    DxilReason reasons[DXIL_REASONS];
+    u32 reason_count;
+};
+static DxilTally g_tally;
+static IrModule* g_ir;
+static DxilLowering* g_lowering;
+static IDxcValidator* g_validator;
+
+#define DETAILED_REPORTS 12 // programs whose mismatches are printed in full
+
+static void tally_reason(const char* what, const char* reason) {
+    char text[120];
+    snprintf(text, sizeof(text), "%s: %s", what, reason);
+    for (char* c = text; *c; c++) // grouped by the reason's first line
+        if (*c == '\n') {
+            *c = 0;
+            break;
+        }
+    for (u32 i = 0; i < g_tally.reason_count; i++)
+        if (!strcmp(g_tally.reasons[i].text, text)) {
+            g_tally.reasons[i].count++;
+            return;
+        }
+    if (g_tally.reason_count < DXIL_REASONS) {
+        DxilReason& r = g_tally.reasons[g_tally.reason_count++];
+        memcpy(r.text, text, sizeof(r.text));
+        r.count = 1;
+    }
 }
 
-// Translates `code` with `info` and runs one group of it; `out` gets the output buffer. With `expect`
-// (a list ending in nullptr), the HLSL must hold each text (with a leading '!': must not). False if any
-// step failed (reported).
-static bool run_program(GpuBench& b, const u32* code, u32 size, const ShaderInfo& info, u32* out,
-                        const char* const* expect = nullptr) {
-    TranslatedShader t = {};
-    if (!shader_translate(code, size, info, b.target, &t)) {
-        printf("FAIL shader lanes: translation failed: %s\n", t.error);
-        t.hlsl.release();
-        return false;
-    }
-    if (!check_ir_front_end(code, size, info, b.target, t.hlsl.data)) {
-        t.hlsl.release();
-        return false;
-    }
-    for (u32 e = 0; expect && expect[e]; e++) {
-        bool absent = expect[e][0] == '!';
-        const char* text = absent ? expect[e] + 1 : expect[e];
-        if ((strstr(t.hlsl.data, text) != nullptr) == absent) {
-            printf("FAIL shader lanes: the translation %s \"%s\"\n%s\n", absent ? "has" : "lacks", text,
-                   t.hlsl.data);
-            t.hlsl.release();
-            return false;
-        }
-    }
-    DxcBuffer source = {t.hlsl.data, t.hlsl.length, DXC_CP_UTF8};
-    const wchar_t* args[] = {L"-E", L"main", L"-T", L"cs_6_6", L"-O3", L"-HV", L"2021"};
-    IDxcResult* result = nullptr;
-    HRESULT status = E_FAIL;
-    if (SUCCEEDED(b.compiler->Compile(&source, args, ARRAY_COUNT(args), nullptr, IID_PPV_ARGS(&result))))
-        result->GetStatus(&status);
-    IDxcBlob* object = nullptr;
-    if (SUCCEEDED(status))
-        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
-    if (!object) {
-        IDxcBlobUtf8* errors = nullptr;
-        if (result)
-            result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);
-        printf("FAIL shader lanes: compiling failed: %.400s\n%s\n", errors ? errors->GetStringPointer() : "?",
-               t.hlsl.data);
-        release(errors);
-        release(result);
-        t.hlsl.release();
-        return false;
-    }
-    t.hlsl.release();
+// Runs one group of compiled `bytecode`; `out` gets the output buffer. False if any step failed (reported).
+static bool dispatch(GpuBench& b, const char* name, const char* path, const void* bytecode, size_t size,
+                     u32* out) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
     pd.pRootSignature = b.root;
-    pd.CS.pShaderBytecode = object->GetBufferPointer();
-    pd.CS.BytecodeLength = object->GetBufferSize();
+    pd.CS.pShaderBytecode = bytecode;
+    pd.CS.BytecodeLength = size;
     ID3D12PipelineState* pso = nullptr;
     HRESULT hr = b.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
-    release(object);
-    release(result);
     if (FAILED(hr)) {
-        printf("FAIL shader lanes: pipeline creation failed (0x%08lx)\n", (unsigned long)hr);
+        printf("FAIL shader lanes: %s (%s): pipeline creation failed (0x%08lx)\n", name, path,
+               (unsigned long)hr);
         return false;
     }
     b.allocator->Reset();
@@ -973,17 +1067,239 @@ static bool run_program(GpuBench& b, const u32* code, u32 size, const ShaderInfo
     CloseHandle(done);
     release(pso);
     if (b.fence->GetCompletedValue() < b.fence_value) {
-        printf("FAIL shader lanes: the GPU did not finish\n");
+        printf("FAIL shader lanes: %s (%s): the GPU did not finish\n", name, path);
         return false;
     }
     u32* p = nullptr;
     D3D12_RANGE range = {0, OUTPUT_BYTES};
-    if (FAILED(b.readback->Map(0, &range, (void**)&p)))
+    if (FAILED(b.readback->Map(0, &range, (void**)&p))) {
+        printf("FAIL shader lanes: %s (%s): cannot map the readback buffer\n", name, path);
         return false;
+    }
     memcpy(out, p, OUTPUT_BYTES);
     D3D12_RANGE none = {0, 0};
     b.readback->Unmap(0, &none);
     return true;
+}
+
+// HLSL path: translation, the expected texts, DXC, the run. `dispatched`: the translation dispatches
+// blocks it can't structure. False if a step failed (reported).
+static bool run_hlsl(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
+                     const char* const* expect, bool precise, u32* out, bool* dispatched) {
+    TranslatedShader t = {};
+    if (!shader_translate(code, size, info, b.target, &t)) {
+        printf("FAIL shader lanes: %s: translation failed: %s\n", name, t.error);
+        t.hlsl.release();
+        return false;
+    }
+    *dispatched = strstr(t.hlsl.data, "blocks dispatched: a loop with several entries") != nullptr ||
+                  strstr(t.hlsl.data, "blocks dispatched: a loop with no way out") != nullptr;
+    for (u32 e = 0; expect && expect[e]; e++) {
+        bool absent = expect[e][0] == '!';
+        const char* text = absent ? expect[e] + 1 : expect[e];
+        if ((strstr(t.hlsl.data, text) != nullptr) == absent) {
+            printf("FAIL shader lanes: %s: the translation %s \"%s\"\n%s\n", name, absent ? "has" : "lacks",
+                   text, t.hlsl.data);
+            t.hlsl.release();
+            return false;
+        }
+    }
+    DxcBuffer source = {t.hlsl.data, t.hlsl.length, DXC_CP_UTF8};
+    const wchar_t* args[] = {L"-E", L"main", L"-T", L"cs_6_6", L"-O3", L"-HV", L"2021", L"-Gis"};
+    u32 arg_count = ARRAY_COUNT(args) - (precise ? 0 : 1);
+    IDxcResult* result = nullptr;
+    HRESULT status = E_FAIL;
+    if (SUCCEEDED(b.compiler->Compile(&source, args, arg_count, nullptr, IID_PPV_ARGS(&result))))
+        result->GetStatus(&status);
+    IDxcBlob* object = nullptr;
+    if (SUCCEEDED(status))
+        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
+    if (!object) {
+        IDxcBlobUtf8* errors = nullptr;
+        if (result)
+            result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);
+        printf("FAIL shader lanes: %s: compiling failed: %.400s\n%s\n", name,
+               errors ? errors->GetStringPointer() : "?", t.hlsl.data);
+        release(errors);
+        release(result);
+        t.hlsl.release();
+        return false;
+    }
+    t.hlsl.release();
+    bool ran = dispatch(b, name, "HLSL", object->GetBufferPointer(), object->GetBufferSize(), out);
+    release(object);
+    release(result);
+    return ran;
+}
+
+// DXIL path: IR front end (which optimizes), ir_verify, lowering, dxil.dll, the run. 1 if it ran (`out`
+// filled), 0 if the IR front end refused a dispatched graph (as it must), -1 on a failure (reported).
+static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
+                    bool dispatched, bool precise, u32* out) {
+    static IrShaderDesc desc; // desc.desc.resources points into it
+    TranslatedShader t = {};
+    if (!shader_translate_ir(code, size, info, b.target, g_ir, &desc, &t)) {
+        if (dispatched && strstr(t.error, "IR: control flow") != nullptr) {
+            g_tally.refused++;
+            tally_reason("refused", t.error);
+            return 0;
+        }
+        printf("FAIL shader lanes: %s: IR front end: %s\n", name, t.error);
+        tally_reason("IR front end", t.error);
+        return -1;
+    }
+    if (dispatched) {
+        printf("FAIL shader lanes: %s: the IR front end took a graph the HLSL dispatches\n", name);
+        tally_reason("IR front end", "took a dispatched graph");
+        return -1;
+    }
+    char error[256] = {};
+    if (!ir_verify(g_ir, error, sizeof(error))) {
+        printf("FAIL shader lanes: %s: the IR does not verify: %s\n", name, error);
+        tally_reason("ir_verify", error);
+        return -1;
+    }
+    DxilBytes bytes;
+    dxil_lowering_set_precise(g_lowering, precise);
+    if (!dxil_from_ir(g_lowering, g_ir, desc.desc, DXIL_HASH_RETAIL, &bytes, error, sizeof(error))) {
+        printf("FAIL shader lanes: %s: lowering: %s\n", name, error);
+        tally_reason("lowering", error);
+        return -1;
+    }
+    dxil_dump(name, bytes);
+    if (g_validator && !dxil_validate(g_validator, name, bytes)) {
+        tally_reason("dxil.dll", "does not validate");
+        bytes.release();
+        return -1;
+    }
+    bool ran = dispatch(b, name, "DXIL", bytes.data, bytes.size, out);
+    bytes.release();
+    if (!ran) {
+        tally_reason("D3D12", "pipeline creation or the run failed");
+        return -1;
+    }
+    return 1;
+}
+
+// Checks `out` against the expectation, printing the first mismatches with `report` (as `verdict`).
+// False if any.
+static bool check_output(const char* name, const char* path, const u32* out, Expected expected,
+                         const void* context, bool report, const char* verdict = "FAIL") {
+    if (!expected)
+        return true;
+    u32 wrong = 0;
+    for (u32 n = 0; n < OUTPUT_BYTES / 4; n++) {
+        u32 want = expected(context, n);
+        if (out[n] == want)
+            continue;
+        if (report && wrong < 4)
+            printf("%s shader lanes: %s (%s) region %u lane %u: 0x%x, expected 0x%x\n", verdict, name, path,
+                   n / 64, n % 64, out[n], want);
+        wrong++;
+    }
+    if (report && wrong > 4)
+        printf("%s shader lanes: %s (%s): %u dwords wrong in all\n", verdict, name, path, wrong);
+    return wrong == 0;
+}
+
+// How run_program runs and compares a program.
+struct RunOptions {
+    // Both paths without fast math (DXC -Gis, the lowering's precise mode), for programs whose floats
+    // must match to the bit (fast math lets either side fold x * 0 to 0, dropping the sign of zero).
+    bool precise;
+    // The HLSL path is known to compute this program wrong (see its users): its output is checked and
+    // compared but reported as a note, not a failure. The DXIL path is checked as always.
+    bool hlsl_known_wrong;
+    // Regions (bit per region) whose dwords compare +0 and -0 as equal between the paths: DXIL's FMin and
+    // FMax may return either for a pair of zeros, and the paths order and fold them differently.
+    u16 zero_sign_regions;
+};
+
+// Whether HLSL's and DXIL's dword `n` count as equal under `o`.
+static bool same_dword(const RunOptions& o, u32 n, u32 hlsl, u32 dxil) {
+    if (hlsl == dxil)
+        return true;
+    return (o.zero_sign_regions >> (n / 64) & 1) && (hlsl | dxil) == 0x80000000u;
+}
+
+// Runs `code` with `info` through both paths and checks both outputs against `expected` and each other.
+// With `expect` (a list ending in nullptr), the HLSL must hold each text (with a leading '!': must not).
+// False if anything failed (reported in full for the first DETAILED_REPORTS failing programs).
+static bool run_program(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
+                        Expected expected, const void* context, const char* const* expect = nullptr,
+                        const RunOptions& options = RunOptions{}) {
+    static u32 out[2][OUTPUT_BYTES / 4];
+    bool report = g_tally.reports < DETAILED_REPORTS;
+    bool dispatched = false;
+    g_tally.programs++;
+    bool hlsl_ran = run_hlsl(b, name, code, size, info, expect, options.precise, out[0], &dispatched);
+    bool hlsl_ok = hlsl_ran && check_output(name, "HLSL", out[0], expected, context, report,
+                                            options.hlsl_known_wrong ? "NOTE" : "FAIL");
+    int dxil = run_dxil(b, name, code, size, info, dispatched, options.precise, out[1]);
+    bool dxil_ok = dxil == 0;
+    if (dxil < 0)
+        g_tally.failed++;
+    if (dxil > 0) {
+        g_tally.ran++;
+        dxil_ok = check_output(name, "DXIL", out[1], expected, context, report);
+        u32 differ = 0, first = 0;
+        for (u32 n = 0; n < OUTPUT_BYTES / 4; n++)
+            if (!same_dword(options, n, out[0][n], out[1][n]) && differ++ == 0)
+                first = n;
+        if (differ && report)
+            printf("%s shader lanes: %s: DXIL differs from HLSL in %u dwords, first region %u lane %u: "
+                   "0x%x, HLSL 0x%x\n",
+                   options.hlsl_known_wrong ? "NOTE" : "FAIL", name, differ, first / 64, first % 64,
+                   out[1][first], out[0][first]);
+        if (!options.hlsl_known_wrong)
+            dxil_ok = dxil_ok && differ == 0;
+        if (dxil_ok)
+            g_tally.matched++;
+        else
+            g_tally.differed++;
+    }
+    if (options.hlsl_known_wrong && hlsl_ran && !hlsl_ok) {
+        printf("NOTE shader lanes: %s: the HLSL path computes it wrong, as known\n", name);
+        hlsl_ok = true;
+    }
+    if (!hlsl_ok || !dxil_ok)
+        g_tally.reports++;
+    return hlsl_ok && dxil_ok;
+}
+
+// The fixed programs' expectations as callbacks: index = region * 64 + lane.
+static u32 lanes_at(const void*, u32 n) {
+    return lanes_expected(n / 64, n % 64);
+}
+static u32 waves_at(const void*, u32 n) {
+    return waves_expected(n);
+}
+static u32 forms_at(const void*, u32 n) {
+    return forms_expected(n / 64, n % 64);
+}
+static u32 flow64_at(const void*, u32 n) {
+    return flow_expected(n / 64, n % 64, 64, 40);
+}
+static u32 flow32_at(const void*, u32 n) {
+    return flow_expected(n / 64, n % 64, 32, 12);
+}
+static u32 irreducible_at(const void*, u32 n) {
+    return n < 64 ? 34 : UNWRITTEN;
+}
+static u32 lane_writes_at(const void*, u32 n) {
+    return lane_writes_expected(n / 64, n % 64);
+}
+static u32 alu16_lds_at(const void*, u32 n) {
+    return alu16_lds_expected(n / 64, n % 64);
+}
+static u32 spill_reuse_at(const void*, u32 n) {
+    return spill_reuse_expected(n / 64, n % 64);
+}
+static u32 round_at(const void*, u32 n) {
+    return round_expected(n / 64, n % 64);
+}
+static u32 wrap_at(const void*, u32 n) {
+    return wrap_expected(n / 64, n % 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -1486,6 +1802,471 @@ static void make_masking(MaskingProgram& m, bool wave64) {
     mask_put(m, 0xbf810000); // s_endpgm
 }
 
+// Programs K: random ALU code, run through both paths and compared with each other (there is no CPU model:
+// the HLSL path is the oracle). Integer, float and scalar instructions of every encoding (VOP1, VOP2,
+// VOP3 with modifiers and three sources, VOPC into VCC or an SGPR pair, SOP1, SOP2, SOPC), with sources
+// from the lanes (values differ per lane), from constants (which both paths fold), from uniform values
+// that aren't constants (lane reads), inline constants and literals; carries and masks through VCC, SCC
+// and SGPR pairs. Floats stay away from NaN and denormals (their bits may differ legitimately): the float
+// registers start from small whole numbers and take only exact operations or conversions from integers.
+// At the end every register is stored: v4-v13 (integers) in regions 0-9, v14-v17 (floats) in 10-13,
+// the scalars, SCC and the masks in lanes of region 14, VCC per lane in region 15.
+#define ALU_PROGRAMS    150 // of each wave size
+#define ALU_MAX_WORDS   1024
+#define ALU_INT_FIRST   4 // v4-v13
+#define ALU_INT_COUNT   10
+#define ALU_FLT_FIRST   14 // v14-v17
+#define ALU_FLT_COUNT   4
+#define ALU_SGPR_FIRST  20 // s20-s29
+#define ALU_SGPR_COUNT  10
+#define ALU_MASK        30 // s30 (s[30:31] in wave64): compares of VOP3 write a mask there
+#define ALU_SRC_VCC_LO  106
+#define ALU_SRC_VCC_HI  107
+#define ALU_SRC_LITERAL 255
+#define ALU_SRC_VGPR    256
+
+#define ALU_MAX_STEPS 80
+
+struct AluProgram {
+    bool wave64;
+    u32 lanes;
+    u32 code[ALU_MAX_WORDS];
+    u32 n;
+    u32 steps;
+    u32 step_at[ALU_MAX_STEPS + 1]; // where each random instruction starts; [steps]: the stores
+    bool float_min_max;             // has float minimum, maximum or median instructions
+};
+
+static void alu_put(AluProgram& g, u32 word) {
+    if (g.n < ALU_MAX_WORDS)
+        g.code[g.n++] = word;
+}
+
+// Operand encodings (9-bit source fields).
+static u32 alu_int_vgpr() {
+    u32 r = graph_random(ALU_INT_COUNT + 1);
+    return ALU_SRC_VGPR + (r == ALU_INT_COUNT ? 1 : ALU_INT_FIRST + r); // or v1, the lane
+}
+static u32 alu_flt_vgpr() {
+    return ALU_SRC_VGPR + ALU_FLT_FIRST + graph_random(ALU_FLT_COUNT);
+}
+static u32 alu_sgpr() {
+    return ALU_SGPR_FIRST + graph_random(ALU_SGPR_COUNT);
+}
+static u32 alu_int_inline() {
+    return 128 + graph_random(81); // 0..64, -1..-16
+}
+static u32 alu_flt_inline() {
+    return graph_random(4) == 0 ? 128 : 240 + graph_random(8); // 0, +-0.5, +-1, +-2, +-4
+}
+
+// Any 32 bits.
+static u32 alu_random_dword() {
+    u32 high = graph_random(0x10000);
+    return high << 16 | graph_random(0x10000);
+}
+
+// The bits of a random float that is a whole number of small magnitude (or a half).
+static u32 alu_flt_literal() {
+    s32 whole = (s32)graph_random(4001) - 2000;
+    f32 f = (f32)whole * (graph_random(4) == 0 ? 0.5f : 1.0f);
+    u32 bits;
+    memcpy(&bits, &f, 4);
+    return bits;
+}
+
+// A source of an integer instruction: mostly the integer registers, else an SGPR, an inline constant or
+// (where `literal` is given and none is taken yet) a literal.
+static u32 alu_int_source(u32* literal, bool* has_literal) {
+    u32 pick = graph_random(10);
+    if (pick < 5)
+        return alu_int_vgpr();
+    if (pick < 7)
+        return alu_sgpr();
+    if (pick < 9 || !literal || *has_literal)
+        return alu_int_inline();
+    *has_literal = true;
+    *literal = graph_random(2) ? alu_random_dword() : graph_random(64);
+    return ALU_SRC_LITERAL;
+}
+
+// A source of a scalar instruction: an SGPR, an inline constant or (as above) a literal.
+static u32 alu_scalar_source(u32* literal, bool* has_literal) {
+    u32 source = alu_int_source(literal, has_literal);
+    return source >= ALU_SRC_VGPR ? alu_sgpr() : source;
+}
+
+static u32 alu_flt_source(u32* literal, bool* has_literal) {
+    u32 pick = graph_random(10);
+    if (pick < 7)
+        return alu_flt_vgpr();
+    if (pick < 9 || !literal || *has_literal)
+        return alu_flt_inline();
+    *has_literal = true;
+    *literal = alu_flt_literal();
+    return ALU_SRC_LITERAL;
+}
+
+static void alu_vop1(AluProgram& g, u32 op, u32 dst, u32 src, u32 literal, bool has_literal) {
+    alu_put(g, 0x7E000000u | dst << 17 | op << 9 | src);
+    if (has_literal)
+        alu_put(g, literal);
+}
+static void alu_vop2(AluProgram& g, u32 op, u32 dst, u32 src0, u32 vsrc1, u32 literal, bool has_literal) {
+    alu_put(g, op << 25 | dst << 17 | (vsrc1 - ALU_SRC_VGPR) << 9 | src0);
+    if (has_literal)
+        alu_put(g, literal);
+}
+static void alu_vopc(AluProgram& g, u32 op, u32 src0, u32 vsrc1, u32 literal, bool has_literal) {
+    alu_put(g, 0x7C000000u | op << 17 | (vsrc1 - ALU_SRC_VGPR) << 9 | src0);
+    if (has_literal)
+        alu_put(g, literal);
+}
+static void alu_vop3(AluProgram& g, u32 op, u32 dst, u32 s0, u32 s1, u32 s2, u32 abs, u32 neg, u32 literal,
+                     bool has_literal) {
+    alu_put(g, 0xD4000000u | op << 16 | abs << 8 | dst);
+    alu_put(g, s0 | s1 << 9 | s2 << 18 | neg << 29);
+    if (has_literal)
+        alu_put(g, literal);
+}
+static void alu_sop2(AluProgram& g, u32 op, u32 dst, u32 a, u32 b, u32 literal, bool has_literal) {
+    alu_put(g, 0x80000000u | op << 23 | dst << 16 | b << 8 | a);
+    if (has_literal)
+        alu_put(g, literal);
+}
+static void alu_sop1(AluProgram& g, u32 op, u32 dst, u32 a, u32 literal, bool has_literal) {
+    alu_put(g, 0xBE800000u | dst << 16 | op << 8 | a);
+    if (has_literal)
+        alu_put(g, literal);
+}
+static void alu_sopc(AluProgram& g, u32 op, u32 a, u32 b, u32 literal, bool has_literal) {
+    alu_put(g, 0xBF000000u | op << 16 | b << 8 | a);
+    if (has_literal)
+        alu_put(g, literal);
+}
+
+static u32 alu_int_dst() {
+    return ALU_INT_FIRST + graph_random(ALU_INT_COUNT);
+}
+static u32 alu_flt_dst() {
+    return ALU_FLT_FIRST + graph_random(ALU_FLT_COUNT);
+}
+static u32 alu_sgpr_dst() {
+    return ALU_SGPR_FIRST + graph_random(ALU_SGPR_COUNT);
+}
+
+// One random instruction.
+static void alu_step(AluProgram& g) {
+    // Not here: what neither front end translates yet (v_mul_hi_i32_i24, v_sad_u32); what the HLSL path
+    // computes with signed arithmetic DXC assumes doesn't overflow, so that it goes wrong where it does
+    // (v_mul_i32_i24, v_mad_i32_i24, v_mad_i32_i16, s_absdiff_i32: program M checks the DXIL path on
+    // them); v_fma_f32, whose only DXIL form (FMad) may be fused or not, and which the paths fold or
+    // leave to the driver differently.
+    // Integer VOP2 (v_add/sub/subrev_nc_u32, min/max i32/u32, shifts, logic, 24-bit unsigned multiplies),
+    // the carry forms through VCC (v_add/sub/subrev_co_ci_u32) and v_cndmask_b32 on VCC.
+    static const u8 k_int_vop2[] = {37, 38, 39, 17, 18, 19, 20, 22, 24, 26,
+                                    27, 28, 29, 30, 11, 12, 40, 41, 42, 1};
+    // Integer VOP1: v_mov, v_not, v_bfrev, v_ffbh_u32, v_ffbl_b32, v_ffbh_i32.
+    static const u8 k_int_vop1[] = {1, 55, 56, 57, 58, 59};
+    // VOP3 only, three sources: bfe u/i, bfi, alignbit, alignbyte, min3/max3/med3 i/u, xor3, perm, xad,
+    // lshl_add, add_lshl, add3, lshl_or, and_or, or3, mad_u32_u24, mad_u32_u16.
+    static const u16 k_int_vop3[] = {0x148, 0x149, 0x14a, 0x14e, 0x14f, 0x152, 0x153, 0x155,
+                                     0x156, 0x158, 0x159, 0x178, 0x344, 0x345, 0x346, 0x347,
+                                     0x36d, 0x36f, 0x371, 0x372, 0x143, 0x373};
+    // Two sources: mul_lo/hi u32, mul_hi_i32, bfm, bcnt, add/sub_nc_i32, cvt_pk_u16_u32 / i16_i32.
+    static const u16 k_int_vop3_two[] = {0x169, 0x16a, 0x16c, 0x363, 0x364, 0x376, 0x37f, 0x36a, 0x36b};
+    // Integer compares (lt/eq/le/gt/ne/ge, signed and unsigned).
+    static const u8 k_int_cmp[] = {0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6};
+    // Float VOP2 (add, sub, subrev, mul, min, max), VOP1 (fract, trunc, ceil, rndne, floor), compares.
+    static const u8 k_flt_vop2[] = {3, 4, 5, 8, 15, 16};
+    static const u8 k_flt_vop1[] = {32, 33, 34, 35, 36};
+    static const u8 k_flt_cmp[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0d, 0x0e};
+    // Float VOP3: min3/max3/med3.
+    static const u16 k_flt_vop3[] = {0x151, 0x154, 0x157};
+    // Conversions: integer to float (cvt_f32_i32/u32, ubyte0-3), float to integer (u32, i32, rpi, flr).
+    static const u8 k_to_flt[] = {5, 6, 17, 18, 19, 20};
+    static const u8 k_to_int[] = {7, 8, 12, 13};
+    // SOP2: add/sub u/i, addc/subb, min/max, cselect, logic b32, shifts b32, bfm, mul, bfe u/i, lshlN_add,
+    // packs, mul_hi u/i.
+    static const u8 k_sop2[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 14, 16, 18, 20, 22, 24, 26,
+                                28, 30, 32, 34, 36, 38, 39, 40, 46, 47, 48, 49, 50, 51, 52, 53, 54};
+    // SOP1: mov, cmov, not, brev, bcnt0/1, ff0/ff1, flbit b32/i32, sext i8/i16, bitset0/1, abs.
+    static const u8 k_sop1[] = {3, 5, 7, 11, 13, 15, 17, 19, 21, 23, 25, 26, 27, 29, 52};
+    // Every choice is made in its own statement, in order: the sequence of random numbers (and with it
+    // each program) must not depend on the order a compiler evaluates arguments in.
+    u32 literal = 0;
+    bool lit = false;
+    switch (graph_random(16)) {
+    case 0:
+    case 1:
+    case 2: { // integer VOP2
+        u32 op = k_int_vop2[graph_random(sizeof(k_int_vop2))];
+        u32 dst = alu_int_dst();
+        u32 src0 = alu_int_source(&literal, &lit);
+        u32 src1 = alu_int_vgpr();
+        alu_vop2(g, op, dst, src0, src1, literal, lit);
+        break;
+    }
+    case 3: { // integer VOP1, or v_readfirstlane into an SGPR
+        u32 op = k_int_vop1[graph_random(sizeof(k_int_vop1))];
+        if (graph_random(6) == 0) {
+            u32 dst = alu_sgpr_dst();
+            alu_vop1(g, 2, dst, alu_int_vgpr(), 0, false);
+        } else {
+            u32 dst = alu_int_dst();
+            u32 src = alu_int_source(&literal, &lit);
+            alu_vop1(g, op, dst, src, literal, lit);
+        }
+        break;
+    }
+    case 4:
+    case 5:
+    case 6: { // integer VOP3: at most two scalar operands (the constant bus), one of them maybe a literal
+        bool two = graph_random(4) == 0;
+        u32 op = two ? k_int_vop3_two[graph_random(ARRAY_COUNT(k_int_vop3_two))]
+                     : k_int_vop3[graph_random(ARRAY_COUNT(k_int_vop3))];
+        u32 dst = alu_int_dst();
+        u32 src[3] = {128, 128, 128}; // an unused third field holds inline 0
+        u32 scalars = 0;
+        for (u32 i = 0; i < (two ? 2u : 3u); i++) {
+            src[i] = scalars < 2 ? alu_int_source(&literal, &lit) : alu_int_vgpr();
+            scalars += src[i] < 128 || src[i] == ALU_SRC_LITERAL; // SGPRs and the literal
+        }
+        alu_vop3(g, op, dst, src[0], src[1], src[2], 0, 0, literal, lit);
+        break;
+    }
+    case 7: { // integer compare into VCC, or (VOP3) into the SGPR mask
+        u32 op = k_int_cmp[graph_random(sizeof(k_int_cmp))];
+        if (graph_random(2)) {
+            u32 src0 = alu_int_source(&literal, &lit);
+            u32 src1 = alu_int_vgpr();
+            alu_vopc(g, op, src0, src1, literal, lit);
+        } else {
+            u32 src0 = alu_int_source(nullptr, nullptr);
+            u32 src1 = alu_int_source(nullptr, nullptr);
+            alu_vop3(g, op, ALU_MASK, src0, src1, 128, 0, 0, 0, false);
+        }
+        break;
+    }
+    case 8: { // v_cndmask_b32 on the SGPR mask (VOP3), integers or floats
+        bool flt = graph_random(3) == 0;
+        u32 dst = flt ? alu_flt_dst() : alu_int_dst();
+        u32 a = flt ? alu_flt_vgpr() : alu_int_vgpr();
+        u32 b = flt ? alu_flt_vgpr() : alu_int_vgpr();
+        alu_vop3(g, 0x101, dst, a, b, ALU_MASK, 0, 0, 0, false);
+        break;
+    }
+    case 9:
+    case 10: { // float VOP1, VOP2, VOP3 with abs and neg
+        u32 pick = graph_random(4);
+        u32 dst = alu_flt_dst();
+        u32 src0 = alu_flt_source(&literal, &lit);
+        u32 src1 = alu_flt_vgpr();
+        u32 src2 = alu_flt_vgpr();
+        u32 abs = graph_random(8);
+        u32 neg = graph_random(8);
+        if (pick == 0) {
+            alu_vop1(g, k_flt_vop1[graph_random(sizeof(k_flt_vop1))], dst, src0, literal, lit);
+        } else if (pick == 1) {
+            u32 op = k_flt_vop3[graph_random(ARRAY_COUNT(k_flt_vop3))];
+            alu_vop3(g, op, dst, src0, src1, src2, abs, neg, literal, lit);
+            g.float_min_max = true;
+        } else if (pick == 2) { // a VOP2 one as VOP3, with modifiers on its two sources
+            u32 op = k_flt_vop2[graph_random(sizeof(k_flt_vop2))];
+            alu_vop3(g, 0x100 + op, dst, src0, src1, 128, abs & 3, neg & 3, literal, lit);
+            g.float_min_max = g.float_min_max || op == 15 || op == 16;
+        } else {
+            u32 op = k_flt_vop2[graph_random(sizeof(k_flt_vop2))];
+            alu_vop2(g, op, dst, src0, src1, literal, lit);
+            g.float_min_max = g.float_min_max || op == 15 || op == 16;
+        }
+        break;
+    }
+    case 11: { // float compare into VCC, or (VOP3, with modifiers) into the mask
+        u32 op = k_flt_cmp[graph_random(sizeof(k_flt_cmp))];
+        if (graph_random(2)) {
+            u32 src0 = alu_flt_source(&literal, &lit);
+            u32 src1 = alu_flt_vgpr();
+            alu_vopc(g, op, src0, src1, literal, lit);
+        } else {
+            u32 src0 = alu_flt_source(nullptr, nullptr);
+            u32 src1 = alu_flt_vgpr();
+            u32 abs = graph_random(4);
+            u32 neg = graph_random(4);
+            alu_vop3(g, op, ALU_MASK, src0, src1, 128, abs, neg, 0, false);
+        }
+        break;
+    }
+    case 12: // conversions
+        if (graph_random(2)) {
+            u32 op = k_to_flt[graph_random(sizeof(k_to_flt))];
+            u32 dst = alu_flt_dst();
+            u32 src = alu_int_source(&literal, &lit);
+            alu_vop1(g, op, dst, src, literal, lit);
+        } else {
+            u32 op = k_to_int[graph_random(sizeof(k_to_int))];
+            u32 dst = alu_int_dst();
+            u32 src = alu_flt_source(&literal, &lit);
+            alu_vop1(g, op, dst, src, literal, lit);
+        }
+        break;
+    case 13:
+    case 14: { // SOP2
+        u32 op = k_sop2[graph_random(sizeof(k_sop2))];
+        u32 dst = alu_sgpr_dst();
+        u32 a = graph_random(3) ? alu_sgpr() : alu_scalar_source(&literal, &lit);
+        u32 b = graph_random(3) ? alu_sgpr() : alu_int_inline();
+        alu_sop2(g, op, dst, a, b, literal, lit);
+        break;
+    }
+    default: { // SOP1, SOPC, v_readlane
+        u32 pick = graph_random(3);
+        if (pick == 0) {
+            u32 op = k_sop1[graph_random(sizeof(k_sop1))];
+            u32 dst = alu_sgpr_dst();
+            u32 a = graph_random(3) ? alu_sgpr() : alu_scalar_source(&literal, &lit);
+            alu_sop1(g, op, dst, a, literal, lit);
+        } else if (pick == 1) {
+            u32 op = graph_random(14);
+            u32 a = graph_random(3) ? alu_sgpr() : alu_scalar_source(&literal, &lit);
+            u32 b = alu_sgpr();
+            alu_sopc(g, op, a, b, literal, lit);
+        } else {
+            u32 dst = alu_sgpr_dst();
+            u32 src = alu_int_vgpr();
+            u32 lane = graph_random(g.lanes);
+            alu_vop3(g, 0x360, dst, src, 128 + lane, 128, 0, 0, 0, false);
+        }
+        break;
+    }
+    }
+}
+
+static void alu_stores(AluProgram& g);
+
+static void make_alu(AluProgram& g, bool wave64) {
+    g.wave64 = wave64;
+    g.lanes = wave64 ? 64 : 32;
+    g.n = 0;
+    g.float_min_max = false;
+    alu_put(g, 0xbe8203c1); // s_mov_b32 s2, -1
+    alu_put(g, 0xbe830380); // s_mov_b32 s3, 0
+    alu_put(g, 0xd7650001); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    alu_put(g, 0x020100c1);
+    if (wave64) {
+        alu_put(g, 0xd7660001); // v_mbcnt_hi_u32_b32 v1, -1, v1
+        alu_put(g, 0x020202c1);
+    }
+    alu_put(g, 0x34040282); // v_lshlrev_b32 v2, 2, v1
+    // Integers: k + lane * m, or a constant (uniform: both paths fold what reads only those).
+    for (u32 r = 0; r < ALU_INT_COUNT; r++) {
+        u32 dst = ALU_INT_FIRST + r;
+        if (graph_random(3) == 0) {
+            alu_vop1(g, 1, dst, ALU_SRC_LITERAL, alu_random_dword(), true);
+        } else {
+            u32 m = alu_random_dword() | 1;
+            u32 k = alu_random_dword();
+            alu_vop3(g, 0x169, dst, ALU_SRC_VGPR + 1, ALU_SRC_LITERAL, 128, 0, 0, m, true); // v_mul_lo_u32
+            alu_vop2(g, 37, dst, ALU_SRC_LITERAL, ALU_SRC_VGPR + dst, k, true);             // v_add_nc_u32
+        }
+    }
+    // Floats: (lane - 32) * small or a whole constant, converted.
+    for (u32 r = 0; r < ALU_FLT_COUNT; r++) {
+        u32 dst = ALU_FLT_FIRST + r;
+        if (graph_random(3) == 0) {
+            alu_vop1(g, 1, dst, ALU_SRC_LITERAL, alu_flt_literal(), true);
+        } else {
+            alu_vop2(g, 39, dst, 128 + 32, ALU_SRC_VGPR + 1, 0, false); // v_subrev_nc_u32 dst, 32, v1
+            u32 scale = 128 + 1 + graph_random(40);
+            alu_vop2(g, 9, dst, scale, ALU_SRC_VGPR + dst, 0, false); // v_mul_i32_i24
+            alu_vop1(g, 5, dst, ALU_SRC_VGPR + dst, 0, false);        // v_cvt_f32_i32
+        }
+    }
+    // Scalars: constants, or a lane of an integer register (uniform, not constant).
+    for (u32 r = 0; r < ALU_SGPR_COUNT; r++) {
+        u32 dst = ALU_SGPR_FIRST + r;
+        if (graph_random(2)) {
+            alu_sop1(g, 3, dst, ALU_SRC_LITERAL, alu_random_dword(), true);
+        } else {
+            u32 src = ALU_SRC_VGPR + ALU_INT_FIRST + graph_random(ALU_INT_COUNT);
+            u32 lane = graph_random(g.lanes);
+            alu_vop3(g, 0x360, dst, src, 128 + lane, 128, 0, 0, 0, false); // v_readlane_b32
+        }
+    }
+    // SCC, VCC and the mask get values before anything reads them.
+    u32 first[6];
+    for (u32 i = 0; i < 6; i++)
+        first[i] = i < 2 ? alu_sgpr() : alu_int_vgpr();
+    alu_sopc(g, 10, first[0], first[1], 0, false);                        // s_cmp_lt_u32
+    alu_vopc(g, 0xc1, first[2], first[3], 0, false);                      // v_cmp_lt_u32 vcc
+    alu_vop3(g, 0xc4, ALU_MASK, first[4], first[5], 128, 0, 0, 0, false); // v_cmp_gt_u32 mask
+    u32 steps = 20 + graph_random(ALU_MAX_STEPS - 20);
+    g.steps = 0;
+    for (u32 s = 0; s < steps && g.n + 64 < ALU_MAX_WORDS; s++) {
+        g.step_at[g.steps++] = g.n;
+        alu_step(g);
+    }
+    g.step_at[g.steps] = g.n;
+    alu_stores(g);
+}
+
+// The end of every ALU program: all registers stored. Region 14: the scalars in lanes 0-9, SCC in 10,
+// VCC in 11-12 and the mask in 13-14 (the high halves in wave64 only), 0 elsewhere. Region 15: VCC per
+// lane.
+static void alu_stores(AluProgram& g) {
+    alu_vop1(g, 1, 24, 128, 0, false); // v_mov_b32 v24, 0
+    for (u32 r = 0; r < ALU_SGPR_COUNT; r++)
+        alu_vop3(g, 0x361, 24, ALU_SGPR_FIRST + r, 128 + r, 128, 0, 0, 0, false); // v_writelane_b32
+    alu_sop2(g, 10, 32, 129, 128, 0, false);                                      // s_cselect_b32 s32, 1, 0
+    alu_vop3(g, 0x361, 24, 32, 128 + 10, 128, 0, 0, 0, false);
+    alu_vop3(g, 0x361, 24, ALU_SRC_VCC_LO, 128 + 11, 128, 0, 0, 0, false);
+    alu_vop3(g, 0x361, 24, ALU_MASK, 128 + 13, 128, 0, 0, 0, false);
+    if (g.wave64) {
+        alu_vop3(g, 0x361, 24, ALU_SRC_VCC_HI, 128 + 12, 128, 0, 0, 0, false);
+        alu_vop3(g, 0x361, 24, ALU_MASK + 1, 128 + 14, 128, 0, 0, 0, false);
+    }
+    alu_vop1(g, 1, 26, 129, 0, false);                    // v_mov_b32 v26, 1
+    alu_vop2(g, 1, 25, 128, ALU_SRC_VGPR + 26, 0, false); // v_cndmask_b32 v25, 0, v26, vcc
+    for (u32 r = 0; r < 16; r++) {
+        u32 v = r < 14 ? ALU_INT_FIRST + r : 24 + (r - 14); // v4-v17, then v24, v25
+        alu_put(g, 0xE0701000u | r * 256); // buffer_store_dword v, v2, s[0:3], 0 offen offset:256r
+        alu_put(g, 0x80000002u | v << 8);
+    }
+    alu_put(g, 0xbf810000); // s_endpgm
+}
+
+// Where the two paths part on a failing ALU program: runs it cut after each random instruction (with the
+// stores) until the outputs differ, and prints that instruction and the first dword that differs.
+static void alu_bisect(GpuBench& b, const AluProgram& g, const ShaderInfo& info) {
+    static AluProgram cut;
+    static u32 out[2][OUTPUT_BYTES / 4];
+    for (u32 k = 1; k <= g.steps; k++) {
+        cut = g;
+        cut.n = g.step_at[k];
+        alu_stores(cut);
+        bool dispatched = false;
+        if (!run_hlsl(b, "ALU bisection", cut.code, cut.n * 4, info, nullptr, true, out[0], &dispatched) ||
+            run_dxil(b, "ALU bisection", cut.code, cut.n * 4, info, false, true, out[1]) <= 0)
+            return;
+        u32 n = 0;
+        while (n < OUTPUT_BYTES / 4 && out[0][n] == out[1][n])
+            n++;
+        if (n == OUTPUT_BYTES / 4)
+            continue;
+        for (u32 at = g.step_at[k - 1]; at < g.step_at[k];) {
+            RdnaInst in;
+            char text[160];
+            if (!rdna_decode(g.code, g.n, at * 4, &in))
+                break;
+            rdna_disassemble(in, text, sizeof(text));
+            printf("  the paths part at 0x%x: %s (region %u lane %u: HLSL 0x%x, DXIL 0x%x)\n", at * 4, text,
+                   n / 64, n % 64, out[0][n], out[1][n]);
+            at += in.dwords;
+        }
+        return;
+    }
+}
+
 static ShaderInfo compute_info(u16 threads, u32 lds_bytes) {
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
@@ -1507,6 +2288,23 @@ static ShaderInfo compute_info(u16 threads, u32 lds_bytes) {
     return info;
 }
 
+// What a random graph stores: its path hash in region 0, the sequence in region 1 (every lane).
+struct GraphResult {
+    u32 hash, sequence;
+};
+
+static u32 graph_at(const void* context, u32 n) {
+    const GraphResult& g = *(const GraphResult*)context;
+    return n < 64 ? g.hash : n < 128 ? g.sequence : UNWRITTEN;
+}
+
+// What a masking program stores: v4-v13 of each lane of its wave, a region each.
+static u32 masking_at(const void* context, u32 n) {
+    const MaskingProgram& m = *(const MaskingProgram*)context;
+    u32 r = n / 64, l = n % 64;
+    return r < MASKING_REGIONS && l < m.lanes ? m.v[4 + r][l] : UNWRITTEN;
+}
+
 void test_shader_lanes() {
     rdna_init();
     GpuBench b;
@@ -1516,82 +2314,27 @@ void test_shader_lanes() {
         bench_release(b);
         return;
     }
-    static u32 out[OUTPUT_BYTES / 4];
-    if (run_program(b, k_lanes_program, sizeof(k_lanes_program), compute_info(64, 1024), out)) {
-        for (u32 r = 0; r < 16; r++)
-            for (u32 i = 0; i < 64; i++) {
-                u32 want = lanes_expected(r, i);
-                if (out[r * 64 + i] != want) {
-                    printf("FAIL shader lanes: region %u lane %u: 0x%x, expected 0x%x\n", r, i,
-                           out[r * 64 + i], want);
-                    g_failures++;
-                    break; // one report per region
-                }
-            }
-    } else {
-        g_failures++;
+    memset(&g_tally, 0, sizeof(g_tally));
+    g_ir = ir_create();
+    g_lowering = dxil_lowering_create();
+    DxcCreateInstanceProc create_validator = dxc_entry(L"dxil.dll");
+    if (!create_validator || FAILED(create_validator(CLSID_DxcValidator, IID_PPV_ARGS(&g_validator)))) {
+        printf("shader lanes: no dxil.dll, the DXIL path runs unvalidated\n");
+        g_validator = nullptr;
     }
-    if (run_program(b, k_waves_program, sizeof(k_waves_program), compute_info(100, 0), out)) {
-        for (u32 t = 0; t < 128; t++)
-            if (out[t] != waves_expected(t)) {
-                printf("FAIL shader lanes: group thread %u: 0x%x, expected 0x%x\n", t, out[t],
-                       waves_expected(t));
-                g_failures++;
-                break;
-            }
-    } else {
-        g_failures++;
-    }
-    if (run_program(b, k_forms_program, sizeof(k_forms_program), compute_info(64, 0), out)) {
-        for (u32 r = 0; r < 16; r++)
-            for (u32 i = 0; i < 64; i++) {
-                u32 want = forms_expected(r, i);
-                if (out[r * 64 + i] != want) {
-                    printf("FAIL shader lanes: program C region %u lane %u: 0x%x, expected 0x%x\n", r, i,
-                           out[r * 64 + i], want);
-                    g_failures++;
-                    break;
-                }
-            }
-    } else {
-        g_failures++;
-    }
-    // Program D, wave64 and wave32: structured, with jumps out of several statements (go_; the
-    // dispatcher has none).
-    for (u32 w = 0; w < 2; w++) {
-        bool wave64 = w == 0;
-        ShaderInfo info = compute_info(wave64 ? 64 : 32, 0);
-        info.wave_size = wave64 ? 64 : 32;
-        const u32* code = wave64 ? k_flow_program : k_flow32_program;
-        u32 size = wave64 ? sizeof(k_flow_program) : sizeof(k_flow32_program);
-        static const char* const k_go[] = {"go_ = ", nullptr};
-        if (!run_program(b, code, size, info, out, k_go)) {
-            g_failures++;
-            continue;
-        }
-        for (u32 r = 0; r < 16; r++)
-            for (u32 i = 0; i < 64; i++) {
-                u32 want = flow_expected(r, i, wave64 ? 64 : 32, wave64 ? 40 : 12);
-                if (out[r * 64 + i] != want) {
-                    printf("FAIL shader lanes: program D (wave%u) region %u lane %u: 0x%x, expected 0x%x\n",
-                           wave64 ? 64 : 32, r, i, out[r * 64 + i], want);
-                    g_failures++;
-                    break;
-                }
-            }
-    }
+
+    struct Fixed {
+        const char* name;
+        const u32* code;
+        u32 size;
+        ShaderInfo info;
+        Expected expected;
+        const char* const* expect;
+        bool hlsl_known_wrong;
+    };
+    // Program D: structured, with jumps out of several statements (go_; the dispatcher has none).
+    static const char* const k_go[] = {"go_ = ", nullptr};
     static const char* const k_dispatched[] = {"blocks dispatched", nullptr};
-    if (run_program(b, k_irreducible_program, sizeof(k_irreducible_program), compute_info(64, 0), out,
-                    k_dispatched)) {
-        for (u32 i = 0; i < 64; i++)
-            if (out[i] != 34) {
-                printf("FAIL shader lanes: program E lane %u: 0x%x, expected 34\n", i, out[i]);
-                g_failures++;
-                break;
-            }
-    } else {
-        g_failures++;
-    }
     // Program G: which writes keep the lanes outside EXEC (a select) and which write every lane (both
     // halves are emitted alike; the first is checked).
     static const char* const k_guards[] = {
@@ -1609,111 +2352,97 @@ void test_shader_lanes() {
         "!if (EXEC0) v16_0",
         nullptr,
     };
-    if (run_program(b, k_lane_writes_program, sizeof(k_lane_writes_program), compute_info(64, 64), out,
-                    k_guards)) {
-        for (u32 r = 0; r < 16; r++)
-            for (u32 i = 0; i < 64; i++) {
-                u32 want = lane_writes_expected(r, i);
-                if (out[r * 64 + i] != want) {
-                    printf("FAIL shader lanes: program G region %u lane %u: 0x%x, expected 0x%x\n", r, i,
-                           out[r * 64 + i], want);
-                    g_failures++;
-                    break;
-                }
-            }
-    } else {
-        g_failures++;
-    }
     static const char* const k_atomics[] = {"InterlockedCompareExchange(", "InterlockedCompareStore(",
                                             nullptr};
-    if (run_program(b, k_alu16_lds_program, sizeof(k_alu16_lds_program), compute_info(64, 1024), out,
-                    k_atomics)) {
-        for (u32 r = 0; r < 16; r++)
-            for (u32 i = 0; i < 64; i++) {
-                u32 want = alu16_lds_expected(r, i);
-                if (out[r * 64 + i] != want) {
-                    printf("FAIL shader lanes: program I region %u lane %u: 0x%x, expected 0x%x\n", r, i,
-                           out[r * 64 + i], want);
-                    g_failures++;
-                    break;
-                }
-            }
-    } else {
-        g_failures++;
-    }
     // The spill lanes keep variables of their own: v10 stays an ordinary register.
     static const char* const k_spill_lanes[] = {"spill0_5 = ", "spill0_40 = ", nullptr};
-    if (run_program(b, k_spill_reuse_program, sizeof(k_spill_reuse_program), compute_info(64, 0), out,
-                    k_spill_lanes)) {
-        for (u32 r = 0; r < 16; r++)
-            for (u32 i = 0; i < 64; i++) {
-                u32 want = spill_reuse_expected(r, i);
-                if (out[r * 64 + i] != want) {
-                    printf("FAIL shader lanes: program J region %u lane %u: 0x%x, expected 0x%x\n", r, i,
-                           out[r * 64 + i], want);
-                    g_failures++;
-                    break;
-                }
-            }
-    } else {
-        g_failures++;
+    ShaderInfo flow64 = compute_info(64, 0), flow32 = compute_info(32, 0);
+    flow32.wave_size = 32;
+    const Fixed fixed[] = {
+        {"program A", k_lanes_program, sizeof(k_lanes_program), compute_info(64, 1024), lanes_at, nullptr},
+        {"program B", k_waves_program, sizeof(k_waves_program), compute_info(100, 0), waves_at, nullptr},
+        {"program C", k_forms_program, sizeof(k_forms_program), compute_info(64, 0), forms_at, nullptr},
+        {"program D (wave64)", k_flow_program, sizeof(k_flow_program), flow64, flow64_at, k_go},
+        {"program D (wave32)", k_flow32_program, sizeof(k_flow32_program), flow32, flow32_at, k_go},
+        {"program E", k_irreducible_program, sizeof(k_irreducible_program), compute_info(64, 0),
+         irreducible_at, k_dispatched},
+        {"program G", k_lane_writes_program, sizeof(k_lane_writes_program), compute_info(64, 64),
+         lane_writes_at, k_guards},
+        {"program I", k_alu16_lds_program, sizeof(k_alu16_lds_program), compute_info(64, 1024), alu16_lds_at,
+         k_atomics},
+        {"program J", k_spill_reuse_program, sizeof(k_spill_reuse_program), compute_info(64, 0),
+         spill_reuse_at, k_spill_lanes},
+        {"program L", k_round_program, sizeof(k_round_program), compute_info(64, 0), round_at, nullptr},
+        {"program M", k_wrap_program, sizeof(k_wrap_program), compute_info(64, 0), wrap_at, nullptr, true},
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
+        const Fixed& f = fixed[i];
+        RunOptions options = {};
+        options.hlsl_known_wrong = f.hlsl_known_wrong;
+        if (!run_program(b, f.name, f.code, f.size, f.info, f.expected, nullptr, f.expect, options))
+            g_failures++;
     }
+
     // Programs F: the first GRAPH_PROGRAMS random graphs that end.
     static u32 code[16 + GRAPH_MAX_BLOCKS * GRAPH_BLOCK_WORDS + 8];
     u32 graphs = 0;
     while (graphs < GRAPH_PROGRAMS) {
         RandomGraph g;
         make_graph(g);
-        u32 hash, sequence;
-        if (!walk_graph(g, &hash, &sequence))
+        GraphResult result;
+        if (!walk_graph(g, &result.hash, &result.sequence))
             continue;
+        char name[64];
+        snprintf(name, sizeof(name), "random graph %u (%u blocks, seed 0x%x)", graphs, g.blocks, g.seed);
         graphs++;
-        if (!run_program(b, code, assemble_graph(g, code), compute_info(64, 0), out)) {
+        if (!run_program(b, name, code, assemble_graph(g, code), compute_info(64, 0), graph_at, &result))
             g_failures++;
-            break;
-        }
-        bool same = true;
-        for (u32 i = 0; i < 64 && same; i++)
-            same = out[i] == hash && out[64 + i] == sequence;
-        if (!same) {
-            printf(
-                "FAIL shader lanes: random graph %u (%u blocks, seed 0x%x): 0x%x 0x%x, expected 0x%x 0x%x\n",
-                graphs - 1, g.blocks, g.seed, out[0], out[64], hash, sequence);
-            g_failures++;
-            break;
-        }
     }
     // Programs H: random masking code of both wave sizes against the CPU.
     static MaskingProgram masking;
-    u32 maskings = 0;
     for (u32 i = 0; i < 2 * MASKING_PROGRAMS; i++) {
         bool wave64 = i < MASKING_PROGRAMS;
         make_masking(masking, wave64);
         ShaderInfo info = compute_info(wave64 ? 64 : 32, 0);
         info.wave_size = wave64 ? 64 : 32;
-        if (!run_program(b, masking.code, masking.n * 4, info, out)) {
+        char name[64];
+        snprintf(name, sizeof(name), "masking program %u (wave%u)", i, masking.lanes);
+        if (!run_program(b, name, masking.code, masking.n * 4, info, masking_at, &masking))
             g_failures++;
-            break;
-        }
-        maskings++;
-        bool same = true;
-        for (u32 r = 0; r < MASKING_REGIONS && same; r++)
-            for (u32 l = 0; l < masking.lanes && same; l++)
-                if (out[r * 64 + l] != masking.v[4 + r][l]) {
-                    printf(
-                        "FAIL shader lanes: masking program %u (wave%u) v%u lane %u: 0x%x, expected 0x%x\n",
-                        i, masking.lanes, 4 + r, l, out[r * 64 + l], masking.v[4 + r][l]);
-                    same = false;
-                }
-        if (!same) {
+    }
+
+    // Programs K: random ALU code of both wave sizes, the two paths against each other.
+    static AluProgram alu;
+    u32 bisected = 0;
+    for (u32 i = 0; i < 2 * ALU_PROGRAMS; i++) {
+        bool wave64 = i < ALU_PROGRAMS;
+        make_alu(alu, wave64);
+        ShaderInfo info = compute_info(wave64 ? 64 : 32, 0);
+        info.wave_size = wave64 ? 64 : 32;
+        char name[64];
+        snprintf(name, sizeof(name), "ALU program %u (wave%u)", i, alu.lanes);
+        RunOptions options = {};
+        options.precise = true;
+        options.zero_sign_regions = alu.float_min_max ? 0xF << 10 : 0; // the float registers
+        if (!run_program(b, name, alu.code, alu.n * 4, info, nullptr, nullptr, nullptr, options)) {
             g_failures++;
-            break;
+            if (bisected++ < DETAILED_REPORTS)
+                alu_bisect(b, alu, info);
         }
     }
-    printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes), %u through the IR front end\n",
-           9 + graphs + maskings, b.target.wave_min, b.target.wave_max, g_ir_programs);
-    if (g_ir)
-        ir_destroy(g_ir);
+
+    const DxilTally& t = g_tally;
+    printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes); DXIL path: %u run, %u match, "
+           "%u wrong, %u refused, %u failed\n",
+           t.programs, b.target.wave_min, b.target.wave_max, t.ran, t.matched, t.differed, t.refused,
+           t.failed);
+    for (u32 i = 0; i < t.reason_count; i++)
+        printf("shader lanes:   %4u x %s\n", t.reasons[i].count, t.reasons[i].text);
+    release(g_validator);
+    g_validator = nullptr;
+    dxil_lowering_destroy(g_lowering);
+    g_lowering = nullptr;
+    ir_destroy(g_ir);
     g_ir = nullptr;
     bench_release(b);
 }
