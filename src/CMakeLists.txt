@@ -181,6 +181,8 @@ add_executable(sludgemu WIN32
     gpu/shader_cache.cpp
     gpu/shader_schedule.h
     gpu/shader_schedule.cpp
+    gpu/pipeline_book.h
+    gpu/pipeline_book.cpp
     gpu/formats.h
     gpu/formats.cpp
     gpu/image_formats.h
