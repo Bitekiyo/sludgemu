@@ -2951,9 +2951,11 @@ static bool can_speculate(const Inst& in) {
 // Skips blocks J that branch on a condition their predecessors decide: such a predecessor branches straight
 // to the target the condition picks, and the target's phis take for the new edge what they took from J.
 // A J with instructions before its branch is skipped only when every predecessor is decided by one block
-// D, which then dominates J: J's instructions (pure ones only) move to the end of D, where their operands
-// (defined in dominators of J, which D's direct edge to J makes dominators of D) are available and which
-// dominates all their uses. Loop headers stay (redirecting their back edges could make loops with two
+// D that is J's immediate dominator: J's instructions (pure ones only) move to the end of D, where their
+// operands (defined in dominators of J, so in D or its dominators) are available and which dominates all
+// their uses. D is J's immediate dominator when it is J's only predecessor, or when J has a predecessor on
+// each of D's edges; a J whose only predecessor is reached from D through unconditional branches is not
+// moved (the blocks in between dominate J and may define its operands). Loop headers stay (redirecting their back edges could make loops with two
 // entries); for every other J the graph stays reducible.
 static bool thread_known_branches(IrModule* m) {
     const Dominators& d = m->dom;
@@ -2995,7 +2997,7 @@ static bool thread_known_branches(IrModule* m) {
                       find_pred(m, known ? x : y, p) == ~0u;
                 decider = by;
             }
-            if (!all || decider == j)
+            if (!all || decider == j || (jb.pred_count == 1 && m->operands[jb.preds] != decider))
                 continue;
             // Before the decider's branch, in order.
             Block& db = m->blocks[decider];
@@ -3036,7 +3038,7 @@ static bool thread_known_branches(IrModule* m) {
         if (left.pred_count == 0) {
             remove_pred_entry(m, x, find_pred(m, x, j));
             remove_pred_entry(m, y, find_pred(m, y, j));
-            m->insts[left.body[0]].flags |= INST_DEAD;
+            m->insts[left.body.last()].flags |= INST_DEAD; // the branch (dead instructions may precede it)
             left.body.clear();
             left.removed = true;
         }
