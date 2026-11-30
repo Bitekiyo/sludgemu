@@ -17,6 +17,9 @@
 #define WARM_SILENCE_MS      (180 * 1000) // a helper this long on one pipeline is taken for hung
 #define WARM_SHOW_AFTER_MS   1000
 #define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
+// RAM per helper: one of the largest pipelines (about a gigabyte), the helper's device, and as much
+// again left to the system and the parent.
+#define WARM_MEMORY_PER_HELPER GiB(2)
 
 struct Warmup {
     BookPipeline* entries; // in the order handed out (list order)
@@ -221,8 +224,14 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     }
 
     // Helpers on every core but two, as the shader workers' bursts: nothing else runs before the title.
+    // At most one per WARM_MEMORY_PER_HELPER of RAM: the longest go first, so the first helpers all
+    // start on the largest pipelines together, and the commit check only holds back helpers not
+    // started yet.
     ShaderSchedule schedule = shader_programs_schedule();
     u32 processes = schedule.workers + schedule.burst_workers;
+    MEMORYSTATUSEX memory = {sizeof(memory)};
+    if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys / WARM_MEMORY_PER_HELPER < processes)
+        processes = (u32)(memory.ullTotalPhys / WARM_MEMORY_PER_HELPER);
     if (processes > count)
         processes = count;
     if (processes == 0)
