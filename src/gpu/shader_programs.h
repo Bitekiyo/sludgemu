@@ -95,10 +95,11 @@ void shader_program_hurry(ShaderProgram* program);
 // once when it is final.
 ShaderWaitResult shader_program_wait(ShaderProgram* program, u64 deadline_us);
 
-// For jobs that need `program` built: queues `run(context)` as a background job once it is (ready or
+// For jobs that need `program` built: queues `run(context)` as a background job (at `cost`, see
+// gpu_job_queue_background) once it is (ready or
 // failed) and returns true; false if it already is (or out of memory), and the caller goes on. Jobs
 // never wait for programs on a worker: the worker might be what the program waits for.
-bool shader_program_then(ShaderProgram* program, void (*run)(void* context), void* context);
+bool shader_program_then(ShaderProgram* program, void (*run)(void* context), void* context, u64 cost = 0);
 
 // The geometry shader drawing console rectangle lists: each triangle of three rectangle corners
 // becomes the whole rectangle, for vertex shaders exporting `param_mask`. Compiled on first use and
@@ -106,10 +107,11 @@ bool shader_program_then(ShaderProgram* program, void (*run)(void* context), voi
 const D3D12_SHADER_BYTECODE* shader_rect_list_gs(u32 param_mask);
 
 // Runs `job(context)` on a worker thread: urgent jobs (something waits for them) first, at full speed;
-// background jobs (quick ones) ahead of the programs queued in the background. False (logged) if the
-// queue is full; the job won't run.
+// background jobs in the order of `cost` (as programs are: their code size, plus
+// SHADER_GRAPHICS_COST_CLASS for jobs only draws need; 0 for quick ones, which go first). False (logged)
+// if the queue is full; the job won't run.
 bool gpu_job_queue(void (*job)(void* context), void* context);
-bool gpu_job_queue_background(void (*job)(void* context), void* context);
+bool gpu_job_queue_background(void (*job)(void* context), void* context, u64 cost = 0);
 
 // The job the calling worker runs (nonzero), or 0 for threads outside the pool.
 u32 gpu_job_worker();

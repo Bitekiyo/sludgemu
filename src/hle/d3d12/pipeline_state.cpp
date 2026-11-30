@@ -37,6 +37,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
+#include "gpu/shader_schedule.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "shader/console_container.h"
@@ -1193,13 +1194,20 @@ static PipelineVariant* request_variant(ConsolePipelineState* pso, const Pipelin
 static void report_wait(const ConsolePipelineState* pso, u64 waited_us) {
     const ShaderProgram* a = pso->programs[0];
     const ShaderProgram* b = pso->programs[1];
-    if (waited_us >= 50000)
-        LOG_I("d3d12", "a %s waited %llu ms for pipeline %p (programs %016llx %016llx) to be made",
+    if (waited_us >= 50000) {
+        // How long it had to be built ahead before the wait began.
+        u64 now = shader_wait_now_us();
+        u64 ahead = now - waited_us > pso->created_us ? now - waited_us - pso->created_us : 0;
+        LOG_I("d3d12",
+              "a %s waited %llu ms for pipeline %p (programs %016llx %016llx) to be made, created %llu ms "
+              "before the wait",
               pso->compute ? "dispatch" : "draw", (unsigned long long)(waited_us / 1000), (const void*)pso,
-              a ? (unsigned long long)a->key : 0ull, b ? (unsigned long long)b->key : 0ull);
-    else
+              a ? (unsigned long long)a->key : 0ull, b ? (unsigned long long)b->key : 0ull,
+              (unsigned long long)(ahead / 1000));
+    } else {
         LOG_D("d3d12", "a %s waited %.1f ms for pipeline %p to be made", pso->compute ? "dispatch" : "draw",
               (f64)waited_us / 1000.0, (const void*)pso);
+    }
 }
 
 // Draws skipped while their pipeline is made are logged once per pipeline, apart from failures.
@@ -1471,13 +1479,20 @@ struct PrepareJob {
     PipelineOutputs outputs[KNOWN_PER_PIPELINE];
 };
 
+// Compute pipelines are built ahead of every graphics one: a dispatch waits until its pipeline is made,
+// draws only within their budget (gpu/shader_schedule.h), and a loading screen creates thousands of
+// graphics pipelines that would otherwise come first.
+static u64 prepare_cost(const ConsolePipelineState* pso) {
+    return pso->compute ? 0 : SHADER_GRAPHICS_COST_CLASS;
+}
+
 static void prepare_job(void* context) {
     PrepareJob* job = (PrepareJob*)context;
     ConsolePipelineState* pso = job->pso;
     // Runs again once a program not built yet is (its build may wait for memory, or come last as one of
     // the costliest).
     for (u32 i = 0; i < 2; i++)
-        if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job))
+        if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job, prepare_cost(pso)))
             return;
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
         u32 worker = gpu_job_worker();
@@ -1537,6 +1552,7 @@ static void unlist_pipeline(ConsolePipelineState* pso) {
 static void pipeline_created(ConsolePipelineState* pso) {
     if (!pso->translated)
         return;
+    pso->created_us = shader_wait_now_us();
     pso->identity = pipeline_identity(pso);
     pso->twin = find_twin_or_list(pso);
     if (pso->twin)
@@ -1558,7 +1574,7 @@ static void pipeline_created(ConsolePipelineState* pso) {
     }
     *job = found;
     job->pso = pso;
-    if (!gpu_job_queue_background(prepare_job, job)) {
+    if (!gpu_job_queue_background(prepare_job, job, prepare_cost(pso))) {
         console_release(pso);
         free(job);
     }

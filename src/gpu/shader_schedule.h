@@ -21,12 +21,18 @@
 struct ShaderProgram;
 
 #define SHADER_MAX_WORKERS 4
+#define SHADER_MAX_THREADS 16 // workers and burst workers
 
 // What the workers may use, derived from the machine.
 struct ShaderSchedule {
     u32 workers;          // worker threads
     u32 background_slots; // background jobs running at once at most (fewer than `workers`)
-    u64 compile_budget;   // estimated memory of the compiles running at once, in bytes
+    // More threads that build only compute work, and only while a title thread is blocked: dispatches
+    // wait until their pipeline is made, and the driver takes seconds over the largest compute programs,
+    // so a load on a cold driver cache stalls the title for minutes on `workers` threads alone. While a
+    // title thread waits the title is stalled anyway; the burst stops when nothing waits.
+    u32 burst_workers;
+    u64 compile_budget; // estimated memory of the compiles running at once, in bytes
 };
 
 ShaderSchedule shader_schedule_for(u32 physical_cores, u64 physical_memory);
@@ -72,6 +78,8 @@ bool shader_job_heap_push(ShaderJobHeap* heap, const ShaderJob& job, u64 cost);
 // The cheapest job, or false if there is none.
 bool shader_job_heap_peek(const ShaderJobHeap* heap, ShaderJob* job);
 bool shader_job_heap_pop(ShaderJobHeap* heap, ShaderJob* job);
+// The cheapest job's cost (capped, see shader_job_heap_push), or ~0 if there is none.
+u64 shader_job_heap_top_cost(const ShaderJobHeap* heap);
 
 // What the queues hold and run, for picking a worker's next job.
 struct ShaderQueueState {
@@ -79,10 +87,13 @@ struct ShaderQueueState {
     u32 background_queued;  // jobs nothing waits for yet
     u32 background_running; // background jobs (and compiles that waited for memory) running
     u32 background_slots;
-    bool title_waiting;    // a title thread is blocked on a program or pipeline
-    bool compile_waiting;  // a translated program waits for memory to compile in
-    u64 compile_cost;      // the cheapest such program's estimate
-    u64 compile_in_flight; // the estimates of the compiles running
+    u32 workers;
+    bool burst_worker;       // the worker picking is one of the burst workers
+    bool background_compute; // the cheapest background job is compute work (or a quick one)
+    bool title_waiting;      // a title thread is blocked on a program or pipeline
+    bool compile_waiting;    // a translated program waits for memory to compile in
+    u64 compile_cost;        // the cheapest such program's estimate
+    u64 compile_in_flight;   // the estimates of the compiles running
     u64 compile_budget;
     u64 commit_room; // the commit the system can spare for compiles nothing waits for
 };
@@ -94,12 +105,13 @@ enum ShaderPick : u32 {
     PICK_COMPILE,    // the cheapest program waiting for memory, which now fits
 };
 
-// Urgent work first. Background work only on a free background slot and while no title thread waits:
-// a background job can't be stopped once started, so one started while the title waits would hold a
-// worker the next urgent job may need, and takes power and memory bandwidth from the build the title
-// waits for (on laptops the cores share one power limit). Waits are bounded, so this holds background
-// work back for a fraction of the time at most. Then a compile that waited for memory as soon as it
-// fits (it was translated already, and what waits holds its HLSL), else the cheapest queued job.
+// Urgent work first. Background work only on a free background slot, and while a title thread waits on
+// every worker but one: the title is stalled then whatever runs, and what it waits for next is mostly
+// what the background builds (pipelines it created, built ahead of their first use; dispatches wait
+// until theirs is made). The worker kept free takes the next urgent job, as a background job can't be
+// stopped once started. Then a compile that waited for memory as soon as it fits (it was translated
+// already, and what waits holds its HLSL), else the cheapest queued job. Burst workers take urgent jobs,
+// and background compute work while a title thread waits (ShaderSchedule::burst_workers).
 ShaderPick shader_pick(const ShaderQueueState& s);
 
 // --- the wait budget ---

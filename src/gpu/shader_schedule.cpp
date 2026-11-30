@@ -19,6 +19,11 @@ ShaderSchedule shader_schedule_for(u32 physical_cores, u64 physical_memory) {
     s.background_slots = s.workers / 2;
     if (s.background_slots == 0)
         s.background_slots = 1;
+    // Bursts leave two cores to the title's threads still running (its streaming, its own waits).
+    u32 burst_total = physical_cores > 2 ? physical_cores - 2 : 0;
+    if (burst_total > SHADER_MAX_THREADS)
+        burst_total = SHADER_MAX_THREADS;
+    s.burst_workers = burst_total > s.workers ? burst_total - s.workers : 0;
     // A sixteenth of the memory: 1 GiB on a 16 GiB machine, enough for one of the largest programs
     // at a time, or for several ordinary ones next to it.
     s.compile_budget = physical_memory / 16;
@@ -101,6 +106,10 @@ bool shader_job_heap_peek(const ShaderJobHeap* heap, ShaderJob* job) {
     return true;
 }
 
+u64 shader_job_heap_top_cost(const ShaderJobHeap* heap) {
+    return heap->count ? heap->entries[0].order >> ORDER_SEQUENCE_BITS : ~0ull;
+}
+
 bool shader_job_heap_pop(ShaderJobHeap* heap, ShaderJob* job) {
     if (heap->count == 0)
         return false;
@@ -129,7 +138,14 @@ bool shader_job_heap_pop(ShaderJobHeap* heap, ShaderJob* job) {
 ShaderPick shader_pick(const ShaderQueueState& s) {
     if (s.urgent_queued)
         return PICK_URGENT;
-    if (s.title_waiting || s.background_running >= s.background_slots)
+    if (s.burst_worker)
+        return s.title_waiting && s.background_compute ? PICK_BACKGROUND : PICK_NOTHING;
+    // While a title thread waits, the title is stalled whatever the workers do: background work (mostly
+    // pipelines it created, built ahead of their first use) runs on every worker but one, which stays
+    // free for what the next wait asks for. Held back, each pipeline of a loading screen waited for the
+    // one before it to be compiled.
+    u32 slots = s.title_waiting && s.workers > s.background_slots + 1 ? s.workers - 1 : s.background_slots;
+    if (s.background_running >= slots)
         return PICK_NOTHING;
     if (s.compile_waiting &&
         shader_compile_admitted(s.compile_in_flight, s.compile_cost, s.compile_budget, s.commit_room, false))
