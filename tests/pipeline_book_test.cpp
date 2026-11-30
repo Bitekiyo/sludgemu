@@ -190,9 +190,10 @@ static void test_files() {
     pipeline_book_open(folder, gen);
     BookPipeline a = entry(1, book_hash(blob, sizeof(blob)), 11, 0, 2500);
     CHECK(pipeline_book_would_change(a));
+    CHECK(pipeline_book_needs_signature(a.signature, sizeof(blob)));
     pipeline_book_note(a, blob, sizeof(blob));
     CHECK(!pipeline_book_would_change(a));
-    CHECK(pipeline_book_knows_signature(a.signature));
+    CHECK(!pipeline_book_needs_signature(a.signature, sizeof(blob)));
     BookPipeline dispatched = a;
     dispatched.flags = BOOK_DISPATCHED;
     dispatched.driver_ms = 0;
@@ -219,7 +220,9 @@ static void test_files() {
     // Another generation: the book starts over.
     pipeline_book_open(folder, gen + 1);
     CHECK(pipeline_book_driver_ms(1) == 0);
+    CHECK(!pipeline_book_needs_signature(1, BOOK_SIGNATURE_MAX + 1)); // too large to store
     pipeline_book_close();
+    CHECK(!pipeline_book_needs_signature(1, sizeof(blob))); // no book open: nothing to note
 
     WarmSet done = {};
     CHECK(warm_log_open(folder, 0xD1, &done));

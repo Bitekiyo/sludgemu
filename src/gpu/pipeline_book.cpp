@@ -361,6 +361,21 @@ static bool write_all(HANDLE f, const void* data, usize size) {
     return WriteFile(f, data, (DWORD)size, &written, nullptr) && written == size;
 }
 
+// Appends `data` whole or not at all: a write that fails partway (a full disk) is cut off again, so that
+// the records appended after it aren't lost behind a torn one when the file is next read.
+static bool append(HANDLE f, const void* data, usize size) {
+    LARGE_INTEGER zero = {}, end;
+    if (!SetFilePointerEx(f, zero, &end, FILE_END))
+        return false;
+    if (write_all(f, data, size))
+        return true;
+    DWORD error = GetLastError();
+    if (SetFilePointerEx(f, end, nullptr, FILE_BEGIN))
+        SetEndOfFile(f);
+    SetLastError(error);
+    return false;
+}
+
 // Cuts `f` back to `valid` bytes and leaves the file pointer there; with `header` (and `valid` 0), the
 // file starts over with it.
 static bool cut_back(HANDLE f, usize valid, const u8* header, usize header_size) {
@@ -442,11 +457,13 @@ u32 pipeline_book_driver_ms(u64 identity) {
     return ms;
 }
 
-bool pipeline_book_knows_signature(u64 hash) {
+bool pipeline_book_needs_signature(u64 hash, u32 size) {
+    if (!size || size > BOOK_SIGNATURE_MAX)
+        return false;
     AcquireSRWLockShared(&g_book.lock);
-    bool known = g_book.open && book_find_signature(&g_book.book, hash) != nullptr;
+    bool needed = g_book.open && !book_find_signature(&g_book.book, hash);
     ReleaseSRWLockShared(&g_book.lock);
-    return known;
+    return needed;
 }
 
 bool pipeline_book_would_change(const BookPipeline& p) {
@@ -458,9 +475,14 @@ bool pipeline_book_would_change(const BookPipeline& p) {
 }
 
 void pipeline_book_note(const BookPipeline& p, const void* blob, u32 blob_size) {
+    // One note at a time from merging to writing: the note that adds a root signature writes its record
+    // before any other note can write an entry naming it (an entry stored without its signature would
+    // never be made before titles start: later notes see nothing new to write).
+    AcquireSRWLockExclusive(&g_book.file_lock);
     AcquireSRWLockExclusive(&g_book.lock);
     if (!g_book.open) {
         ReleaseSRWLockExclusive(&g_book.lock);
+        ReleaseSRWLockExclusive(&g_book.file_lock);
         return;
     }
     bool new_signature = blob && book_add_signature(&g_book.book, p.signature, blob, blob_size);
@@ -471,22 +493,19 @@ void pipeline_book_note(const BookPipeline& p, const void* blob, u32 blob_size) 
     BookPipeline entry = merged ? *merged : p;
     u64 seed = g_book.generation;
     ReleaseSRWLockExclusive(&g_book.lock);
-    if (!new_signature && change == BOOK_CHANGE_NONE)
-        return;
-
-    usize size = (new_signature ? book_signature_record_bytes(blob_size) : 0) + BOOK_PIPELINE_RECORD_BYTES;
-    u8* records = (u8*)malloc(size);
-    if (!records)
-        return;
-    usize at = 0;
-    if (new_signature)
-        at += book_encode_signature(p.signature, blob, blob_size, seed, records);
-    at += book_encode_pipeline(entry, seed, records + at);
-    AcquireSRWLockExclusive(&g_book.file_lock);
-    if (g_book.file != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER zero = {};
+    u8* records = nullptr;
+    if ((new_signature || change != BOOK_CHANGE_NONE) && g_book.file != INVALID_HANDLE_VALUE) {
+        usize size =
+            (new_signature ? book_signature_record_bytes(blob_size) : 0) + BOOK_PIPELINE_RECORD_BYTES;
+        records = (u8*)malloc(size);
+    }
+    if (records) {
+        usize at = 0;
+        if (new_signature)
+            at += book_encode_signature(p.signature, blob, blob_size, seed, records);
+        at += book_encode_pipeline(entry, seed, records + at);
         // The signature goes with the entry in one write: an entry is never stored without it.
-        if (!SetFilePointerEx(g_book.file, zero, nullptr, FILE_END) || !write_all(g_book.file, records, at))
+        if (!append(g_book.file, records, at))
             LOG_W_ONCE("gpu", "pipeline book: cannot append (error %lu); later runs know fewer pipelines",
                        GetLastError());
     }
@@ -556,9 +575,7 @@ bool warm_log_append(u64 id, WarmOutcome outcome) {
     if (!open)
         return false;
     AcquireSRWLockExclusive(&g_book.file_lock);
-    LARGE_INTEGER zero = {};
-    bool ok = g_book.warm != INVALID_HANDLE_VALUE && SetFilePointerEx(g_book.warm, zero, nullptr, FILE_END) &&
-              write_all(g_book.warm, record, sizeof(record));
+    bool ok = g_book.warm != INVALID_HANDLE_VALUE && append(g_book.warm, record, sizeof(record));
     ReleaseSRWLockExclusive(&g_book.file_lock);
     return ok;
 }

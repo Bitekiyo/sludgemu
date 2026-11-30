@@ -137,7 +137,9 @@ void pipeline_book_close();
 
 // The longest creation recorded for the identity (0: none).
 u32 pipeline_book_driver_ms(u64 identity);
-bool pipeline_book_knows_signature(u64 hash);
+// Whether noting the root signature (`size` bytes serialized) would add it: false while the book isn't
+// open, or for one too large to store.
+bool pipeline_book_needs_signature(u64 hash, u32 size);
 // Whether noting `p` would change the book (cheap: no file access).
 bool pipeline_book_would_change(const BookPipeline& p);
 // Merges `p` (and the root signature `blob`, if given and new) and appends what changed.
