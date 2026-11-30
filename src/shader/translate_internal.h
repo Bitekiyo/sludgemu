@@ -147,6 +147,29 @@ enum Interpolation : u8 {
     INTERP_FLAT,
 };
 
+// The pixel shader input VGPRs: SPI_PS_INPUT_ADDR bits, which bring k_ps_input_vgprs[bit] VGPRs each, in
+// this order.
+enum PsInput : u8 {
+    PS_PERSP_SAMPLE,
+    PS_PERSP_CENTER,
+    PS_PERSP_CENTROID,
+    PS_PERSP_PULL_MODEL,
+    PS_LINEAR_SAMPLE,
+    PS_LINEAR_CENTER,
+    PS_LINEAR_CENTROID,
+    PS_LINE_STIPPLE,
+    PS_POS_X,
+    PS_POS_Y,
+    PS_POS_Z,
+    PS_POS_W,
+    PS_FRONT_FACE,
+    PS_ANCILLARY,
+    PS_SAMPLE_COVERAGE,
+    PS_POS_FIXED_PT,
+};
+
+extern const u8 k_ps_input_vgprs[16];
+
 #define SHADER_MAX_PC_POOLS 16
 
 struct PcPool {
@@ -393,6 +416,62 @@ u32 program_lds_bytes(const Translator& t);
 
 bool emit_alu(Translator& t, const RdnaInst& in);    // translate_alu.cpp
 bool emit_memory(Translator& t, const RdnaInst& in); // translate_memory.cpp
+
+// --- graphics stage decisions shared by the front ends (translate_emit.cpp, translate_memory.cpp) -------
+
+// Pixel shaders: the first VGPR of each SPI_PS_INPUT_ADDR input (t.ps_input_vgpr, ~0u if absent).
+void layout_ps_inputs(Translator& t);
+// Whether the program reads `reg` before writing it, taken in program order (input VGPRs are read where
+// the program starts, before their registers are reused).
+bool vgpr_live_in(const Translator& t, u32 reg);
+// The interpolation the I/J VGPR pair holding `reg` stands for, INTERP_NONE if none.
+Interpolation interpolation_of(const Translator& t, u32 reg);
+// Raw dword vertex fetches read their element as this many 32-bit unsigned integers (a DXGI_FORMAT).
+u32 raw_element_format(u32 components);
+
+// Vertex element formats: components and bytes per component (0 for packed formats), and which input
+// assembler component each component in memory becomes.
+struct FormatLayout {
+    u8 components;
+    u8 component_bytes;
+    u8 order[4];
+    u8 value_class; // 0 float (also unorm/snorm), 1 uint, 2 sint
+};
+
+bool vertex_format_layout(u32 format, FormatLayout* out);
+
+// Clip and cull distances, by PA_CL_VS_OUT_CNTL: position exports after pos0 hold, in this order and
+// each only if enabled, the misc vector (point size, edge flag, layer, viewport), distances 0-3 and
+// distances 4-7. A distance clips if its clip bit is set, else culls if its cull bit is, else nothing
+// uses it.
+#define VS_OUT_MISC_VECTOR (1u << 21)
+#define VS_OUT_DISTANCES_0 (1u << 22)
+#define VS_OUT_DISTANCES_4 (1u << 23)
+
+enum PositionSlot : u8 {
+    POSITION_SLOT_NONE,
+    POSITION_SLOT_MISC,
+    POSITION_SLOT_DISTANCES_0,
+    POSITION_SLOT_DISTANCES_4,
+};
+
+// What position export `pos` (1..4) holds.
+PositionSlot position_slot(u32 vs_out_cntl, u32 pos);
+u32 clip_distance_mask(u32 vs_out_cntl);
+u32 cull_distance_mask(u32 vs_out_cntl);
+
+// The desktop arrays of one kind of distance (clip or cull). The eight hardware distances are shared by
+// both kinds, so cull distances that follow clip distances (the usual order) don't start at 0: each array
+// starts at its kind's first enabled distance, else it would begin with a hole per distance of the other
+// kind, and legal mixes would pass the desktop's limit of eight in total. Holes between enabled distances
+// of one kind keep their place (written as 0).
+struct DistanceArray {
+    u32 mask;  // the hardware distances of this kind
+    u32 first; // the hardware distance at component 0
+    u32 count; // components declared: through the highest enabled distance
+};
+
+DistanceArray distance_array(u32 mask);
 
 // --- memory decisions shared by the front ends (translate_memory.cpp) ---------------------------------
 //

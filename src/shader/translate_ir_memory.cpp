@@ -854,11 +854,8 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         return true;
     u32 rsrc = in.src[1].reg;
     Tag lo = sgpr_tag(t, rsrc), hi = sgpr_tag(t, rsrc + 1);
-    if (tag_kind(lo) == TAG_VB_DESC) {
-        // Vertex fetches (emit_vertex_fetch) are for vertex shaders only.
-        translator_fail(t, "unexpected access through a vertex buffer descriptor at 0x%x", in.offset);
-        return false;
-    }
+    if (tag_kind(lo) == TAG_VB_DESC)
+        return ti_emit_vertex_fetch(x, in, tag_payload(lo)); // vertex shaders only (fails elsewhere)
     if (in.mem.lds || in.mem.tfe) {
         translator_fail(t, "buffer access with LDS or TFE at 0x%x", in.offset);
         return false;

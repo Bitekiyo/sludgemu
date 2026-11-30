@@ -133,6 +133,22 @@ struct IrTranslator {
     bool uses_shadow;
     u32 inline_samplers_used; // by index
 
+    // Vertex and pixel shaders (translate_ir_graphics.cpp). The input signature is known before emission
+    // (ti_graphics_prepare), so loads name their elements as they are emitted; outputs are variables the
+    // exports write (0 until then, as the HLSL's `(Output)0`), stored where the program ends.
+    u8 input_count;
+    u8 input_id[32];    // vertex shaders: element e<i>'s signature element; pixel shaders: attribute p<i>'s
+    u8 input_vertex_id; // vertex shaders: SV_VertexID's element, then SV_InstanceID's
+    u8 input_instance_id;
+    u8 input_barycentrics; // pixel shaders: SV_Barycentrics' element (0xFF: not declared)
+    u8 input_front_face;
+    bool store_outputs; // the exit stores the outputs (graphics stages but pixel shaders without any)
+    IrVar out_position[4];
+    IrVar out_clip[8], out_cull[8]; // components of the clip and cull distance arrays
+    IrVar out_param[32][4];
+    IrVar out_target[8][4];
+    IrVar out_depth;
+
     // --- value helpers -------------------------------------------------------------------------------
     // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)
     // values; shifts mask their amount to the width as HLSL shifts do (a constant amount folds).
@@ -286,10 +302,10 @@ IrVal ti_scc(IrTranslator& x);                // i1
 
 // A region only the lanes where `cond` holds run: side effects, and values that may not be computed in the
 // other lanes. Vector writes inside are plain (the join keeps the old values elsewhere), so the `cond` of a
-// guard around them must include the EXEC test (ti_exec_cond) of the half being emitted. Masks can't be read as bits nor tested
-// for any lane inside (only the guarded lanes would take part: ti_mask_bits and ti_wave_any fail there);
-// read them before the guard. Not nested. The current block changes: emitters keep no block of their own
-// across a guard.
+// guard around them must include the EXEC test (ti_exec_cond) of the half being emitted. Masks can't be read
+// as bits nor tested for any lane inside (only the guarded lanes would take part: ti_mask_bits and
+// ti_wave_any fail there); read them before the guard. Not nested. The current block changes: emitters keep
+// no block of their own across a guard.
 
 void ti_begin_guard(IrTranslator& x, IrVal cond);
 void ti_end_guard(IrTranslator& x);
@@ -335,6 +351,30 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code
 // that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
 void ti_memory_prologue(IrTranslator& x);
+// --- vertex and pixel shaders (translate_ir_graphics.cpp) ---------------------------------------------
+//
+// The HLSL front end's stage inputs and outputs (write_declarations, write_attribute_declarations, the
+// exports) as DXIL signatures, laid out as DXC lays out what the HLSL declares: desktop stages link by
+// register as well as by semantic, so a stage translated here must link with one DXC compiled.
+
+// After translate_prepare: what the program reads (pixel shader attributes, vertex elements) and the input
+// signature. False with the reason.
+bool ti_graphics_prepare(IrTranslator& x);
+// The prologue's part for graphics stages: system value registers, EXEC, the output variables.
+void ti_graphics_prologue(IrTranslator& x);
+// Instructions only graphics stages have.
+bool ti_emit_interpolation(IrTranslator& x, const RdnaInst& in);
+bool ti_emit_export(IrTranslator& x, const RdnaInst& in);
+bool ti_emit_vertex_fetch(IrTranslator& x, const RdnaInst& in, u32 slot); // a load through a VB descriptor
+bool ti_emit_fetch_subroutine(IrTranslator& x, const RdnaInst& in);       // s_swappc_b64 in vertex shaders
+// The program's end (the exit block, current): the outputs stored.
+void ti_graphics_exit(IrTranslator& x);
+// After emission: the checks the HLSL front end makes there and the output signature. False with the reason.
+bool ti_graphics_finish(IrTranslator& x);
+// After ir_optimize: the signatures' usage masks and the description's stage fields; false with the reason
+// for what the stage can't run.
+bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s);
+
 // DS instructions that work across lanes, not on the group's memory (ds_bpermute_b32, ds_append,
 // ds_consume; ds_permute_b32 and ds_swizzle_b32 fail as in the HLSL): translate_ir_wave.cpp. The driver
 // sends them there before ti_emit_memory, which never sees them.

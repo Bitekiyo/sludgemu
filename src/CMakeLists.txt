@@ -21,6 +21,7 @@ set(SLUDGE_SHADER_SOURCES
     shader/translate_ir_alu.cpp
     shader/translate_ir_memory.cpp
     shader/translate_ir_wave.cpp
+    shader/translate_ir_graphics.cpp
     shader/console_pipeline.h
     shader/console_pipeline.cpp
     shader/console_container.h

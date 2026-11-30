@@ -1,8 +1,8 @@
 // Console shader translation to the IR: scalar and vector ALU instructions, mirroring translate_alu.cpp op
-// for op. The IR front end runs programs with exact lanes only (compute), so the HLSL emitter's paths for
-// graphics (masks read across a desktop wave of unknown size) have no counterpart here. HLSL intrinsics
-// and helper functions become the IR DXC makes of them (intrinsics as dx.op calls, the helpers' bodies in
-// line), so both paths compute the same.
+// for op, with exact lanes (compute) and without (graphics: masks are broadcast in every lane of a desktop
+// wave of unknown size, and the operations that look at a whole mask ask the desktop wave). HLSL
+// intrinsics and helper functions become the IR DXC makes of them (intrinsics as dx.op calls, the helpers'
+// bodies in line), so both paths compute the same.
 
 #include <string.h>
 
@@ -194,6 +194,8 @@ static bool emit_saveexec(IrTranslator& x, const RdnaInst& in) {
 // A moved scalar dword. It keeps its form (mask or data, the tags follow), except into EXEC, which only
 // holds masks.
 static IrVal moved(IrTranslator& x, const RdnaInst& in, u32 part) {
+    if (!x.t.exact)
+        return src(x, in, 0, part);
     if (is_exec_dword(in.dst[0].reg + part) && in.dst[0].kind == OPND_SPECIAL)
         return ti_mask_operand(x, in, 0, part);
     return ti_raw_operand(x, in, 0, part);
@@ -201,7 +203,7 @@ static IrVal moved(IrTranslator& x, const RdnaInst& in, u32 part) {
 
 // A conditional move's dword: both outcomes must have one form.
 static IrVal moved_if(IrTranslator& x, const RdnaInst& in, u32 part) {
-    if (!(in.dst[0].kind == OPND_SPECIAL && is_exec_dword(in.dst[0].reg + part)) &&
+    if (x.t.exact && !(in.dst[0].kind == OPND_SPECIAL && is_exec_dword(in.dst[0].reg + part)) &&
         ti_sgpr_is_mask(x, in.dst[0].reg + part) != source_is_mask(x, in, 0, part)) {
         translator_fail(x.t, "%s at 0x%x moves a lane mask over data or back", rdna_op_name(in.op),
                         in.offset);
@@ -224,6 +226,24 @@ static bool bitwise_on_masks(IrTranslator& x, const RdnaInst& in) {
     for (u32 i = 0; i < in.num_src; i++)
         if (source_is_mask(x, in, i))
             return true;
+    return false;
+}
+
+// Without exact lanes: whether a scalar result is a mask by its sources and destination, so that its SCC
+// counts lanes across the wave (result_is_mask).
+static bool result_is_mask(IrTranslator& x, const RdnaInst& in) {
+    if (x.t.exact)
+        return false;
+    const RdnaOperand& d = in.dst[0];
+    if (d.kind == OPND_SPECIAL && (d.reg == SRC_EXEC_LO || d.reg == SRC_VCC_LO))
+        return true;
+    for (u32 i = 0; i < in.num_src; i++) {
+        const RdnaOperand& o = in.src[i];
+        if (o.kind == OPND_SPECIAL && (o.reg == SRC_EXEC_LO || o.reg == SRC_VCC_LO))
+            return true;
+        if (o.kind == OPND_SGPR && tag_kind(x.t.tags.sgpr[o.reg & 127]) == TAG_MASK)
+            return true;
+    }
     return false;
 }
 
@@ -261,6 +281,30 @@ static IrVal ffbh_i32(IrTranslator& x, IrVal v) {
 
 static IrVal countbits(IrTranslator& x, IrVal v) {
     return x.dx(DXOP_Countbits, IR_I32, v);
+}
+
+// Without exact lanes, masks across the desktop wave (k_preamble's wave_count, wave_first and
+// wave_first_zero): the lanes whose mask is set, counted or searched in the wave's ballot.
+static IrVal wave_count(IrTranslator& x, IrVal mask) {
+    return x.dx(DXOP_WaveAllBitCount, IR_VOID, x.nonzero(mask));
+}
+
+static IrVal wave_first(IrTranslator& x, IrVal mask) {
+    IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.nonzero(mask));
+    IrVal r = x.k(0xFFFFFFFFu);
+    for (u32 i = 4; i-- > 0;) {
+        IrVal b = ir_extract(x.m, ballot, i);
+        r = x.sel(x.nonzero(b), x.add(x.k(32 * i), firstbitlow(x, b)), r);
+    }
+    return r;
+}
+
+static IrVal wave_first_zero(IrTranslator& x, IrVal mask, u32 width) {
+    IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.nonzero(mask));
+    IrVal lo = x.bnot(ir_extract(x.m, ballot, 0));
+    IrVal hi = width > 32 ? x.bnot(ir_extract(x.m, ballot, 1)) : x.k(0);
+    return x.sel(x.nonzero(lo), firstbitlow(x, lo),
+                 x.sel(x.nonzero(hi), x.add(x.k(32), firstbitlow(x, hi)), x.k(0xFFFFFFFFu)));
 }
 
 static IrVal iabs(IrTranslator& x, IrVal v) {
@@ -311,7 +355,7 @@ static bool emit_scalar(IrTranslator& x, const RdnaInst& in) {
                 (in.op >= OP_S_ANDN1_SAVEEXEC_B64 && in.op <= OP_S_ANDN2_WREXEC_B64);
         break;
     }
-    x.t.exec_bits = !forms;
+    x.t.exec_bits = x.t.exact && !forms;
     bool ok = emit_scalar_op(x, in);
     x.t.exec_bits = false;
     return ok;
@@ -347,7 +391,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         IrVal k = x.k((u32)in.simm16);
         bool exec = d.kind == OPND_SPECIAL && is_exec_dword(d.reg);
         // Into a mask, the register would hold data on one outcome and the mask form on the other.
-        if (!exec && ti_sgpr_is_mask(x, d.reg)) {
+        if (t.exact && !exec && ti_sgpr_is_mask(x, d.reg)) {
             translator_fail(t, "%s at 0x%x moves data over a lane mask", rdna_op_name(in.op), in.offset);
             return false;
         }
@@ -359,7 +403,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_NOT_B32:
     case OP_S_NOT_B64: {
         IrVal v[2] = {IR_NONE, IR_NONE};
-        if (bitwise_on_masks(x, in)) {
+        if (t.exact && bitwise_on_masks(x, in)) {
             for (u32 i = 0; i < d.count && i < 2; i++)
                 v[i] = x.bnot(ti_mask_operand(x, in, 0, i));
             for (u32 i = 0; i < d.count && i < 2; i++)
@@ -367,11 +411,15 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
             set_mask_scc(x, ti_sgpr(x, d.reg), d.count == 2 ? ti_sgpr(x, d.reg + 1) : IR_NONE);
             return true;
         }
+        bool mask = result_is_mask(x, in);
         for (u32 i = 0; i < d.count && i < 2; i++)
             v[i] = x.bnot(src(x, in, 0, i));
         for (u32 i = 0; i < d.count && i < 2; i++)
             ti_write_sgpr(x, d, i, v[i]);
-        ti_set_scc(x, x.ne(ti_sgpr(x, d.reg), x.k(0)));
+        if (mask)
+            set_mask_scc(x, ti_sgpr(x, d.reg), IR_NONE);
+        else
+            ti_set_scc(x, x.ne(ti_sgpr(x, d.reg), x.k(0)));
         return true;
     }
     case OP_S_WQM_B32:
@@ -402,7 +450,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_NAND_B64:
     case OP_S_NOR_B64:
     case OP_S_XNOR_B64: {
-        bool masks = bitwise_on_masks(x, in);
+        bool masks = t.exact && bitwise_on_masks(x, in);
         IrVal v[2] = {IR_NONE, IR_NONE};
         for (u32 i = 0; i < d.count && i < 2; i++)
             v[i] = masks ? logic(x, in.op, ti_mask_operand(x, in, 0, i), ti_mask_operand(x, in, 1, i))
@@ -411,13 +459,15 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
             ti_write_sgpr(x, d, i, v[i]);
         if (masks)
             set_mask_scc(x, v[0], d.count == 2 ? v[1] : IR_NONE);
+        else if (result_is_mask(x, in))
+            set_mask_scc(x, v[0], IR_NONE); // wave_any(r0_)
         else
             ti_set_scc(x, x.nonzero(d.count == 2 ? x.bor(v[0], v[1]) : v[0]));
         return true;
     }
     case OP_S_CSELECT_B32:
     case OP_S_CSELECT_B64: {
-        bool masks = bitwise_on_masks(x, in);
+        bool masks = t.exact && bitwise_on_masks(x, in);
         IrVal scc = ti_scc(x);
         IrVal v[2] = {IR_NONE, IR_NONE};
         for (u32 i = 0; i < d.count && i < 2; i++)
@@ -560,35 +610,51 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_BITSET1_B32:
         r = x.bor(ti_sgpr_data(x, d.reg), x.shl(x.k(1), src(x, in, 0)));
         break;
-    // Masks are read as their bits (exact lanes): counting and finding bits works on data.
+    // With exact lanes masks are read as their bits: counting and finding bits works on data. Without, a
+    // mask is counted and searched across the desktop wave (wave_count, wave_first, wave_first_zero).
     case OP_S_BCNT0_I32_B32:
-        r = countbits(x, x.bnot(src(x, in, 0)));
-        ti_set_scc(x, x.nonzero(r));
-        break;
     case OP_S_BCNT0_I32_B64:
-        r = x.add(countbits(x, x.bnot(src(x, in, 0))), countbits(x, x.bnot(src(x, in, 0, 1))));
+        if (result_is_mask(x, in)) // lanes the desktop wave lacks are clear bits of the console mask
+            r = x.sub(x.k(t.wave32 ? 32u : 64u), wave_count(x, src(x, in, 0)));
+        else if (in.op == OP_S_BCNT0_I32_B64)
+            r = x.add(countbits(x, x.bnot(src(x, in, 0))), countbits(x, x.bnot(src(x, in, 0, 1))));
+        else
+            r = countbits(x, x.bnot(src(x, in, 0)));
         ti_set_scc(x, x.nonzero(r));
         break;
     case OP_S_BCNT1_I32_B32:
-        r = countbits(x, src(x, in, 0));
-        ti_set_scc(x, x.nonzero(r));
-        break;
     case OP_S_BCNT1_I32_B64:
-        r = x.add(countbits(x, src(x, in, 0)), countbits(x, src(x, in, 0, 1)));
+        if (result_is_mask(x, in))
+            r = wave_count(x, src(x, in, 0));
+        else if (in.op == OP_S_BCNT1_I32_B64)
+            r = x.add(countbits(x, src(x, in, 0)), countbits(x, src(x, in, 0, 1)));
+        else
+            r = countbits(x, src(x, in, 0));
         ti_set_scc(x, x.nonzero(r));
         break;
     case OP_S_FF0_I32_B32:
-        r = firstbitlow(x, x.bnot(src(x, in, 0)));
+        if (result_is_mask(x, in))
+            r = wave_first_zero(x, src(x, in, 0), t.wave32 ? 32 : 64);
+        else
+            r = firstbitlow(x, x.bnot(src(x, in, 0)));
         break;
     case OP_S_FF0_I32_B64: {
+        if (result_is_mask(x, in)) {
+            r = wave_first_zero(x, src(x, in, 0), t.wave32 ? 32 : 64);
+            break;
+        }
         IrVal lo = x.bnot(src(x, in, 0)), hi = x.bnot(src(x, in, 0, 1));
         r = bit64(x, lo, hi, firstbitlow(x, lo), firstbitlow(x, hi));
         break;
     }
     case OP_S_FF1_I32_B32:
-        r = firstbitlow(x, src(x, in, 0));
+        r = result_is_mask(x, in) ? wave_first(x, src(x, in, 0)) : firstbitlow(x, src(x, in, 0));
         break;
     case OP_S_FF1_I32_B64: {
+        if (result_is_mask(x, in)) {
+            r = wave_first(x, src(x, in, 0));
+            break;
+        }
         IrVal lo = src(x, in, 0), hi = src(x, in, 0, 1);
         r = bit64(x, lo, hi, firstbitlow(x, lo), firstbitlow(x, hi));
         break;
@@ -646,8 +712,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         ti_write_sgpr(x, d, 1, x.k(0));
         return true;
     case OP_S_SWAPPC_B64:
-        translator_fail(t, "s_swappc_b64 at 0x%x without a fetch subroutine to call", in.offset);
-        return false;
+        return ti_emit_fetch_subroutine(x, in); // vertex shaders' fetch subroutine (fails elsewhere)
     case OP_S_SETPC_B64: {
         // A long branch: the block ends here, jumping to the target decode_program resolved. The register's
         // constant, folded from the s_getpc_b64 and the add, must say the same.
@@ -714,10 +779,21 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_S_CMP_EQ_U64:
-    case OP_S_CMP_LG_U64:
+    case OP_S_CMP_LG_U64: {
+        // Without exact lanes, a mask compared with 0: whether any lane of the wave is set.
+        bool mask =
+            !t.exact && in.src[0].kind == OPND_SGPR && tag_kind(t.tags.sgpr[in.src[0].reg & 127]) == TAG_MASK;
+        if (mask && in.src[1].kind == OPND_INLINE && in.src[1].reg == SRC_ZERO) {
+            if (ti_scc_needed(x)) {
+                IrVal any = ti_wave_any(x, x.nonzero(src(x, in, 0)));
+                ti_set_scc(x, in.op == OP_S_CMP_EQ_U64 ? x.lnot(any) : any);
+            }
+            return true;
+        }
         ti_set_scc(
             x, x.icmp(in.op == OP_S_CMP_EQ_U64 ? IR_ICMP_EQ : IR_ICMP_NE, src64(x, in, 0), src64(x, in, 1)));
         return true;
+    }
     default:
         if ((in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_XNOR_SAVEEXEC_B64) ||
             (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32) ||
@@ -805,13 +881,21 @@ static void vhalf_u16(IrTranslator& x, const RdnaInst& in, IrVal value) {
 
 // This lane's bit of a mask operand (of the half's dword), as a condition.
 static IrVal lane_bit(IrTranslator& x, const RdnaInst& in, u32 i) {
+    if (!x.t.exact)
+        return x.ne(ti_src_u32(x, in, i), x.k(0));
     return x.ne(ti_mask_operand(x, in, i, lane_mask_part(x.t)), x.k(0));
 }
 
-// A lane mask result of a per-lane instruction (compare, carry): the lanes being emitted write their own
-// dword.
+// A lane mask result of a per-lane instruction (compare, carry): with exact lanes the lanes being emitted
+// write their own dword, else every dword of the mask.
 static void write_lane_mask(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
-    ti_write_sgpr(x, dst, lane_mask_part(x.t), value);
+    if (x.t.exact) {
+        ti_write_sgpr(x, dst, lane_mask_part(x.t), value);
+        return;
+    }
+    ti_write_sgpr(x, dst, 0, value);
+    if (!x.t.wave32)
+        ti_write_sgpr(x, dst, 1, value);
 }
 
 // The lanes a per-lane result counts in: EXEC, and DPP's lane enable.
@@ -958,10 +1042,15 @@ static IrVal cube(IrTranslator& x, CubeFn fn, IrVal v0, IrVal v1, IrVal v2) {
 static void emit_compare_result(IrTranslator& x, const RdnaInst& in, IrVal condition) {
     bool cmpx = strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
     IrVal m = x.mask_of(x.land(lanes_enabled(x), condition));
-    if (cmpx)
+    if (cmpx && x.t.exact) {
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(x.t)], m);
-    else
+    } else if (cmpx) {
+        ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], m);
+        if (!x.t.wave32)
+            ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], m);
+    } else {
         write_lane_mask(x, in.dst[0], m);
+    }
 }
 
 enum CompareKind : u8 { CMP_FLOAT, CMP_SIGNED, CMP_UNSIGNED };
@@ -1057,6 +1146,26 @@ static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
 
 // --- vector ------------------------------------------------------------------------------------------
 
+// Access to one particular lane. Without exact lanes (graphics) the desktop wave size is not known, and
+// where desktop waves are 32 wide a wave64 program's wave spans two of them: either half may name a lane of
+// the other, so this is only exact for wave32 programs.
+static bool lane_in_desktop_wave(IrTranslator& x, const RdnaInst& in) {
+    if (!x.t.exact && !x.t.wave32) {
+        translator_fail(x.t, "%s in a wave64 program at 0x%x", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    return true;
+}
+
+// read_first(v, m) without exact lanes: the value of the first lane of the desktop wave whose mask is set,
+// lane 0's if none is.
+static IrVal read_first(IrTranslator& x, IrVal v, IrVal mask) {
+    IrVal candidate = x.sel(x.nonzero(mask), x.lane, x.k(0xFFFFFFFFu));
+    IrVal first = x.dx(DXOP_WaveActiveOp, IR_I32, candidate, x.k(2), x.k(1)); // WaveActiveMin, unsigned
+    IrVal lane = x.sel(x.eq(first, x.k(0xFFFFFFFFu)), x.k(0), first);
+    return x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(x.eq(x.lane, lane), v, x.k(0)), x.k(1)); // WaveActiveBitOr
+}
+
 static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     if (in.has_dpp && (in.op == OP_V_SWAP_B32 || in.op == OP_V_READFIRSTLANE_B32 ||
@@ -1079,9 +1188,11 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             vwrite(x, in, x.sel(lane_bit(x, in, 2), u(x, in, 1), u(x, in, 0)));
         return true;
     case OP_V_READFIRSTLANE_B32: {
-        t.exec_bits = true; // data, also when written to EXEC
+        t.exec_bits = t.exact; // data, also when written to EXEC
         IrVal value;
-        if (in.src[0].kind != OPND_VGPR) {
+        if (!t.exact) {
+            value = read_first(x, u(x, in, 0), ti_sgpr(x, SRC_EXEC_LO));
+        } else if (in.src[0].kind != OPND_VGPR) {
             value = u(x, in, 0); // the same in every lane
         } else if (t.lanes == 2) {
             // The first lane of the console wave's EXEC (lane 0 if none).
@@ -1106,12 +1217,14 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         u32 lane;
         u8 slot = in.src[0].kind == OPND_VGPR ? t.spill_slot[in.src[0].reg & 255] : 0xFF;
         if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
-            t.exec_bits = tag_kind(t.tags.spill_tag[slot][lane]) != TAG_MASK;
+            t.exec_bits = t.exact && tag_kind(t.tags.spill_tag[slot][lane]) != TAG_MASK;
             ti_write_sgpr(x, in.dst[0], 0, ti_spill(x, slot, lane));
             t.exec_bits = false;
             return true;
         }
-        t.exec_bits = true;
+        if (!lane_in_desktop_wave(x, in))
+            return false;
+        t.exec_bits = t.exact;
         IrVal value;
         if (t.lanes == 2 && in.src[0].kind == OPND_VGPR) {
             // The lane is the same in every thread: so is the half it is in.
@@ -1138,6 +1251,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             ir_var_write(x.m, x.spill_var[slot][lane], ti_raw_operand(x, in, 0, 0));
             return true;
         }
+        if (!lane_in_desktop_wave(x, in))
+            return false;
         // The value first: reading a mask's bits takes the whole wave.
         u32 r = in.dst[0].reg;
         IrVal value = u(x, in, 0);
@@ -1166,6 +1281,17 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         // one: LO counts lanes 0-31, HI lanes 32-63. The second half's lanes have all of 0-31 below them.
         bool all = in.src[0].kind == OPND_INLINE && in.src[0].reg == SRC_INT_MAX + 1; // -1
         bool lo = in.op == OP_V_MBCNT_LO_U32_B32;
+        if (!t.exact) {
+            // Lanes below this one in the mask. With an all-ones mask, the lane index; otherwise the whole
+            // count happens in the LO step (it sees every lane of the desktop wave).
+            IrVal count;
+            if (all)
+                count = lo ? x.umin(x.lane, x.k(32)) : x.imax(x.sub(x.lane, x.k(32)), x.k(0));
+            else
+                count = lo ? x.dx(DXOP_WavePrefixBitCount, IR_VOID, x.nonzero(u(x, in, 0))) : IR_NONE;
+            vwrite(x, in, count ? x.add(count, u(x, in, 1)) : u(x, in, 1));
+            return true;
+        }
         IrVal below = all ? x.lane : countbits(x, x.band(u(x, in, 0), x.sub(x.shl(x.k(1), x.lane), x.k(1))));
         IrVal whole = all ? x.k(32) : countbits(x, u(x, in, 0));
         IrVal count = lo ? (t.half ? whole : below) : (t.half ? below : IR_NONE);
@@ -1996,14 +2122,23 @@ static bool begin_dpp(IrTranslator& x, const RdnaInst& in) {
         return false;
     }
     bool always_in_bounds = in_bounds == IR_NONE;
+    // Rows are 16 lanes. Without exact lanes a wave64 program on a 32-wide desktop wave has its upper rows in
+    // another desktop wave, where they would count as rows 0 and 1: row masks treating the halves
+    // differently can't be honored then (the desktop wave size is not known).
+    if (!t.exact && !t.wave32 && ((in.dpp.row_mask ^ (in.dpp.row_mask >> 2)) & 3u) != 0) {
+        translator_fail(t, "DPP row_mask 0x%x splits wave64 halves at 0x%x", in.dpp.row_mask, in.offset);
+        return false;
+    }
     // Without FI, inactive source lanes are invalid sources: they read 0 with BOUND_CTRL (and in DPP8) and
     // leave the destination unwritten otherwise, like source lanes out of the row.
     bool check_source = !in.dpp.dpp8 && !in.dpp.fetch_inactive && !in.dpp.bound_ctrl;
     IrVal exec = ti_exec_cond(x);
     IrVal source = in.dpp.fetch_inactive ? v : x.sel(exec, v, x.k(0));
     // The reads run in every lane (a lane may only be read while it takes part); bounds apply after. Rows
-    // never cross a 32-lane half, so the source is in the desktop wave.
-    IrVal lane = x.band(sl, x.k(31));
+    // never cross a 32-lane half, so with exact lanes the source is in the desktop wave; without, the lane
+    // wraps within the desktop wave.
+    IrVal wrap = t.exact ? x.k(31) : x.sub(ir_dxop(x.m, DXOP_WaveGetLaneCount, IR_VOID, nullptr, 0), x.k(1));
+    IrVal lane = x.band(sl, wrap);
     IrVal value = ti_read_lane(x, source, lane);
     IrVal source_active = check_source ? x.nonzero(ti_read_lane(x, x.bool32(exec), lane)) : IR_NONE;
     if (!always_in_bounds)

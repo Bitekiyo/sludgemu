@@ -504,9 +504,9 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_mul_zero, sizeof(k_mul_zero), wave64_info(), true, &desc, &out, &dump, true));
     CHECK(strstr(dump.data, "fmul") != nullptr);
 
-    // Only compute programs so far.
+    // Compute, vertex and pixel programs so far: mesh programs take the HLSL path.
     ShaderInfo info = wave64_info();
-    info.stage = SHADER_PIXEL;
+    info.stage = SHADER_MESH;
     CHECK(!shader_translate_ir(k_full_exec, sizeof(k_full_exec), info, {32, 32}, ir, &desc, &out));
 
     dump.release();

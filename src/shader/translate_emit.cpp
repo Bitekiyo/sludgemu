@@ -374,29 +374,10 @@ void write_sgpr(Translator& t, const RdnaOperand& dst, u32 part, const char* val
 
 // --- pixel shader input VGPRs ------------------------------------------------------------------------
 
-// SPI_PS_INPUT_ADDR bits and the VGPRs each one brings, in VGPR order.
-static const u8 k_ps_input_vgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+// SPI_PS_INPUT_ADDR bits and the VGPRs each one brings, in VGPR order (the bits: PsInput).
+const u8 k_ps_input_vgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 
-enum PsInput : u8 {
-    PS_PERSP_SAMPLE,
-    PS_PERSP_CENTER,
-    PS_PERSP_CENTROID,
-    PS_PERSP_PULL_MODEL,
-    PS_LINEAR_SAMPLE,
-    PS_LINEAR_CENTER,
-    PS_LINEAR_CENTROID,
-    PS_LINE_STIPPLE,
-    PS_POS_X,
-    PS_POS_Y,
-    PS_POS_Z,
-    PS_POS_W,
-    PS_FRONT_FACE,
-    PS_ANCILLARY,
-    PS_SAMPLE_COVERAGE,
-    PS_POS_FIXED_PT,
-};
-
-static void layout_ps_inputs(Translator& t) {
+void layout_ps_inputs(Translator& t) {
     u32 next = 0;
     for (u32 i = 0; i < 16; i++) {
         t.ps_input_vgpr[i] = ~0u;
@@ -413,7 +394,7 @@ static bool covers(const RdnaOperand& o, u32 reg) {
 
 // Whether the program reads `reg` before writing it, taken in program order: input VGPRs are read
 // where the program starts, before their registers are reused.
-static bool vgpr_live_in(const Translator& t, u32 reg) {
+bool vgpr_live_in(const Translator& t, u32 reg) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
@@ -438,7 +419,7 @@ static bool ps_input_read(const Translator& t, PsInput input) {
 }
 
 // The interpolation an I/J VGPR pair stands for.
-static Interpolation interpolation_of(const Translator& t, u32 reg) {
+Interpolation interpolation_of(const Translator& t, u32 reg) {
     static const Interpolation k_modes[7] = {
         INTERP_PERSPECTIVE_SAMPLE, INTERP_PERSPECTIVE, INTERP_PERSPECTIVE_CENTROID, INTERP_NONE,
         INTERP_LINEAR_SAMPLE,      INTERP_LINEAR,      INTERP_LINEAR_CENTROID};
@@ -530,23 +511,7 @@ static bool emit_interpolation(Translator& t, const RdnaInst& in) {
 
 // --- exports -----------------------------------------------------------------------------------------
 
-// Clip and cull distances, by PA_CL_VS_OUT_CNTL: position exports after pos0 hold, in this order and
-// each only if enabled, the misc vector (point size, edge flag, layer, viewport), distances 0-3 and
-// distances 4-7. A distance clips if its clip bit is set, else culls if its cull bit is, else nothing
-// uses it.
-#define VS_OUT_MISC_VECTOR (1u << 21)
-#define VS_OUT_DISTANCES_0 (1u << 22)
-#define VS_OUT_DISTANCES_4 (1u << 23)
-
-enum PositionSlot : u8 {
-    POSITION_SLOT_NONE,
-    POSITION_SLOT_MISC,
-    POSITION_SLOT_DISTANCES_0,
-    POSITION_SLOT_DISTANCES_4,
-};
-
-// What position export `pos` (1..4) holds.
-static PositionSlot position_slot(u32 vs_out_cntl, u32 pos) {
+PositionSlot position_slot(u32 vs_out_cntl, u32 pos) {
     static const u32 k_vectors[3] = {VS_OUT_MISC_VECTOR, VS_OUT_DISTANCES_0, VS_OUT_DISTANCES_4};
     static const PositionSlot k_slots[3] = {POSITION_SLOT_MISC, POSITION_SLOT_DISTANCES_0,
                                             POSITION_SLOT_DISTANCES_4};
@@ -561,26 +526,15 @@ static PositionSlot position_slot(u32 vs_out_cntl, u32 pos) {
     return POSITION_SLOT_NONE;
 }
 
-static u32 clip_distance_mask(u32 vs_out_cntl) {
+u32 clip_distance_mask(u32 vs_out_cntl) {
     return vs_out_cntl & 0xFF;
 }
 
-static u32 cull_distance_mask(u32 vs_out_cntl) {
+u32 cull_distance_mask(u32 vs_out_cntl) {
     return (vs_out_cntl >> 8) & 0xFF & ~clip_distance_mask(vs_out_cntl);
 }
 
-// The desktop arrays of one kind of distance (clip or cull). The eight hardware distances are shared by
-// both kinds, so cull distances that follow clip distances (the usual order) don't start at 0: each array
-// starts at its kind's first enabled distance, else it would begin with a hole per distance of the other
-// kind, and legal mixes would pass the desktop's limit of eight in total. Holes between enabled distances
-// of one kind keep their place (written as 0).
-struct DistanceArray {
-    u32 mask;  // the hardware distances of this kind
-    u32 first; // the hardware distance at component 0
-    u32 count; // components declared: through the highest enabled distance
-};
-
-static DistanceArray distance_array(u32 mask) {
+DistanceArray distance_array(u32 mask) {
     DistanceArray a = {mask, 0, 0};
     if (!mask)
         return a;
@@ -1112,7 +1066,7 @@ static const char* element_hlsl_type(u32 components, bool typed, u8 value_class)
 }
 
 // Raw dword fetches read the element as 32-bit unsigned integers.
-static u32 raw_element_format(u32 components) {
+u32 raw_element_format(u32 components) {
     static const u32 k_formats[5] = {0, 42 /* R32_UINT */, 17 /* R32G32_UINT */, 7 /* R32G32B32_UINT */,
                                      3 /* R32G32B32A32_UINT */};
     return k_formats[components > 4 ? 4 : components];
