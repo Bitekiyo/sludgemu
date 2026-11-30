@@ -463,13 +463,28 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_NOR_B64:
     case OP_S_XNOR_B64: {
         bool masks = t.exact && bitwise_on_masks(x, in);
+        // A swap's XORs work on the registers as they are held (see the HLSL emitter's).
+        bool held = masks && in_xor_swap(t);
         IrVal v[2] = {IR_NONE, IR_NONE};
         for (u32 i = 0; i < d.count && i < 2; i++)
-            v[i] = masks ? logic(x, in.op, ti_mask_operand(x, in, 0, i), ti_mask_operand(x, in, 1, i))
-                         : logic(x, in.op, src(x, in, 0, i), src(x, in, 1, i));
+            v[i] = held    ? logic(x, in.op, ti_raw_operand(x, in, 0, i), ti_raw_operand(x, in, 1, i))
+                   : masks ? logic(x, in.op, ti_mask_operand(x, in, 0, i), ti_mask_operand(x, in, 1, i))
+                           : logic(x, in.op, src(x, in, 0, i), src(x, in, 1, i));
         for (u32 i = 0; i < d.count && i < 2; i++)
             ti_write_sgpr(x, d, i, v[i]);
-        if (masks)
+        if (held) {
+            // Each dword of the result in its own form, the destination's tag.
+            if (ti_scc_needed(x)) {
+                IrVal any = IR_NONE;
+                for (u32 i = 0; i < d.count && i < 2; i++) {
+                    IrVal part = x.ne(v[i], x.k(0));
+                    if (ti_sgpr_is_mask(x, d.reg + i))
+                        part = ti_wave_any(x, part);
+                    any = any ? x.lor(any, part) : part;
+                }
+                ti_set_scc(x, any);
+            }
+        } else if (masks)
             set_mask_scc(x, v[0], d.count == 2 ? v[1] : IR_NONE);
         else if (result_is_mask(x, in))
             set_mask_scc(x, v[0], IR_NONE); // wave_any(r0_)
@@ -725,6 +740,19 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_BITREPLICATE_B64_B32: {
         IrVal v = src(x, in, 0);
         IrVal lo = replicate16(x, v), hi = replicate16(x, x.lshri(v, 16u));
+        ti_write_sgpr(x, d, 0, lo);
+        ti_write_sgpr(x, d, 1, hi);
+        return true;
+    }
+    case OP_S_BREV_B64: {
+        // The 64 bits reversed: each dword reversed, and the two exchanged (a lane mask fails, as in the
+        // HLSL emitter).
+        if (result_is_mask(x, in)) {
+            translator_fail(t, "%s of a lane mask at 0x%x", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        IrVal lo = x.dx(DXOP_Bfrev, IR_I32, src(x, in, 0, 1));
+        IrVal hi = x.dx(DXOP_Bfrev, IR_I32, src(x, in, 0));
         ti_write_sgpr(x, d, 0, lo);
         ti_write_sgpr(x, d, 1, hi);
         return true;
@@ -1170,12 +1198,61 @@ static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
 
 // Access to one particular lane. Without exact lanes (graphics) the desktop wave size is not known, and
 // where desktop waves are 32 wide a wave64 program's wave spans two of them: either half may name a lane of
-// the other, so this is only exact for wave32 programs.
+// the other, so this is only exact for wave32 programs (but see emit_readlane_wave64).
 static bool lane_in_desktop_wave(IrTranslator& x, const RdnaInst& in) {
     if (!x.t.exact && !x.t.wave32) {
         translator_fail(x.t, "%s in a wave64 program at 0x%x", rdna_op_name(in.op), in.offset);
         return false;
     }
+    return true;
+}
+
+// v_readlane_b32 in a wave64 program without exact lanes: a low lane reads the desktop lane, an upper one
+// only a whole-wave reduction's result, the desktop wave's reduction (see the HLSL emitter's).
+static bool emit_readlane_wave64(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    u32 lane;
+    RdnaOp combine = OP_INVALID;
+    if (!constant_lane(t, in.src[1], &lane)) {
+        translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
+                        in.offset);
+        return false;
+    }
+    if (in.src[0].kind != OPND_VGPR) {
+        ti_write_sgpr(x, in.dst[0], 0, u(x, in, 0)); // the same in every lane
+        return true;
+    }
+    if (lane < 32) {
+        ti_write_sgpr(x, in.dst[0], 0, ti_read_lane(x, u(x, in, 0), x.k(lane)));
+        return true;
+    }
+    if (!wave64_reduction_read(t, t.inst_index, &combine)) {
+        translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
+                        rdna_op_name(in.op), lane, in.offset);
+        return false;
+    }
+    IrVal v = u(x, in, 0), value = IR_NONE;
+    switch (combine) {
+    case OP_V_MIN_U32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(2), x.k(1)); // min, unsigned
+        break;
+    case OP_V_MAX_U32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(3), x.k(1)); // max, unsigned
+        break;
+    case OP_V_MIN_I32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(2), x.k(0)); // min, signed
+        break;
+    case OP_V_MAX_I32:
+        value = x.dx(DXOP_WaveActiveOp, IR_I32, v, x.k(3), x.k(0)); // max, signed
+        break;
+    case OP_V_OR_B32:
+        value = x.dx(DXOP_WaveActiveBit, IR_I32, v, x.k(1));
+        break;
+    default: // OP_V_AND_B32
+        value = x.dx(DXOP_WaveActiveBit, IR_I32, v, x.k(0));
+        break;
+    }
+    ti_write_sgpr(x, in.dst[0], 0, value);
     return true;
 }
 
@@ -1244,8 +1321,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             t.exec_bits = false;
             return true;
         }
-        if (!lane_in_desktop_wave(x, in))
-            return false;
+        if (!t.exact && !t.wave32)
+            return emit_readlane_wave64(x, in);
         t.exec_bits = t.exact;
         IrVal value;
         if (t.lanes == 2 && in.src[0].kind == OPND_VGPR) {

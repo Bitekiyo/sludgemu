@@ -891,6 +891,7 @@ void emit_block(Translator& t, u32 b) {
     for (u32 i = blk.first; i < blk.end && !t.failed; i++) {
         const RdnaInst& in = t.program.insts[i];
         t.inst_offset = in.offset;
+        t.inst_index = i;
         t.copying = copies_tags(t, t.tags, in, i);
         t.write_all_lanes = t.lane_write[i] != 0;
         t.lane_written = 0;
