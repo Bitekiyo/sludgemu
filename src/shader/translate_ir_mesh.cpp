@@ -64,10 +64,10 @@ void ti_mesh_outputs(IrTranslator& x) {
     const Translator& t = x.t;
     const ShaderInfo& info = *t.info;
     const Program& p = t.program;
-    x.out_position = NO_OUTPUT;
-    memset(x.out_clip, NO_OUTPUT, sizeof(x.out_clip));
-    memset(x.out_cull, NO_OUTPUT, sizeof(x.out_cull));
-    memset(x.out_param, NO_OUTPUT, sizeof(x.out_param));
+    x.mesh_out_position = NO_OUTPUT;
+    memset(x.mesh_out_clip, NO_OUTPUT, sizeof(x.mesh_out_clip));
+    memset(x.mesh_out_cull, NO_OUTPUT, sizeof(x.mesh_out_cull));
+    memset(x.mesh_out_param, NO_OUTPUT, sizeof(x.mesh_out_param));
     // What the HLSL front end declares: clip (cull) distances if any export writes one, the parameters
     // exported (and where flat_remap copies them).
     bool clip = false, cull = false;
@@ -93,9 +93,9 @@ void ti_mesh_outputs(IrTranslator& x) {
     // SV_Position fills row 0; clip and cull distances pack into the rows after it (they may share
     // rows), the parameters take a row each after those.
     x.desc->desc.outputs = {x.desc->outputs, 0};
-    u8 row_used[IR_SHADER_MAX_OUTPUTS] = {};
+    u8 row_used[IR_SHADER_MAX_ELEMENTS] = {};
     u32 rows = 0;
-    DxilSigElement* e = add_output(x, &x.out_position, "SV_Position", 0, DXIL_SEM_POSITION,
+    DxilSigElement* e = add_output(x, &x.mesh_out_position, "SV_Position", 0, DXIL_SEM_POSITION,
                                    DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4);
     place(row_used, &rows, 0, 4, e);
     for (u32 kind = 0; kind < 2; kind++) {
@@ -105,7 +105,7 @@ void ti_mesh_outputs(IrTranslator& x) {
         u32 n = distance_array(kind == 0 ? clip_distance_mask(info.vs_out_cntl)
                                          : cull_distance_mask(info.vs_out_cntl))
                     .count;
-        u8* ids = kind == 0 ? x.out_clip : x.out_cull;
+        u8* ids = kind == 0 ? x.mesh_out_clip : x.mesh_out_cull;
         const char* name = kind == 0 ? "SV_ClipDistance" : "SV_CullDistance";
         DxilSemanticKind sem = kind == 0 ? DXIL_SEM_CLIP_DISTANCE : DXIL_SEM_CULL_DISTANCE;
         for (u32 a = 0; a < 2 && a * 4 < n; a++) {
@@ -117,7 +117,7 @@ void ti_mesh_outputs(IrTranslator& x) {
     u32 params_from = rows;
     for (u32 i = 0; i < 32; i++)
         if (params & (1u << i)) {
-            e = add_output(x, &x.out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, 4);
+            e = add_output(x, &x.mesh_out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, 4);
             place(row_used, &rows, params_from, 4, e);
         }
 }
@@ -230,7 +230,7 @@ static bool export_distances(IrTranslator& x, u32 pos, const IrVal c[4], IrVal v
             if (d < a.first || d >= a.first + a.count)
                 continue;
             u32 n = d - a.first;
-            const u8* ids = kind == 0 ? x.out_clip : x.out_cull;
+            const u8* ids = kind == 0 ? x.mesh_out_clip : x.mesh_out_cull;
             store_output(x, ids[n / 4], n % 4, (a.mask >> d) & 1 ? c[i] : x.kf(0.0f), vertex);
             if (kind == 0)
                 t.clip_written = true;
@@ -247,7 +247,7 @@ static bool export_vertex(IrTranslator& x, u32 target, const IrVal c[4], IrVal v
     if (target == EXP_POS0) {
         t.position_exported = 1;
         for (u32 i = 0; i < 4; i++)
-            store_output(x, x.out_position, i, c[i], vertex);
+            store_output(x, x.mesh_out_position, i, c[i], vertex);
         return true;
     }
     if (target > EXP_POS0 && target < EXP_POS0 + 5)
@@ -263,14 +263,14 @@ static bool export_vertex(IrTranslator& x, u32 target, const IrVal c[4], IrVal v
     }
     t.out->vs_param_mask |= 1u << n;
     for (u32 i = 0; i < 4; i++)
-        store_output(x, x.out_param[n], i, c[i], vertex);
+        store_output(x, x.mesh_out_param[n], i, c[i], vertex);
     // flat_remap: the same values in parameter d too.
     if (t.info->flat_remap[n]) {
         u32 d = t.info->flat_remap[n] - 1;
         if (d < 32) {
             t.out->vs_param_mask |= 1u << d;
             for (u32 i = 0; i < 4; i++)
-                store_output(x, x.out_param[d], i, c[i], vertex);
+                store_output(x, x.mesh_out_param[d], i, c[i], vertex);
         }
     }
     return true;
@@ -293,12 +293,8 @@ static void primitive_indices(IrTranslator& x, IrVal data, IrVal out[3]) {
     }
 }
 
-bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
+bool ti_mesh_export(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
-    if (t.info->stage != SHADER_MESH) {
-        translator_fail(t, "export from a compute shader");
-        return false;
-    }
     const ShaderInfo& info = *t.info;
     const RdnaExport& e = in.exp;
     IrVal thread = x.thread[t.half];

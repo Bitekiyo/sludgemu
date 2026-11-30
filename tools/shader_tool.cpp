@@ -18,10 +18,11 @@
 //                                                    timing, instruction and wave operation counts
 //                                                    (-o: a CSV row per program)
 //   shader_tool ir-dump <dir> <key> [--stub-memory]  one program's IR as text
-//   shader_tool dxil-all <dir> [out] [--dxc] [--pso]  the direct DXIL path over a runtime dump's compute
-//                                                    and mesh programs: dxil.dll validation, timing and
-//                                                    sizes, against HLSL + DXC and in the driver (see
-//                                                    shader_tool_dxil.cpp)
+//   shader_tool dxil-all <dir> [out] [--stages cvpm] [--dxc] [--pso]   the direct DXIL path over a
+//                                                    runtime dump's programs (compute, vertex, pixel,
+//                                                    mesh): dxil.dll validation, timing and sizes,
+//                                                    signatures and pipelines against HLSL + DXC and in
+//                                                    the driver (see shader_tool_dxil.cpp)
 //   shader_tool ir-gpu <dir> [-v]                    the compute programs of a runtime dump through the
 //                                                    IR front end, the DXIL lowering, dxil.dll validation
 //                                                    and D3D12 pipeline creation: counts, failures
@@ -1332,6 +1333,6 @@ int main(int argc, char** argv) {
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
             "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] [--stage cs|ms] | ir-dump <dir> <key> "
             "[--stub-memory] | "
-            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--dxc] [--pso] [-r <runs>] [-v]\n");
+            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--stages cvpm] [--dxc] [--pso] [-r <runs>] [-v]\n");
     return 1;
 }

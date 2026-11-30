@@ -244,8 +244,8 @@ static DxilMd signature_node(DxilModule* m, const DxilSignature& s) {
         u8 full = (u8)((1u << e.cols) - 1);
         u8 used = e.used_mask ? e.used_mask : full;
         DxilMd usage[2] = {dxil_md_i32(m, TAG_USAGE_MASK), dxil_md_i32(m, used)};
-        // Nothing used: no extended properties at all (as DXC writes an output nothing stores to).
-        bool none = e.used_mask == DXIL_SIG_USED_NONE;
+        // No usage mask property at all for an element nothing uses (as DXC writes it).
+        DxilMd properties = e.used_mask == DXIL_SIG_USED_NONE ? DXIL_MD_NULL : dxil_md_node(m, usage, 2);
         // Unallocated elements have start row and column -1.
         u32 start_row = allocated ? e.start_row : 0xFFFFFFFFu;
         u8 start_col = allocated ? e.start_col : 0xFF;
@@ -260,7 +260,7 @@ static DxilMd signature_node(DxilModule* m, const DxilSignature& s) {
             dxil_md_i8(m, e.cols),
             dxil_md_i32(m, start_row),
             dxil_md_i8(m, start_col),
-            none ? DXIL_MD_NULL : dxil_md_node(m, usage, 2),
+            properties,
         };
         elements[i] = dxil_md_node(m, ops, 11);
     }

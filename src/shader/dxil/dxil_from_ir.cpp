@@ -294,6 +294,27 @@ static bool is_gradient_op(u32 opcode) {
     }
 }
 
+// The argument (counting the opcode) holding the LOD clamp of the sampling calls that take one, 0 for
+// others. A clamp (anything but undef) is a resource min-LOD clamp, which the validator counts as a tiled
+// resources feature.
+static u32 lod_clamp_arg(u32 opcode) {
+    switch (opcode) {
+    case DXOP_Sample:
+        return 10; // handle, sampler, 4 coordinates, 3 offsets
+    case DXOP_SampleBias:
+    case DXOP_SampleCmp:
+        return 11; // ... and the bias or reference
+    case DXOP_SampleCmpBias:
+        return 12;
+    case DXOP_SampleGrad:
+        return 16; // ... and 6 gradients
+    case DXOP_SampleCmpGrad:
+        return 17;
+    default:
+        return 0;
+    }
+}
+
 // The first of the three texel offset arguments (the opcode is argument 0) of the sampling and load ops
 // whose offsets must be immediate unless the module declares advanced texture ops; 0 for other ops.
 // Gathers are not among them: their offsets were always programmable.
@@ -340,6 +361,9 @@ static void collect_flags(DxilLowering* l, const IrModule* ir, const IrInstView&
         for (u32 k = offsets; offsets && k < offsets + 3 && k < in.arg_count; k++)
             if (ir_value_kind(ir, in.args[k]) == IR_VALUE_INST)
                 f |= DXIL_FLAG_ADVANCED_TEXTURE_OPS;
+        u32 clamp = lod_clamp_arg(in.aux);
+        if (clamp && clamp < in.arg_count && ir_value_kind(ir, in.args[clamp]) != IR_VALUE_UNDEF)
+            f |= DXIL_FLAG_TILED_RESOURCES;
         switch (in.aux) {
         case DXOP_CreateHandleFromHeap: {
             u64 sampler = 0;

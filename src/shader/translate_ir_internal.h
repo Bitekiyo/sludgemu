@@ -135,11 +135,27 @@ struct IrTranslator {
 
     // Mesh shaders (translate_ir_mesh.cpp): each vertex output's element in desc->outputs (0xFF where the
     // program declares none), and the vertex index (v5) each half starts with.
-    u8 out_position;
-    u8 out_clip[2];
-    u8 out_cull[2];
-    u8 out_param[32];
+    u8 mesh_out_position;
+    u8 mesh_out_clip[2];
+    u8 mesh_out_cull[2];
+    u8 mesh_out_param[32];
     IrVal mesh_vertex[2];
+
+    // Vertex and pixel shaders (translate_ir_graphics.cpp). The input signature is known before emission
+    // (ti_graphics_prepare), so loads name their elements as they are emitted; outputs are variables the
+    // exports write (0 until then, as the HLSL's `(Output)0`), stored where the program ends.
+    u8 input_count;
+    u8 input_id[32];    // vertex shaders: element e<i>'s signature element; pixel shaders: attribute p<i>'s
+    u8 input_vertex_id; // vertex shaders: SV_VertexID's element, then SV_InstanceID's
+    u8 input_instance_id;
+    u8 input_barycentrics; // pixel shaders: SV_Barycentrics' element (0xFF: not declared)
+    u8 input_front_face;
+    bool store_outputs; // the exit stores the outputs (graphics stages but pixel shaders without any)
+    IrVar out_position[4];
+    IrVar out_clip[8], out_cull[8]; // components of the clip and cull distance arrays
+    IrVar out_param[32][4];
+    IrVar out_target[8][4];
+    IrVar out_depth;
 
     // --- value helpers -------------------------------------------------------------------------------
     // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)
@@ -294,10 +310,10 @@ IrVal ti_scc(IrTranslator& x);                // i1
 
 // A region only the lanes where `cond` holds run: side effects, and values that may not be computed in the
 // other lanes. Vector writes inside are plain (the join keeps the old values elsewhere), so the `cond` of a
-// guard around them must include the EXEC test (ti_exec_cond) of the half being emitted. Masks can't be read as bits nor tested
-// for any lane inside (only the guarded lanes would take part: ti_mask_bits and ti_wave_any fail there);
-// read them before the guard. Not nested. The current block changes: emitters keep no block of their own
-// across a guard.
+// guard around them must include the EXEC test (ti_exec_cond) of the half being emitted. Masks can't be read
+// as bits nor tested for any lane inside (only the guarded lanes would take part: ti_mask_bits and
+// ti_wave_any fail there); read them before the guard. Not nested. The current block changes: emitters keep
+// no block of their own across a guard.
 
 void ti_begin_guard(IrTranslator& x, IrVal cond);
 void ti_end_guard(IrTranslator& x);
@@ -343,6 +359,31 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code
 // that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
 void ti_memory_prologue(IrTranslator& x);
+// --- vertex and pixel shaders (translate_ir_graphics.cpp) ---------------------------------------------
+//
+// The HLSL front end's stage inputs and outputs (write_declarations, write_attribute_declarations, the
+// exports) as DXIL signatures, laid out as DXC lays out what the HLSL declares: desktop stages link by
+// register as well as by semantic, so a stage translated here must link with one DXC compiled.
+
+// After translate_prepare: what the program reads (pixel shader attributes, vertex elements) and the input
+// signature. False with the reason.
+bool ti_graphics_prepare(IrTranslator& x);
+// The prologue's part for graphics stages: system value registers, EXEC, the output variables.
+void ti_graphics_prologue(IrTranslator& x);
+// Instructions only graphics stages have. ti_emit_export takes every stage's exports (mesh shaders'
+// go to ti_mesh_export; compute programs fail as in the HLSL).
+bool ti_emit_interpolation(IrTranslator& x, const RdnaInst& in);
+bool ti_emit_export(IrTranslator& x, const RdnaInst& in);
+bool ti_emit_vertex_fetch(IrTranslator& x, const RdnaInst& in, u32 slot); // a load through a VB descriptor
+bool ti_emit_fetch_subroutine(IrTranslator& x, const RdnaInst& in);       // s_swappc_b64 in vertex shaders
+// The program's end (the exit block, current): the outputs stored.
+void ti_graphics_exit(IrTranslator& x);
+// After emission: the checks the HLSL front end makes there and the output signature. False with the reason.
+bool ti_graphics_finish(IrTranslator& x);
+// After ir_optimize: the signatures' usage masks and the description's stage fields; false with the reason
+// for what the stage can't run.
+bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s);
+
 // Mesh shaders (translate_ir_mesh.cpp), in the order the driver calls them:
 // - ti_mesh_outputs, before building: the vertex outputs the exports of the reached blocks declare (as the
 //   HLSL front end declares them), in desc->outputs where DXC places that declaration;
@@ -351,13 +392,13 @@ void ti_memory_prologue(IrTranslator& x);
 //   end (the prologue goes on in a new block);
 // - ti_mesh_registers, once the console threads are numbered (x.thread): degenerate primitives, the SGPRs
 //   (user data from s16 at slot 8, s3 = wave_index << 24) and x.mesh_vertex;
-// - ti_emit_export for each export (it fails for compute programs as the HLSL does);
+// - ti_mesh_export for each export (ti_emit_export sends mesh exports there);
 // - ti_mesh_check after building (check_mesh_program and the distance arrays), ti_mesh_finish after
 //   ir_optimize (the components the stores left write, the mesh fields of desc->desc).
 void ti_mesh_outputs(IrTranslator& x);
 void ti_mesh_start(IrTranslator& x);
 void ti_mesh_registers(IrTranslator& x, IrVal wave_index);
-bool ti_emit_export(IrTranslator& x, const RdnaInst& in);
+bool ti_mesh_export(IrTranslator& x, const RdnaInst& in);
 bool ti_mesh_check(IrTranslator& x);
 void ti_mesh_finish(IrTranslator& x);
 // DS instructions that work across lanes, not on the group's memory (ds_bpermute_b32, ds_append,
