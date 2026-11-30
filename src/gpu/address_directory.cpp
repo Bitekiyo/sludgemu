@@ -162,9 +162,14 @@ void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
         for (u32 i = 0; i < g_dir.views_high; i++)
             copy_view(heap, i);
     } else {
+        // Its view slots get null views: an unwritten descriptor isn't safe to read through.
+        u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)GPU_DIRECTORY_VIEW_BASE * g_dir.stride;
+        for (u32 i = 0; i < GPU_DIRECTORY_VIEWS; i++)
+            gpu_device()->CopyDescriptorsSimple(1, {at + (u64)i * g_dir.stride}, {g_dir.views_cpu},
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         LOG_E("gpu",
-              "more than %u shader-visible resource heaps: the address directory's views are missing "
-              "from the others",
+              "more than %u shader-visible resource heaps: translated programs bound to the others read "
+              "memory at computed addresses as zeros",
               MAX_HEAPS);
     }
     ReleaseSRWLockExclusive(&g_dir.lock);
