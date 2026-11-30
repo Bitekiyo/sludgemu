@@ -1136,7 +1136,14 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         if (!r.translated) {
             snprintf(error, sizeof(error), "%s", out.error);
             r.front_ms = r.lower_ms = 0;
-            count_message(&failures, "translation fails (see ir-all)", r.key);
+            // With --dxc, whether the HLSL front end takes the program (the IR front end refuses more only
+            // where it hasn't ported something yet).
+            bool hlsl_takes = o.dxc && shader_translate(bin, size, info, target, &hlsl);
+            count_message(&failures,
+                          !o.dxc       ? "translation fails (see ir-all)"
+                          : hlsl_takes ? "translation fails, the HLSL front end's succeeds"
+                                       : "translation fails, as the HLSL front end's does",
+                          r.key);
             if (o.verbose)
                 printf("%s: IR front end: %s\n", r.key, error);
         } else if (!r.lowered) {
