@@ -231,7 +231,6 @@ enum XorSwapRole : u8 {
     SWAP_EXCHANGE,        // the first XOR, which exchanges the registers' tags
     SWAP_STEP,            // the other two
     SWAP_EXCHANGE_SECOND, // the second XOR exchanging them: the second register is read between the first two
-    SWAP_EXCHANGE_SPREAD, // the first XOR exchanging them, of a swap only the wider rules find
 };
 
 struct Translator {
