@@ -1299,6 +1299,14 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
     return v->desktop;
 }
 
+// Compute pipelines are built ahead as soon as they are created, not for their first dispatch, so the
+// first dispatch remembers them (once per pipeline): later runs build them before the others.
+static void remember_dispatched(ConsolePipelineState* pso, const PipelineVariant* v) {
+    if (!pso->compute || !v || pso->dispatch_remembered || InterlockedExchange(&pso->dispatch_remembered, 1))
+        return;
+    remember_variant(pso, v->outputs);
+}
+
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
                                               ID3D12RootSignature** signature, bool* building) {
     if (pso && pso->twin)
@@ -1309,11 +1317,15 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
     if (programs_ready(pso)) {
         PipelineVariant* v = find_variant(pso, variant_key(pso, outputs));
         if (v && v->state == VARIANT_READY) {
+            remember_dispatched(pso, v);
             *signature = v->signature;
             return v->desktop;
         }
     }
-    return wait_for_pipeline(pso, outputs, signature, building);
+    ID3D12PipelineState* desktop = wait_for_pipeline(pso, outputs, signature, building);
+    if (desktop)
+        remember_dispatched(pso, find_variant(pso, variant_key(pso, outputs)));
+    return desktop;
 }
 
 // --- desktop pipelines drawn before ------------------------------------------------------------------
@@ -1475,15 +1487,42 @@ static u64 pipeline_identity(const ConsolePipelineState* pso) {
 
 struct PrepareJob {
     ConsolePipelineState* pso; // referenced for the job
+    bool known;                // drawn or dispatched in earlier runs
     u32 count;
     PipelineOutputs outputs[KNOWN_PER_PIPELINE];
 };
 
 // Compute pipelines are built ahead of every graphics one: a dispatch waits until its pipeline is made,
 // draws only within their budget (gpu/shader_schedule.h), and a loading screen creates thousands of
-// graphics pipelines that would otherwise come first.
-static u64 prepare_cost(const ConsolePipelineState* pso) {
-    return pso->compute ? 0 : SHADER_GRAPHICS_COST_CLASS;
+// graphics pipelines that would otherwise come first. Titles create far more compute pipelines than a
+// load dispatches (the driver takes seconds over each of the largest), so those dispatched in earlier
+// runs (`known`) come first, the smallest first; the others after them.
+static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
+    if (!pso->compute)
+        return SHADER_GRAPHICS_COST_CLASS;
+    u64 span = SHADER_GRAPHICS_COST_CLASS / 2;
+    u64 size = pso->programs[0] ? pso->programs[0]->code_size : 0;
+    if (size >= span)
+        size = span - 1;
+    return known ? size : span + size;
+}
+
+// Compute pipelines queued to be built ahead and not built yet, and how many were built since there were
+// none: the moment they are all built is logged, as the title's loads stall on any that aren't.
+static volatile long g_compute_ahead;
+static volatile long g_compute_ahead_built;
+
+static void compute_ahead_done(const ConsolePipelineState* pso) {
+    if (!pso->compute)
+        return;
+    long built = InterlockedIncrement(&g_compute_ahead_built);
+    if (InterlockedDecrement(&g_compute_ahead) == 0) {
+        InterlockedExchange(&g_compute_ahead_built, 0);
+        LOG_I("d3d12",
+              "compute pipelines built ahead: all the title created so far are made (%ld since the last "
+              "report)",
+              built);
+    }
 }
 
 static void prepare_job(void* context) {
@@ -1492,7 +1531,8 @@ static void prepare_job(void* context) {
     // Runs again once a program not built yet is (its build may wait for memory, or come last as one of
     // the costliest).
     for (u32 i = 0; i < 2; i++)
-        if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job, prepare_cost(pso)))
+        if (pso->programs[i] &&
+            shader_program_then(pso->programs[i], prepare_job, job, prepare_cost(pso, job->known)))
             return;
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
         u32 worker = gpu_job_worker();
@@ -1503,6 +1543,7 @@ static void prepare_job(void* context) {
                 build_variant(pso, v);
         }
     }
+    compute_ahead_done(pso);
     console_release(pso);
     free(job);
 }
@@ -1559,6 +1600,7 @@ static void pipeline_created(ConsolePipelineState* pso) {
         return;
     PrepareJob found;
     found.count = known_find(pso->identity, found.outputs);
+    found.known = found.count != 0;
     // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
     // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile.
     if (!found.count && pso->compute) {
@@ -1574,7 +1616,10 @@ static void pipeline_created(ConsolePipelineState* pso) {
     }
     *job = found;
     job->pso = pso;
-    if (!gpu_job_queue_background(prepare_job, job, prepare_cost(pso))) {
+    if (pso->compute)
+        InterlockedIncrement(&g_compute_ahead);
+    if (!gpu_job_queue_background(prepare_job, job, prepare_cost(pso, job->known))) {
+        compute_ahead_done(pso);
         console_release(pso);
         free(job);
     }
