@@ -146,6 +146,7 @@ enum : u32 {
     VOP2_LSHLREV_B32 = 26,
     VOP2_ADD_NC_U32 = 37,
     VOP3_READLANE = 0x360,
+    VOP3_CMP_GT_U32 = 0xC4,
     VOP3_WRITELANE = 0x361,
 };
 
@@ -460,6 +461,43 @@ static void test_swapped_heap_sampler() {
         CHECK(translate(a, info));
         CHECK(g_out.sampler_count == 0);
         CHECK(hlsl_has("SamplerDescriptorHeap[s104 >> 4]"));
+    }
+    {
+        // A read of the second register between the first two XORs: it still holds its own value, and the
+        // second XOR exchanges the tags.
+        Asm a = {};
+        load_descriptors(a, true);
+        a.sop1(SOP1_MOV_B32, 21, 17);
+        a.sop1(SOP1_MOV_B32, 22, 18);
+        a.sop1(SOP1_MOV_B32, 23, 19);
+        a.sop1(SOP1_MOV_B32, 20, ZERO + 5);
+        a.sop2(SOP2_XOR_B32, 16, 16, 20);
+        a.sop1(SOP1_MOV_B32, 30, 20);
+        a.sop2(SOP2_XOR_B32, 20, 16, 20);
+        a.sop2(SOP2_XOR_B32, 16, 16, 20);
+        sample(a, 20);
+        a.end();
+        CHECK(translate(a, info));
+        CHECK(g_out.sampler_count == 0);
+        CHECK(hlsl_has("SamplerDescriptorHeap[s20 >> 4]"));
+    }
+    {
+        // A wave32 compare between the steps writes one register, whatever pair its operand names (s[19:20]).
+        Asm a = {};
+        load_descriptors(a, true);
+        a.sop1(SOP1_MOV_B32, 21, 17);
+        a.sop1(SOP1_MOV_B32, 22, 18);
+        a.sop1(SOP1_MOV_B32, 23, 19);
+        a.sop1(SOP1_MOV_B32, 20, ZERO + 5);
+        a.sop2(SOP2_XOR_B32, 16, 16, 20);
+        a.vop3(VOP3_CMP_GT_U32, 19, ZERO + 10, V0);
+        a.sop2(SOP2_XOR_B32, 20, 16, 20);
+        a.sop2(SOP2_XOR_B32, 16, 16, 20);
+        sample(a, 20);
+        a.end();
+        CHECK(translate(a, info));
+        CHECK(g_out.sampler_count == 0);
+        CHECK(hlsl_has("SamplerDescriptorHeap[s20 >> 4]"));
     }
     {
         // Another write to one of the registers between the steps: not a swap.

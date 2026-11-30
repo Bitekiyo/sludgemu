@@ -310,7 +310,7 @@ static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in,
         }
     }
     if (xor_swap_registers(t, index, &swap_a, &swap_b, &swap_width)) {
-        // The first XOR of a swap exchanges the registers (the other two leave them alone).
+        // One XOR of a swap exchanges the registers (the other two leave them alone).
         for (u32 k = 0; k < swap_width; k++) {
             u32 held = s.held[(swap_a + k) & 127];
             s.held[(swap_a + k) & 127] = s.held[(swap_b + k) & 127];
