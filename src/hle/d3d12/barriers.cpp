@@ -140,6 +140,26 @@ static D3D12_BARRIER_ACCESS narrowed_access(u32 state, u32 allowed) {
     return access ? (D3D12_BARRIER_ACCESS)access : D3D12_BARRIER_ACCESS_COMMON;
 }
 
+// Indirect arguments are read twice on desktop: by the record check's compute shader
+// (gpu/indirect_check.h), then by ExecuteIndirect. Barriers handing memory to indirect argument reads hand
+// it to the check as well. Barriers after the reads need nothing more: the check's own barrier orders it
+// before ExecuteIndirect, which they wait for.
+// Predication reads share both bits with indirect argument reads, so its barriers get the check's access
+// too (unneeded, harmless). COMMON access (every access, 0) needs only the compute sync.
+static void add_indirect_check_reads(D3D12_BARRIER_SYNC* sync, D3D12_BARRIER_ACCESS* access) {
+    u32 a = (u32)*access, s = (u32)*sync;
+    bool common = a == D3D12_BARRIER_ACCESS_COMMON;
+    if ((!common && !(a & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)) || (a & D3D12_BARRIER_ACCESS_NO_ACCESS))
+        return;
+    if (!(s & D3D12_BARRIER_SYNC_ALL)) {
+        if (!(s & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT))
+            return;
+        *sync = (D3D12_BARRIER_SYNC)(s | D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    }
+    if (!common)
+        *access = (D3D12_BARRIER_ACCESS)(a | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+}
+
 // --- legacy barriers ---------------------------------------------------------------------------------
 
 struct BarrierBatch {
@@ -194,6 +214,7 @@ static void add_transition(ID3D12GraphicsCommandList7* list, BarrierBatch* b,
         o.SyncAfter = D3D12_BARRIER_SYNC_ALL;
         o.AccessBefore = narrowed_access(t.StateBefore, k_buffer_access);
         o.AccessAfter = narrowed_access(t.StateAfter, k_buffer_access);
+        add_indirect_check_reads(&o.SyncAfter, &o.AccessAfter);
         o.pResource = desktop;
         o.Offset = 0; // buffer barriers always cover the whole buffer
         o.Size = UINT64_MAX;
@@ -243,6 +264,20 @@ void console_record_resource_barriers(ID3D12GraphicsCommandList7* list, u32 coun
 
 // --- enhanced barriers -------------------------------------------------------------------------------
 
+static void record_global_group(ID3D12GraphicsCommandList7* list, const D3D12_BARRIER_GROUP& g) {
+    D3D12_GLOBAL_BARRIER out[BARRIER_BATCH];
+    for (u32 first = 0; first < g.NumBarriers; first += BARRIER_BATCH) {
+        u32 n = g.NumBarriers - first < BARRIER_BATCH ? g.NumBarriers - first : BARRIER_BATCH;
+        for (u32 i = 0; i < n; i++) {
+            out[i] = g.pGlobalBarriers[first + i];
+            add_indirect_check_reads(&out[i].SyncAfter, &out[i].AccessAfter);
+        }
+        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, n};
+        group.pGlobalBarriers = out;
+        list->Barrier(1, &group);
+    }
+}
+
 static void record_buffer_group(ID3D12GraphicsCommandList7* list, const D3D12_BARRIER_GROUP& g) {
     D3D12_BUFFER_BARRIER out[BARRIER_BATCH];
     u32 n = 0;
@@ -260,9 +295,10 @@ static void record_buffer_group(ID3D12GraphicsCommandList7* list, const D3D12_BA
             b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
             b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
         }
+        add_indirect_check_reads(&b.SyncAfter, &b.AccessAfter);
         u64 offset;
-        b.pResource =
-            b.pResource ? console_resource_desktop((ConsoleResource*)b.pResource, &offset, GPU_READ) : nullptr;
+        b.pResource = b.pResource ? console_resource_desktop((ConsoleResource*)b.pResource, &offset, GPU_READ)
+                                  : nullptr;
         if (!b.pResource) {
             LOG_W_ONCE("d3d12", "Barrier: buffer without desktop backing skipped");
             continue;
@@ -323,7 +359,7 @@ void console_record_barrier_groups(ID3D12GraphicsCommandList7* list, u32 count,
         const D3D12_BARRIER_GROUP& g = groups[i];
         switch (g.Type) {
         case D3D12_BARRIER_TYPE_GLOBAL:
-            list->Barrier(1, &g); // no resources to translate
+            record_global_group(list, g);
             break;
         case D3D12_BARRIER_TYPE_BUFFER:
             record_buffer_group(list, g);
