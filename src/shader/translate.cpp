@@ -2230,6 +2230,42 @@ static bool tags_fixpoint(Translator& t, u64 (*late)[2], bool* passed) {
     return added != 0;
 }
 
+static bool modified_dword(Tag tag) {
+    return heap_loaded(tag) && (tag_payload(tag) & HEAP_MODIFIED);
+}
+
+// Whether an instruction reads (other than copying it) a register holding a loaded dword on some paths only,
+// which nothing can use.
+static bool reads_modified(const Translator& t, const TagState& s, const RdnaInst& in, u32 index) {
+    if (copies_tags(t, s, in, index))
+        return false;
+    for (u32 i = 0; i < in.num_src; i++) {
+        const RdnaOperand& o = in.src[i];
+        u32 count = o.count ? o.count : 1u;
+        for (u32 k = 0; k < count && k < 16; k++)
+            if ((o.kind == OPND_SGPR && modified_dword(s.sgpr[(o.reg + k) & 127])) ||
+                (o.kind == OPND_VGPR && modified_dword(s.vgpr[(o.reg + k) & 255])))
+                return true;
+    }
+    return false;
+}
+
+// Whether an instruction the program reaches reads a register holding a loaded dword on some paths only.
+static bool modified_read(const Translator& t) {
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        TagState s = t.block_entry[b];
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            if (reads_modified(t, s, p.insts[i], i))
+                return true;
+            tags_transfer(t, s, p.insts[i], i);
+        }
+    }
+    return false;
+}
+
 static bool analyze_tags(Translator& t) {
     Program& p = t.program;
     find_spill_vgprs(t);
@@ -2249,12 +2285,14 @@ static bool analyze_tags(Translator& t) {
     // A loaded dword that a join makes a value (see merged_tag) at a block that has already passed on the
     // address (the path bringing the value came later, a loop's back edge, say): the blocks after it saw
     // the address, and registers it was copied to keep it there, which their joins only lower to neither
-    // (HEAP_MODIFIED) once the value comes, though every path holds the value. Iterate again with such
-    // registers values from where those blocks start, until no join makes another one a value late. Then
+    // (HEAP_MODIFIED) once the value comes, though every path holds the value. Where something reads a
+    // register left so, iterate again with such registers values from where those blocks start, until no join
+    // makes another one a value late (elsewhere the tags are right, if less precise than they could be). Then
     // the swaps found by wider rules where XORs do as well become XORs, and the tags are done again.
     for (;;) {
-        while (tags_fixpoint(t, late, passed))
-            continue;
+        if (tags_fixpoint(t, late, passed) && modified_read(t))
+            while (tags_fixpoint(t, late, passed))
+                continue;
         if (!demote_swaps(t))
             break;
         memset(late, 0, p.block_count * sizeof(u64[2]));
