@@ -986,7 +986,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     u32 value;
     if (inst_idx != ~0u && t.xor_swap_role) {
         u8 role = t.xor_swap_role[inst_idx];
-        if (role == 1) {
+        if (role != SWAP_NONE && role != SWAP_STEP) {
             // The whole swap happens here: the source that is not the destination is the register
             // exchanged with it, dword by dword.
             const RdnaOperand& other = in.src[0].reg == in.dst[0].reg ? in.src[1] : in.src[0];
@@ -1017,7 +1017,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
             }
             return;
         }
-        if (role == 2)
+        if (role == SWAP_STEP)
             return;
     }
     // A register only read keeps what is known about it.
@@ -1406,7 +1406,9 @@ bool sgpr_neutral(const TagState& s, u32 reg) {
     return sgpr_constant(s, reg, &value) && (value == 0 || value == 0xFFFFFFFFu);
 }
 
-static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block) {
+// Merges the state `from` (where a predecessor ends) into block `block`'s entry `into`; whether that changed
+// it. Adds to `late` the SGPRs that held a loaded dword on entry until this join made them a value.
+static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block, u64 late[2]) {
     bool changed = false;
     // EXEC: still the starting one only if on both paths; a version of its own where they differ.
     if (into.exec_full && !from.exec_full) {
@@ -1428,6 +1430,8 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
     for (u32 i = 0; i < 128; i++) {
         bool into_neutral = sgpr_neutral(into, i), from_neutral = sgpr_neutral(from, i);
         Tag joined_tag = merge_tag(t, into.sgpr[i], from.sgpr[i], into_neutral, from_neutral, true);
+        if (join_converts(into.sgpr[i]) && !heap_loaded(joined_tag))
+            late[i / 64] |= 1ull << (i % 64);
         changed |= lower_tag(into.sgpr[i], joined_tag);
         // Neutral on both paths (if different constants) stays neutral.
         u64 bit = 1ull << (i % 64);
@@ -1555,7 +1559,8 @@ static bool xor_operands(const RdnaInst& in, u32* dst, u32* s0, u32* s1, u32* wi
 
 bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* width) {
     u32 d, s0, s1;
-    if (!t.xor_swap_role || t.xor_swap_role[inst_idx] != 1 ||
+    if (!t.xor_swap_role || t.xor_swap_role[inst_idx] == SWAP_NONE ||
+        t.xor_swap_role[inst_idx] == SWAP_STEP ||
         !xor_operands(t.program.insts[inst_idx], &d, &s0, &s1, width))
         return false;
     *a = d;
@@ -1563,19 +1568,28 @@ bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* 
     return true;
 }
 
-static bool overlaps(const RdnaOperand& o, u32 reg, u32 width) {
+static bool overlaps(const RdnaOperand& o, u32 reg, u32 width, u32 count = 0) {
     if (o.kind != OPND_SGPR && !(o.kind == OPND_SPECIAL && o.reg < 128))
         return false;
-    u32 first = o.reg, count = o.count ? o.count : 1u; // special registers may come with count 0
+    u32 first = o.reg;
+    if (count == 0)
+        count = o.count ? o.count : 1u; // special registers may come with count 0
     return first < reg + width && reg < first + count;
 }
 
-// Whether an instruction reads or writes any of the scalar registers [reg, reg + width), including the
-// VCC reads the decoder leaves implicit.
-static bool touches(const RdnaInst& in, u32 reg, u32 width) {
+// Whether an instruction writes any of the scalar registers [reg, reg + width). Wave32 lane mask results of
+// vector instructions are one dword, whatever the operand names (a 64-bit saveexec writes two in any wave).
+static bool writes_any(const Translator& t, const RdnaInst& in, u32 reg, u32 width) {
+    bool valu_mask = t.wave32 && rdna_op_encoding(in.op) != ENC_SOP1;
     for (u32 d = 0; d < 2; d++)
-        if (overlaps(in.dst[d], reg, width))
+        if (overlaps(in.dst[d], reg, width, valu_mask && writes_lane_mask(in, d) ? 1u : 0u))
             return true;
+    return false;
+}
+
+// Whether an instruction reads any of the scalar registers [reg, reg + width), including the VCC reads the
+// decoder leaves implicit.
+static bool reads_any(const RdnaInst& in, u32 reg, u32 width) {
     bool vcc = reg <= SRC_VCC_HI && SRC_VCC_LO < reg + width;
     for (u32 k = 0; k < in.num_src; k++)
         if (overlaps(in.src[k], reg, width) ||
@@ -1592,10 +1606,14 @@ bool picks_registers_at_run_time(RdnaOp op) {
 }
 
 // Three-XOR register swaps (a ^= b; b ^= a; a ^= b), which compilers emit to exchange two registers
-// without a spare one. Folded step by step the tags would be lost, so the first XOR swaps the tags and
-// the other two leave them alone (xor_swap_role 1 and 2); the XORs themselves are still emitted, on
-// plain values. The steps may be interleaved with other instructions as long as none of those touches
-// the two registers, and all three must be in one block.
+// without a spare one. Folded step by step the tags would be lost, so one XOR swaps the tags and the other
+// two leave them alone (xor_swap_role); the XORs themselves are still emitted, on the registers as they are
+// held (in_xor_swap), so that each value keeps its form, as its tag does. All three must be in one block.
+// The instructions between them write neither register (a wave32 lane mask result is one dword, whatever
+// pair the operand names) and don't read a, which holds a mix of both until the third XOR. They may read b,
+// which holds its old value until the second XOR and a's after it: where something reads it before the
+// second XOR, that one exchanges the tags (SWAP_EXCHANGE_SECOND), so that b's tag stays its value's until
+// then; otherwise the first does (SWAP_EXCHANGE).
 static void find_xor_swaps(Translator& t) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++)
@@ -1612,26 +1630,206 @@ static void find_xor_swaps(Translator& t) {
                 continue; // partly the same registers
             u32 steps[3] = {i, 0, 0};
             u32 n = 1;
+            bool read_before_exchange = false;
             for (u32 j = i + 1; j < p.blocks[b].end && n < 3; j++) {
                 const RdnaInst& in = p.insts[j];
                 if (in.op == OP_S_SETPC_B64 || in.op == OP_S_SWAPPC_B64 || in.op == OP_S_GETPC_B64)
                     break;
-                if (!touches(in, d, w) && !touches(in, other, w))
-                    continue;
                 // The next step: an XOR of the same two registers into `other`, then into `d`.
                 u32 jd, j0, j1, jw;
-                if (t.xor_swap_role[j] || !xor_operands(in, &jd, &j0, &j1, &jw) || jw != w ||
-                    !((j0 == d && j1 == other) || (j0 == other && j1 == d)) || jd != (n == 1 ? other : d))
+                if (!t.xor_swap_role[j] && xor_operands(in, &jd, &j0, &j1, &jw) && jw == w &&
+                    ((j0 == d && j1 == other) || (j0 == other && j1 == d)) && jd == (n == 1 ? other : d)) {
+                    steps[n++] = j;
+                    continue;
+                }
+                if (writes_any(t, in, d, w) || writes_any(t, in, other, w) || reads_any(in, d, w))
                     break;
-                steps[n++] = j;
+                if (n == 1 && reads_any(in, other, w))
+                    read_before_exchange = true;
             }
             if (n < 3)
                 continue;
-            t.xor_swap_role[steps[0]] = 1;
-            t.xor_swap_role[steps[1]] = 2;
-            t.xor_swap_role[steps[2]] = 2;
+            t.xor_swap_role[steps[0]] = read_before_exchange ? SWAP_STEP : SWAP_EXCHANGE;
+            t.xor_swap_role[steps[1]] = read_before_exchange ? SWAP_EXCHANGE_SECOND : SWAP_STEP;
+            t.xor_swap_role[steps[2]] = SWAP_STEP;
         }
     }
+}
+
+// --- whole-wave reductions in wave64 programs without exact lanes -------------------------------------
+
+// The registers a step of a reduction must leave alone: up to two VGPRs (~0u: none), SGPRs [sgpr, sgpr +
+// sgpr_count), and EXEC if `exec`.
+struct ReductionRegs {
+    u32 vgpr[2];
+    u32 sgpr, sgpr_count;
+    bool exec;
+};
+
+static bool writes_reduction_regs(const RdnaInst& in, const ReductionRegs& r) {
+    if (r.exec && writes_exec(in))
+        return true;
+    for (u32 d = 0; d < 2; d++) {
+        const RdnaOperand& o = in.dst[d];
+        if (o.kind == OPND_VGPR) {
+            u32 count = o.count ? o.count : 1u;
+            for (u32 k = 0; k < 2; k++)
+                if (r.vgpr[k] != ~0u && o.reg <= r.vgpr[k] && r.vgpr[k] < o.reg + count)
+                    return true;
+        } else if (r.sgpr_count && overlaps(o, r.sgpr, r.sgpr_count)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The last instruction in [first, at) that writes one of `r`, or -1.
+static s32 previous_write(const Program& p, u32 first, u32 at, const ReductionRegs& r) {
+    while (at > first)
+        if (writes_reduction_regs(p.insts[--at], r))
+            return (s32)at;
+    return -1;
+}
+
+// A VALU instruction without modifiers (DPP only if `dpp`).
+static bool plain_valu(const RdnaInst& in, bool dpp) {
+    if (in.has_sdwa || in.clamp || in.omod || in.has_dpp != dpp || in.dst[0].kind != OPND_VGPR)
+        return false;
+    for (u32 i = 0; i < in.num_src; i++)
+        if (in.src[i].abs || in.src[i].neg)
+            return false;
+    return true;
+}
+
+static bool is_vgpr(const RdnaOperand& o, u32 reg) {
+    return o.kind == OPND_VGPR && (o.reg & 255) == reg;
+}
+
+// An integer the operand holds in the instruction itself (a literal or an inline integer).
+static bool immediate_value(const RdnaOperand& o, u32* value) {
+    if (o.kind == OPND_LITERAL) {
+        *value = o.value;
+        return true;
+    }
+    if (o.kind != OPND_INLINE || o.reg < SRC_ZERO || o.reg > SRC_INT_NEG_MAX)
+        return false;
+    *value = o.reg <= SRC_INT_MAX ? o.reg - SRC_ZERO : (u32)(SRC_INT_MAX - (s32)o.reg);
+    return true;
+}
+
+// The operations reductions combine lanes with, and their identities. Only idempotent ones: the low half
+// of the result combines the low half's reduction with itself (see wave64_reduction_read).
+static bool reduction_identity(RdnaOp op, u32* identity) {
+    switch (op) {
+    case OP_V_MIN_U32:
+    case OP_V_AND_B32:
+        *identity = 0xFFFFFFFFu;
+        return true;
+    case OP_V_MAX_U32:
+    case OP_V_OR_B32:
+        *identity = 0;
+        return true;
+    case OP_V_MIN_I32:
+        *identity = 0x7FFFFFFFu;
+        return true;
+    case OP_V_MAX_I32:
+        *identity = 0x80000000u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Compilers reduce over a wave64 (WaveActiveMin and the like) with these steps, in one block, others
+// between them leaving their registers (and until the last op, EXEC) alone:
+//   s_or_saveexec_b64 sX, -1                    every lane takes part
+//   v_cndmask_b32 vA, identity, vS, sX          the lanes that were off hold the identity
+//   op vA, vA, vA quad_perm:[1,0,3,2]           each row reduced (with quad_perm:[2,3,0,1],
+//   ...                                         row_half_mirror and row_mirror)
+//   v_permlanex16_b32 vB, vA, 0, 0              lane 0 of the other row of the half
+//   op vA, vA, vB                               each half reduced
+//   v_readlane_b32 sR, vA, 0                    the low half's
+//   op vA, sR, vA                               the upper half: the whole wave's; the low half: its own
+//   ... v_readlane_b32 sD, vA, <upper lane>     the whole wave's reduction
+// Whether the v_readlane_b32 at instruction `index` is the last step: `*combine` is the operation.
+bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine) {
+    const Program& p = t.program;
+    const RdnaInst& read = p.insts[index];
+    u32 first = p.blocks[p.block_of[index]].first, lane = 0;
+    if (read.src[0].kind != OPND_VGPR || !constant_lane(t, read.src[1], &lane) || lane < 32)
+        return false;
+    u32 a = read.src[0].reg & 255, identity = 0;
+    // op vA, sR, vA (sources either way round).
+    s32 i = previous_write(p, first, index, ReductionRegs{{a, ~0u}, 0, 0, false});
+    if (i < 0)
+        return false;
+    const RdnaInst* in = &p.insts[i];
+    RdnaOp op = in->op;
+    u32 scalar = in->src[0].kind == OPND_SGPR ? 0u : 1u;
+    if (!reduction_identity(op, &identity) || !plain_valu(*in, false) || !is_vgpr(in->dst[0], a) ||
+        in->num_src != 2 || in->src[scalar].kind != OPND_SGPR || !is_vgpr(in->src[scalar ^ 1], a))
+        return false;
+    u32 sr = in->src[scalar].reg;
+    // v_readlane_b32 sR, vA, 0
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, sr, 1, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    if (in->op != OP_V_READLANE_B32 || in->has_dpp || in->dst[0].kind != OPND_SGPR || in->dst[0].reg != sr ||
+        !is_vgpr(in->src[0], a) || !constant_lane(t, in->src[1], &lane) || lane != 0)
+        return false;
+    // op vA, vA, vB
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, 0, 0, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    u32 other = is_vgpr(in->src[0], a) ? 1u : 0u;
+    if (in->op != op || !plain_valu(*in, false) || !is_vgpr(in->dst[0], a) || in->num_src != 2 ||
+        !is_vgpr(in->src[other ^ 1], a) || in->src[other].kind != OPND_VGPR ||
+        (in->src[other].reg & 255) == a)
+        return false;
+    u32 b = in->src[other].reg & 255, zero = 1;
+    // v_permlanex16_b32 vB, vA, 0, 0
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, b}, 0, 0, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    if (in->op != OP_V_PERMLANEX16_B32 || !is_vgpr(in->dst[0], b) || !is_vgpr(in->src[0], a) ||
+        !immediate_value(in->src[1], &zero) || zero != 0 || !immediate_value(in->src[2], &zero) || zero != 0)
+        return false;
+    // The rows, last step first.
+    static const u16 k_row_steps[4] = {0x140, 0x141, 0x4E, 0xB1}; // row_mirror, row_half_mirror, quad_perms
+    for (u32 k = 0; k < 4; k++) {
+        i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, 0, 0, true});
+        if (i < 0)
+            return false;
+        in = &p.insts[i];
+        if (in->op != op || !plain_valu(*in, true) || in->dpp.dpp8 || in->dpp.ctrl != k_row_steps[k] ||
+            in->dpp.row_mask != 0xF || in->dpp.bank_mask != 0xF || !is_vgpr(in->dst[0], a) ||
+            !is_vgpr(in->src[0], a) || !is_vgpr(in->src[1], a))
+            return false;
+    }
+    // v_cndmask_b32 vA, identity, vS, sX
+    i = previous_write(p, first, (u32)i, ReductionRegs{{a, ~0u}, 0, 0, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    u32 value = 0;
+    const RdnaOperand& saved = in->src[2];
+    if (in->op != OP_V_CNDMASK_B32 || !plain_valu(*in, false) || !is_vgpr(in->dst[0], a) ||
+        !immediate_value(in->src[0], &value) || value != identity ||
+        !(saved.kind == OPND_SGPR || (saved.kind == OPND_SPECIAL && saved.reg == SRC_VCC_LO)))
+        return false;
+    // s_or_saveexec_b64 sX, -1
+    i = previous_write(p, first, (u32)i, ReductionRegs{{~0u, ~0u}, saved.reg, 2, true});
+    if (i < 0)
+        return false;
+    in = &p.insts[i];
+    if (in->op != OP_S_OR_SAVEEXEC_B64 || in->dst[0].reg != saved.reg ||
+        !immediate_value(in->src[0], &value) || value != 0xFFFFFFFFu)
+        return false;
+    *combine = op;
+    return true;
 }
 
 // A bit per vector register.
@@ -1907,6 +2105,101 @@ bool sgpr_live_in(const Translator& t, u32 block, u32 reg) {
     return (t.live_in[block][reg / 64] >> (reg % 64)) & 1ull;
 }
 
+// A block's entry where a path first reaches it: the state `s` that path brings, with the SGPRs in
+// `values` that hold loaded dwords made values (see analyze_tags).
+static void tags_first_entry(TagState& entry, const TagState& s, const u64 values[2]) {
+    entry = s;
+    for (u32 r = 0; r < 128; r++) {
+        if (!((values[r / 64] >> (r % 64)) & 1ull) || !join_converts(entry.sgpr[r]))
+            continue;
+        entry.sgpr[r] = TAG_NONE;
+        entry.descriptor[r] = NO_DESCRIPTOR;
+    }
+}
+
+// Iterates the tags to a fixed point from the program's start. `late` (a pair of bit sets per block): SGPRs
+// to take as values where blocks start (they become values there anyway); adds those that joins made values
+// after the block had passed on a loaded dword to its successors. Whether it added any. `passed`: scratch, a
+// flag per block.
+static bool tags_fixpoint(Translator& t, u64 (*late)[2], bool* passed) {
+    Program& p = t.program;
+    bool* reached = t.block_reached;
+    memset(reached, 0, p.block_count);
+    memset(passed, 0, p.block_count);
+    u64 added = 0;
+    tags_entry(t, *t.info, t.block_entry[0]);
+    reached[0] = true;
+    // Joins only ever lower tags (table addresses to a table not known, loaded dwords to modified ones,
+    // anything to TAG_NONE), so this terminates.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 b = 0; b < p.block_count; b++) {
+            if (!reached[b])
+                continue;
+            TagState s = t.block_entry[b];
+            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
+                tags_transfer(t, s, p.insts[i], i);
+            passed[b] = true;
+            for (u32 k = 0; k < 2; k++) {
+                s32 n = p.blocks[b].next[k];
+                if (n < 0)
+                    continue;
+                if (!reached[n]) {
+                    tags_first_entry(t.block_entry[n], s, late[n]);
+                    reached[n] = true;
+                    changed = true;
+                    continue;
+                }
+                u64 made[2] = {};
+                if (tags_merge(t, t.block_entry[n], s, (u32)n, made))
+                    changed = true;
+                if (passed[n]) {
+                    added |= (made[0] & ~late[n][0]) | (made[1] & ~late[n][1]);
+                    late[n][0] |= made[0];
+                    late[n][1] |= made[1];
+                }
+            }
+        }
+    }
+    return added != 0;
+}
+
+static bool modified_dword(Tag tag) {
+    return heap_loaded(tag) && (tag_payload(tag) & HEAP_MODIFIED);
+}
+
+// Whether an instruction reads (other than copying it) a register holding a loaded dword on some paths only,
+// which nothing can use.
+static bool reads_modified(const Translator& t, const TagState& s, const RdnaInst& in, u32 index) {
+    if (copies_tags(t, s, in, index))
+        return false;
+    for (u32 i = 0; i < in.num_src; i++) {
+        const RdnaOperand& o = in.src[i];
+        u32 count = o.count ? o.count : 1u;
+        for (u32 k = 0; k < count && k < 16; k++)
+            if ((o.kind == OPND_SGPR && modified_dword(s.sgpr[(o.reg + k) & 127])) ||
+                (o.kind == OPND_VGPR && modified_dword(s.vgpr[(o.reg + k) & 255])))
+                return true;
+    }
+    return false;
+}
+
+// Whether an instruction the program reaches reads a register holding a loaded dword on some paths only.
+static bool modified_read(const Translator& t) {
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        TagState s = t.block_entry[b];
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            if (reads_modified(t, s, p.insts[i], i))
+                return true;
+            tags_transfer(t, s, p.insts[i], i);
+        }
+    }
+    return false;
+}
+
 static bool analyze_tags(Translator& t) {
     Program& p = t.program;
     find_spill_vgprs(t);
@@ -1916,35 +2209,24 @@ static bool analyze_tags(Translator& t) {
     find_xor_swaps(t);
     t.block_entry = (TagState*)calloc(p.block_count, sizeof(TagState));
     t.block_reached = (bool*)calloc(p.block_count, 1);
-    if (!t.block_entry || !t.block_reached)
+    u64(*late)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
+    bool* passed = (bool*)calloc(p.block_count, 1);
+    if (!t.block_entry || !t.block_reached || !late || !passed) {
+        free(late);
+        free(passed);
         return false;
-    bool* reached = t.block_reached;
-    tags_entry(t, *t.info, t.block_entry[0]);
-    reached[0] = true;
-    // Iterate to a fixed point; joins only ever lower tags (table addresses to a table not known, loaded
-    // dwords to modified ones, anything to TAG_NONE), so this terminates.
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (u32 b = 0; b < p.block_count; b++) {
-            if (!reached[b])
-                continue;
-            TagState s = t.block_entry[b];
-            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-                tags_transfer(t, s, p.insts[i], i);
-            for (u32 k = 0; k < 2; k++) {
-                s32 n = p.blocks[b].next[k];
-                if (n < 0)
-                    continue;
-                if (!reached[n]) {
-                    t.block_entry[n] = s;
-                    reached[n] = true;
-                    changed = true;
-                } else if (tags_merge(t, t.block_entry[n], s, (u32)n)) {
-                    changed = true;
-                }
-            }
-        }
     }
+    // A loaded dword that a join makes a value (see merged_tag) at a block that has already passed on the
+    // address (the path bringing the value came later, a loop's back edge, say): the blocks after it saw
+    // the address, and registers it was copied to keep it there, which their joins only lower to neither
+    // (HEAP_MODIFIED) once the value comes, though every path holds the value. Where something reads a
+    // register left so, iterate again with such registers values from where those blocks start, until no join
+    // makes another one a value late (elsewhere the tags are right, if less precise than they could be).
+    if (tags_fixpoint(t, late, passed) && modified_read(t))
+        while (tags_fixpoint(t, late, passed))
+            continue;
+    free(late);
+    free(passed);
     return analyze_liveness(t) && analyze_lane_writes(t);
 }
 

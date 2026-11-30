@@ -226,6 +226,14 @@ struct SlotUse {
 // (outside its EXEC guards, where every lane takes part).
 #define SHADER_MAX_HOISTED 8
 
+// The XORs of three-XOR register swaps (see find_xor_swaps in translate.cpp).
+enum XorSwapRole : u8 {
+    SWAP_NONE,
+    SWAP_EXCHANGE,        // the first XOR, which exchanges the registers' tags
+    SWAP_STEP,            // the other two
+    SWAP_EXCHANGE_SECOND, // the second XOR exchanging them: the second register is read between the first two
+};
+
 struct Translator {
     const ShaderInfo* info;
     const ShaderTarget* target;
@@ -235,11 +243,12 @@ struct Translator {
     Program program;
     TagState* block_entry; // tags at each block's start
     bool* block_reached;   // per block: control can get there (the others aren't emitted)
-    u8* xor_swap_role;     // per-instruction: 1 = start of 3-xor swap, 2 = swap continuation
+    u8* xor_swap_role;     // per-instruction: a XorSwapRole
     // SGPRs each block may read before writing them (directly or in blocks after it).
     u64 (*live_in)[2];
     TagState tags;   // tags before the instruction being emitted
     u32 inst_offset; // the instruction being emitted, for messages
+    u32 inst_index;  // and its index in the program
     bool copying;    // it copies registers as they are (copies_tags): descriptor addresses too
     Text body;       // the program's statements; declarations are written around them
     u32 depth;       // indentation of emitted statements
@@ -374,9 +383,20 @@ bool bvh_address(const Translator& t, Tag lo, Tag hi);
 extern const u32 k_bvh_triangle_miss[4];
 // Intersections write four dwords (the hardware has no other form); fails translation for anything else.
 bool check_intersection_form(Translator& t, const RdnaInst& in);
+// Whether the instruction being emitted is an XOR of a register swap (see find_xor_swaps), which works on
+// registers as they are held: with exact lanes, a lane mask with data exchanges their bits as they are, the
+// mask's form going with its tag (converting the operands to one form would leave the other register in
+// the wrong one).
+inline bool in_xor_swap(const Translator& t) {
+    return t.xor_swap_role && t.xor_swap_role[t.inst_index] != SWAP_NONE;
+}
 // A v_readlane/v_writelane lane operand known at translation time (a literal or inline integer), in the
 // wave's lane range.
 bool constant_lane(const Translator& t, const RdnaOperand& o, u32* lane);
+// Wave64 programs: whether the v_readlane_b32 at instruction `index` reads an upper lane holding the result
+// of a whole-wave reduction as compilers emit it; `*combine` is the VALU operation it combines lanes with.
+// translate.cpp
+bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine);
 // Exact lanes: whether a register holding `out` where a block ends goes into a block starting with
 // `entry` as a mask converted to its bits (see merge_tag in translate.cpp).
 bool edge_converts(const Translator& t, Tag out, Tag entry);
