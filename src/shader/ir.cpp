@@ -179,6 +179,7 @@ struct IrModule {
     u32 epoch;
     bool optimized;
     bool fast_math; // ir_set_fast_math (a setting: ir_reset keeps it)
+    u32 lanes;      // ir_set_wave_lanes (a setting), 0: unknown
     char error[256];
 
     // Scratch for the passes, kept for the next program.
@@ -187,6 +188,7 @@ struct IrModule {
     Array<u32> remap;
     Array<u8> marks;
     Array<Value> values_scratch;
+    Array<Block> blocks_scratch; // shallow copies while sweep_and_compact permutes the blocks
     Array<ReadFrame> read_frames; // read_var's explicit stack
     Array<IrBlock> read_chain;
 };
@@ -718,6 +720,7 @@ void ir_destroy(IrModule* m) {
     m->remap.release();
     m->marks.release();
     m->values_scratch.release();
+    m->blocks_scratch.release();
     m->read_frames.release();
     m->read_chain.release();
     free(m);
@@ -753,6 +756,10 @@ void ir_reset(IrModule* m) {
 
 void ir_set_fast_math(IrModule* m, bool fast) {
     m->fast_math = fast;
+}
+
+void ir_set_wave_lanes(IrModule* m, u32 lanes) {
+    m->lanes = lanes;
 }
 
 const char* ir_error(const IrModule* m) {
@@ -1478,6 +1485,121 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
     return IR_NONE;
 }
 
+// The unsigned range [*lo, *hi] an i32 value is known to lie in: constants, the lane index (when the wave
+// size is known), and what masks, shifts, remainders, additions and multiplications by constants and
+// selects make of known ranges (without wrapping). False if nothing is known. Lane-split programs compare
+// lane + 32 and the like against constants, which this decides.
+static bool value_range(const IrModule* m, IrVal v, u64* lo, u64* hi, u32 depth) {
+    if (ir_type(m, v) != IR_I32)
+        return false;
+    if (is_const(m, v)) {
+        *lo = *hi = const_bits(m, v);
+        return true;
+    }
+    const Inst* in = def_of(m, v);
+    if (!in || depth >= 6)
+        return false;
+    const u32* args = m->operands.data + in->args;
+    const u64 max = 0xFFFFFFFFull;
+    u64 a0, a1, b0, b1;
+    switch (in->opcode) {
+    case IR_OP_DXOP:
+        if (in->aux != DXOP_WaveGetLaneIndex || !m->lanes)
+            return false;
+        *lo = 0;
+        *hi = m->lanes - 1;
+        return true;
+    case IR_OP_CAST:
+        if (in->sub != IR_ZEXT || ir_type(m, args[0]) != IR_I1)
+            return false;
+        *lo = 0;
+        *hi = 1;
+        return true;
+    case IR_OP_SELECT:
+        if (!value_range(m, args[1], &a0, &a1, depth + 1) || !value_range(m, args[2], &b0, &b1, depth + 1))
+            return false;
+        *lo = a0 < b0 ? a0 : b0;
+        *hi = a1 > b1 ? a1 : b1;
+        return true;
+    case IR_OP_BINOP:
+        break;
+    default:
+        return false;
+    }
+    bool kb = is_const(m, args[1]);
+    u64 k = kb ? const_bits(m, args[1]) : 0;
+    switch ((IrBinOp)in->sub) {
+    case IR_AND:
+        // The mask alone bounds it; a known operand range tightens the top.
+        *lo = 0;
+        *hi = kb ? k : max;
+        if (value_range(m, args[0], &a0, &a1, depth + 1) && a1 < *hi)
+            *hi = a1;
+        return kb || *hi < max;
+    case IR_UREM:
+        if (!kb || k == 0)
+            return false;
+        *lo = 0;
+        *hi = k - 1;
+        return true;
+    case IR_LSHR:
+        if (!kb || k >= 32 || !value_range(m, args[0], &a0, &a1, depth + 1))
+            return false;
+        *lo = a0 >> k;
+        *hi = a1 >> k;
+        return true;
+    case IR_ADD:
+        if (!kb || !value_range(m, args[0], &a0, &a1, depth + 1) || a1 + k > max)
+            return false;
+        *lo = a0 + k;
+        *hi = a1 + k;
+        return true;
+    case IR_MUL:
+    case IR_SHL:
+        if (!kb || (in->sub == IR_SHL && k >= 32) || !value_range(m, args[0], &a0, &a1, depth + 1))
+            return false;
+        if (in->sub == IR_SHL)
+            k = 1ull << k;
+        if (a1 && k > max / a1)
+            return false;
+        *lo = a0 * k;
+        *hi = a1 * k;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// An integer compare with a constant that a known range of the other operand decides: 1 true, 0 false,
+// -1 undecided.
+static int compare_by_range(const IrModule* m, IrPred pred, IrVal a, u64 k) {
+    u64 lo, hi;
+    if (!value_range(m, a, &lo, &hi, 0))
+        return -1;
+    // Signed predicates read like unsigned ones while both sides are non-negative.
+    if (pred >= IR_ICMP_SGT) {
+        if (hi >= 0x80000000ull || k >= 0x80000000ull)
+            return -1;
+        pred = (IrPred)(pred - IR_ICMP_SGT + IR_ICMP_UGT);
+    }
+    switch (pred) {
+    case IR_ICMP_EQ:
+        return k < lo || k > hi ? 0 : (lo == hi ? 1 : -1);
+    case IR_ICMP_NE:
+        return k < lo || k > hi ? 1 : (lo == hi ? 0 : -1);
+    case IR_ICMP_UGT:
+        return lo > k ? 1 : hi <= k ? 0 : -1;
+    case IR_ICMP_UGE:
+        return lo >= k ? 1 : hi < k ? 0 : -1;
+    case IR_ICMP_ULT:
+        return hi < k ? 1 : lo >= k ? 0 : -1;
+    case IR_ICMP_ULE:
+        return hi <= k ? 1 : lo > k ? 0 : -1;
+    default:
+        return -1;
+    }
+}
+
 static IrVal simplify_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b, bool create) {
     IrType t = ir_type(m, a);
     if (is_const(m, a) && is_const(m, b))
@@ -1504,6 +1626,9 @@ static IrVal simplify_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b, bool crea
             return ir_const_bool(m, r1);
         return r1 ? c : make_not(m, c, create);
     }
+    int decided = compare_by_range(m, pred, a, k);
+    if (decided >= 0)
+        return ir_const_bool(m, decided != 0);
     return IR_NONE;
 }
 
@@ -3070,25 +3195,65 @@ static void sweep_and_compact(IrModule* m) {
         }
     }
 
-    // Blocks keep their order without the removed ones. Slots are swapped, not copied, so each block's
-    // lists keep exactly one owner; the dropped slots stay initialized for reuse.
+    // Blocks go in reverse post order from the entry: each block after its dominators and a loop's body
+    // after its header, the layout DXC writes and drivers expect (blocks in creation order, with branch
+    // regions placed where the front end made them, cost the NVIDIA compiler measurably more). The slots
+    // are permuted, not copied, so each block's lists keep exactly one owner; removed blocks' slots go
+    // after the kept ones and stay initialized for reuse.
+    u32 n = m->blocks.count;
+    Array<u32>& order = m->dom.order; // dominator scratch: they are computed again after the sweep
+    Array<u32>& stack = m->dom.stack;
+    Array<u8>& seen = m->marks;
+    order.clear();
+    stack.clear();
+    seen.clear();
+    seen.resize_zeroed(n);
+    seen[0] = 1;
+    stack.push(0);
+    stack.push(0);
+    while (stack.count) {
+        u32 next = stack.pop();
+        u32 b = stack.pop();
+        const Inst& t = terminator_of(m, b);
+        if (next < t.block_count) {
+            stack.push(b);
+            stack.push(next + 1);
+            // Successors are walked last first, so that the first one (a branch's true arm) comes first.
+            u32 succ = m->operands[t.blocks + t.block_count - 1 - next];
+            if (!seen[succ] && !m->blocks[succ].removed) {
+                seen[succ] = 1;
+                stack.push(succ);
+                stack.push(0);
+            }
+        } else {
+            order.push(b);
+        }
+    }
+    for (u32 i = 0, j = order.count ? order.count - 1 : 0; i < j; i++, j--) {
+        u32 tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+    }
+    for (u32 b = 0; b < n; b++) // nothing should be left over (ir_optimize removed unreachable blocks)
+        if (!seen[b] && !m->blocks[b].removed)
+            order.push(b);
+    u32 kept = order.count;
     Array<u32>& block_map = m->work;
     block_map.clear();
-    block_map.grow(m->blocks.count);
-    u32 kept = 0;
-    for (u32 b = 0; b < m->blocks.count; b++) {
-        if (m->blocks[b].removed) {
-            block_map[b] = IR_NO_BLOCK;
-            continue;
-        }
-        block_map[b] = kept;
-        if (kept != b) {
-            Block tmp = m->blocks[kept];
-            m->blocks[kept] = m->blocks[b];
-            m->blocks[b] = tmp;
-        }
-        kept++;
-    }
+    block_map.grow(n);
+    for (u32 b = 0; b < n; b++)
+        block_map[b] = IR_NO_BLOCK;
+    for (u32 i = 0; i < kept; i++)
+        block_map[order[i]] = i;
+    Array<Block>& slots = m->blocks_scratch;
+    slots.clear();
+    memcpy(slots.grow(n), m->blocks.data, (usize)n * sizeof(Block));
+    for (u32 i = 0; i < kept; i++)
+        m->blocks[i] = slots[order[i]];
+    u32 next_slot = kept;
+    for (u32 b = 0; b < n; b++)
+        if (block_map[b] == IR_NO_BLOCK)
+            m->blocks[next_slot++] = slots[b];
     m->blocks.count = kept;
 
     // Keep the marked instructions and number their results in layout order.

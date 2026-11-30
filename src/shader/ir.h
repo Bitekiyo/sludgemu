@@ -167,6 +167,10 @@ const char* ir_error(const IrModule* m);
 // backend's default float flags declare: x + 0 is x, x * 0 and mad(0, y, z)'s product are 0. Off by default
 // (only exact identities are folded); a setting of the module that ir_reset keeps.
 void ir_set_fast_math(IrModule* m, bool fast);
+// The number of lanes every wave of the program has (a WaveSize the DXIL declares), 0 if unknown (the
+// default): compares of values derived from the lane index fold where the range decides them. A setting
+// of the module that ir_reset keeps.
+void ir_set_wave_lanes(IrModule* m, u32 lanes);
 
 // --- constants and types ----------------------------------------------------------------------------------
 

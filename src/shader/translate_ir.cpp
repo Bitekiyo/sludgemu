@@ -1271,6 +1271,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     // The float math of translated programs is fast math, as the HLSL path's (DXC without `precise`) and
     // as dxil_from_ir declares it by default: the IR may fold with the same assumptions.
     ir_set_fast_math(ir, true);
+    // Compute waves are pinned to 32 lanes (describe: wave_size).
+    ir_set_wave_lanes(ir, 32);
     *recheck = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
     if (!x) {
