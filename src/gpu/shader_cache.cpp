@@ -82,7 +82,7 @@ static void touch(const wchar_t* folder) {
     CloseHandle(h);
 }
 
-bool shader_cache_open(const wchar_t* root, u64 generation) {
+bool shader_cache_open(const wchar_t* root, u64 generation, bool records) {
     shader_cache_close();
     usize n = wcslen(root);
     // Room for the generation folder and a file name in it (key and temporary suffix).
@@ -100,8 +100,9 @@ bool shader_cache_open(const wchar_t* root, u64 generation) {
     // One process at a time keeps the log (a second sludgemu running the title goes without).
     wchar_t path[MAX_PATH];
     _snwprintf(path, MAX_PATH, L"%s%s", g_cache.folder, RECORDS_FILE);
-    g_cache.records = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (records)
+        g_cache.records = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     g_cache.open = true;
     return true;
 }
@@ -116,6 +117,14 @@ void shader_cache_close() {
 
 const wchar_t* shader_cache_folder() {
     return g_cache.folder;
+}
+
+const wchar_t* shader_cache_root() {
+    return g_cache.root;
+}
+
+u64 shader_cache_generation() {
+    return g_cache.generation;
 }
 
 // --- programs ----------------------------------------------------------------------------------------

@@ -183,6 +183,10 @@ add_executable(sludgemu WIN32
     gpu/shader_schedule.cpp
     gpu/pipeline_book.h
     gpu/pipeline_book.cpp
+    gpu/pipeline_warmup.h
+    gpu/pipeline_warmup.cpp
+    gpu/warm_pool.h
+    gpu/warm_pool.cpp
     gpu/formats.h
     gpu/formats.cpp
     gpu/image_formats.h

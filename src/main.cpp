@@ -10,6 +10,8 @@
 //   --gpu-warp         render with the software rasterizer (WARP) instead of the GPU
 //   --frame-stats      log presents per second and the longest frame interval, every second
 //   --model=MODEL      console to present as: series-x or series-s (default: what the host fits)
+//   --no-warm-pipelines  start the title without first making the compute pipelines earlier runs
+//                        recorded that the driver doesn't have cached (gpu/pipeline_warmup.h)
 //   --dump-threads-after=N   log every thread's backtrace every N seconds (hang diagnosis)
 //   --watch-write=SPEC       log every write to an 8-byte location ("module.dll+0xRVA" or "0xADDR")
 //   --trace-exec=SPEC[,...]  log registers when up to three code locations run
@@ -28,6 +30,8 @@
 #include "core/title.h"
 #include "gpu/console_layout.h"
 #include "gpu/gpu.h"
+#include "gpu/pipeline_warmup.h"
+#include "gpu/warm_pool.h"
 #include "hle/hle.h"
 #include "hle/xmem/xmem.h"
 #include "loader/crash.h"
@@ -42,6 +46,7 @@ struct Options {
     bool gpu_serialize;
     bool gpu_warp;
     bool frame_stats;
+    bool no_warm_pipelines;
     ConsoleModel model;
     bool model_given;
     u32 dump_threads_after;
@@ -89,6 +94,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->gpu_warp = true;
         } else if (wcscmp(a, L"--frame-stats") == 0) {
             opt->frame_stats = true;
+        } else if (wcscmp(a, L"--no-warm-pipelines") == 0) {
+            opt->no_warm_pipelines = true;
         } else if (wcscmp(a, L"--break-on-stub") == 0) {
             opt->break_on_stub = true;
         } else if (wcsncmp(a, L"--dump-threads-after=", 21) == 0) {
@@ -134,6 +141,14 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+
+    // A pipeline warm-up helper (gpu/warm_pool.h): its device as the title's process makes it, nothing else.
+    if (argc == 3 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
+        GpuOptions helper = {};
+        helper.device_only = true;
+        gpu_set_options(helper);
+        return warm_helper_main(argv[2], gpu_device());
+    }
 
     Options opt;
     if (!parse_options(argc, argv, &opt))
@@ -210,6 +225,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         crash_arm_write_watch(opt.watch_write);
     if (opt.trace_exec[0])
         crash_arm_exec_trace(opt.trace_exec);
+
+    // With the title mapped (its address ranges taken) and before its entry point: the driver's cache
+    // is filled before the title's loads wait on it.
+    if (!opt.no_warm_pipelines)
+        pipeline_warmup_run(title.display_name, self_path);
 
     g_loader.run_main();
 }
