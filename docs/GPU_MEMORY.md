@@ -74,7 +74,25 @@ its memory (they hold different layouts anyway).
 Texture uploads read frames nothing has written yet as zeros without backing them (`mem_any_pending`),
 so memory only the GPU writes, seen through views of placed memory, stays without system memory.
 
+## Address directory
+
+Translated programs reach most memory through descriptors and root descriptors, which the layer
+translates before the GPU runs. Some console programs compute addresses themselves (a 64-bit
+address in registers) or put buffer descriptors together at run time; for those, the **address
+directory** (`gpu/address_directory.h`) maps title GPU addresses to desktop memory on the GPU: a
+two-level table, an entry per 64 KiB page naming a raw buffer view (of a segment or a window) and
+the page's place in it. The views sit at the top of every shader-visible resource heap. Entries
+follow the page tables' choices (each change of a page's way marks it) and go up on the page tables'
+queue after that flush's mappings and uploads, so title submissions see them. There is one copy:
+work already running may see an entry change, as console work sees the title remap pages under it.
+
+A page the directory has no entry for reads as zeros and is noted in a miss record on the GPU; the
+CPU looks at it every second, routes the pages noted (as any access would), and logs the first.
+
 ## Open points
+
+- Pages only translated programs reach (by computed addresses) read zeros the first time, until the
+  miss record has them routed.
 
 - Page mapping changes a title orders on a queue (`CopyPageMappings` on a command queue) are applied
   when called and reach the page tables at the next submission, not after the work queued before them.

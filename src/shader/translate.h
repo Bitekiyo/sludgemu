@@ -42,6 +42,10 @@
 //   view, and one only read takes the kind the shadow records.
 // - Root descriptors (buffer addresses in user data) become desktop root SRVs/UAVs read as raw
 //   buffers; registers holding their high address dword are tracked statically.
+// - Memory at a 64-bit address a program computes, or through a buffer descriptor whose dwords it only has
+//   at run time (put together, changed, picked on different paths), is read through the address directory
+//   (below), which maps title GPU addresses to desktop views page by page. Constant data in the code at a
+//   code address known only at run time reads from the code itself (register_code_pool).
 // - Vertex fetches (loads through the vertex buffer table) become desktop input assembler inputs.
 // - Graphics user SGPRs s0..s7 hold console system values (the vertex buffer table, base vertex, ...)
 //   that the desktop doesn't provide: translated vertex and pixel shaders read them as 0.
@@ -212,6 +216,29 @@ enum ShadowViewKind : u32 {
     SHADOW_VIEW_CBV = 3, // a constant buffer, viewed as a raw shader resource view
 };
 
+// The GPU address directory (gpu/address_directory.h): how translated code reads title GPU memory at an
+// address it computes, or through a buffer descriptor it only has the dwords of at run time. A raw buffer at
+// register t0 of this space maps each 64 KiB page of title GPU address space to a raw buffer view in the
+// resource heap that holds the page, and where:
+// - dword 0: the heap index of view 0, the null view (which reads 0); views follow it;
+// - from SHADER_DIRECTORY_GRANULES_OFFSET, a dword per 2 GiB granule of address space, then one more for
+//   addresses past them (always 0): the granule's block;
+// - from SHADER_DIRECTORY_BLOCKS_OFFSET, blocks of an entry per page of a granule; block 0 is all zeros.
+// An entry is (view << 16) | the page's index in the view, 0 where nothing is known of the page. Translated
+// code reads a page through view 0 (as zeros) and notes it in the miss record, a raw buffer at register u0
+// of this space: dword 0 counts them, the SHADER_DIRECTORY_MISS_PAGES dwords after hold the first pages read
+// (title address >> 16) and the one after those the latest.
+#define SHADER_DIRECTORY_SPACE           104
+#define SHADER_DIRECTORY_PAGE_SHIFT      16
+#define SHADER_DIRECTORY_GRANULE_SHIFT   31
+#define SHADER_DIRECTORY_GRANULES        512 // title GPU addresses below 1 TiB
+#define SHADER_DIRECTORY_GRANULES_OFFSET 64
+#define SHADER_DIRECTORY_BLOCKS_OFFSET   4096
+#define SHADER_DIRECTORY_BLOCK_BYTES                                                                         \
+    ((1u << (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT)) * 4u)
+#define SHADER_DIRECTORY_MISS_PAGES 14
+#define SHADER_DIRECTORY_MISS_BYTES ((SHADER_DIRECTORY_MISS_PAGES + 2) * 4)
+
 // The translation's result: HLSL source plus what the pipeline needs to know about it.
 struct TranslatedShader {
     Text hlsl;
@@ -236,6 +263,8 @@ struct TranslatedShader {
     // A ray tracing program, translated to run against an empty acceleration structure (until ray queries
     // are lifted onto desktop ones): reads of the structure's memory read 0, every intersection misses.
     bool empty_acceleration_structure;
+    // Reads title GPU memory through the address directory (SHADER_DIRECTORY_SPACE).
+    bool uses_address_directory;
     char error[160]; // why translation failed
 };
 

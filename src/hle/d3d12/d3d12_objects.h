@@ -620,6 +620,7 @@ struct ConsoleRootSignature {
     u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR
     s8 desktop_parameter[ROOT_MAX_PARAMETERS]; // root descriptors: their desktop root parameter
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
+    s8 directory_parameter;                    // the address directory's root SRV, then its miss record's UAV
 
     // Desktop signatures that also carry pipelines' inline samplers: one per distinct set of sampler
     // sets, found by hash and told apart by the sets themselves (kept flattened, see

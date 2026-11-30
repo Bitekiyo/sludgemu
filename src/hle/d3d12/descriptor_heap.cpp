@@ -5,6 +5,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/address_directory.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -462,6 +463,8 @@ u32 console_descriptor_place(ConsoleDescriptorHeap* heap, u32 first, u32 count) 
 static void descriptor_heap_destroy(void* object) {
     ConsoleDescriptorHeap* heap = (ConsoleDescriptorHeap*)object;
     unregister_heap(heap);
+    if (heap->visible)
+        gpu_directory_remove_heap(heap->visible); // a no-op for heaps without its views
     gpu_retire(heap->cpu);
     gpu_retire(heap->visible);
     gpu_retire(heap->shadow); // unmapped with its release
@@ -551,10 +554,15 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     d.NodeMask = 0;
     // A shader-visible heap larger than desktop allows keeps most of its slots at their own index and
     // gives the rest of the desktop heap to the relocation ring.
+    // Resource heaps end with the address directory's views (gpu/address_directory.h): their desktop heaps
+    // take the full size, the title's slots stay below the views.
+    bool resources = d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     u32 visible_count = d.NumDescriptors, identity_count = d.NumDescriptors;
     if (d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-        u32 limit =
-            d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? g_max_visible_samplers : g_max_visible_resources;
+        u32 limit = g_max_visible_samplers;
+        if (resources)
+            limit = g_max_visible_resources < GPU_DIRECTORY_VIEW_BASE ? g_max_visible_resources
+                                                                      : GPU_DIRECTORY_VIEW_BASE;
         if (d.NumDescriptors > limit) {
             visible_count = limit;
             identity_count = limit - limit / RELOCATION_SHARE;
@@ -567,9 +575,10 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     ID3D12DescriptorHeap* visible = nullptr;
     ID3D12DescriptorHeap* cpu = nullptr;
     HRESULT hr = S_OK;
+    bool directory_views = resources && g_max_visible_resources >= GPU_DIRECTORY_HEAP_SIZE;
     if (d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
         D3D12_DESCRIPTOR_HEAP_DESC visible_desc = d;
-        visible_desc.NumDescriptors = visible_count;
+        visible_desc.NumDescriptors = directory_views ? GPU_DIRECTORY_HEAP_SIZE : visible_count;
         hr = device->desktop->CreateDescriptorHeap(&visible_desc, IID_PPV_ARGS(&visible));
     }
     if (SUCCEEDED(hr)) {
@@ -642,6 +651,8 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
         }
     }
     register_heap(heap);
+    if (visible && directory_views)
+        gpu_directory_add_heap(visible);
     LOG_D("d3d12", "descriptor heap type %d, %u descriptors, flags 0x%x at %p", desc->Type,
           desc->NumDescriptors, desc->Flags, memory);
     return console_return(heap, iid, out);
