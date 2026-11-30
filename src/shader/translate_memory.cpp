@@ -347,6 +347,119 @@ bool reads_code_pool(const Translator& t, u32 rsrc_reg) {
     return tag_kind(sgpr_tag(t, rsrc_reg)) == TAG_PC && !sgpr_constant(t.tags, rsrc_reg, &base_off);
 }
 
+// --- the address directory ---------------------------------------------------------------------------
+//
+// Title GPU memory at an address translated code computes reads through the address directory (see
+// translate.h): the entry of the address' page names a raw view in the heap and the page's place in it.
+// A read of up to 16 dwords spans at most two pages (dwords are aligned): the first dword's page's entry,
+// and, only where the read crosses into the next page, the last dword's.
+
+bool descriptor_readable(const Translator& t, u32 reg) {
+    for (u32 i = 0; i < 4; i++) {
+        Tag tag = sgpr_tag(t, reg + i);
+        if (tag == TAG_NONE)
+            continue;
+        if (heap_loaded(tag) && (tag_payload(tag) & (1 | HEAP_MODIFIED)) == HEAP_RESOURCES)
+            continue;
+        return false;
+    }
+    return true;
+}
+
+bool directory_address(const Translator& t, bool vector, u32 reg) {
+    Tag lo = vector ? t.tags.vgpr[reg & 255] : sgpr_tag(t, reg);
+    Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
+    u32 high = 1;
+    bool known = vector ? vgpr_constant(t.tags, reg + 1, &high) : sgpr_constant(t.tags, reg + 1, &high);
+    return lo == TAG_NONE && hi == TAG_NONE && !(known && high == 0);
+}
+
+// Reads `dwords` dwords at the title GPU address (lo, hi) into uint variables dv<i>_ (in the scope the
+// caller opened). `in_range` (an expression per dword, or nullptr) zeroes dwords out of a buffer's range,
+// which are neither read nor noted as misses; `record` is whether the lane runs the instruction (only those
+// note pages the directory doesn't know).
+static void emit_directory_read(Translator& t, const char* lo, const char* hi, u32 dwords,
+                                const char* const* in_range, const char* record) {
+    t.out->uses_address_directory = true;
+    u32 last = 4 * (dwords - 1);
+    emit(t, "uint al_ = %s;", lo);
+    emit(t, "uint ah_ = %s;", hi);
+    emit(t, "uint e0_ = directory_entry(al_, ah_);");
+    emit(t, "if ((%s)%s && (e0_ >> 16) == 0u) directory_miss(al_, ah_);", record,
+         in_range ? fmt(t, " && (%s)", in_range[0]) : "");
+    if (dwords > 1) {
+        emit(t, "uint e1_ = e0_;");
+        emit(t, "if ((al_ & 0xffffu) + %uu >= 0x10000u) {", last);
+        t.depth++;
+        emit(t, "uint bl_ = al_ + %uu;", last);
+        emit(t, "uint bh_ = ah_ + (bl_ < al_ ? 1u : 0u);");
+        emit(t, "e1_ = directory_entry(bl_, bh_);");
+        emit(t, "if ((%s)%s && (e1_ >> 16) == 0u) directory_miss(bl_, bh_);", record,
+             in_range ? fmt(t, " && (%s)", in_range[dwords - 1]) : "");
+        t.depth--;
+        emit(t, "}");
+    }
+    for (u32 i = 0; i < dwords; i++) {
+        const char* entry = i == 0 ? "e0_" : fmt(t, "((al_ & 0xffffu) + %uu >= 0x10000u ? e1_ : e0_)", 4 * i);
+        const char* value = fmt(t, "directory_read(%s, al_ + %uu)", entry, 4 * i);
+        emit(t, "uint dv%u_ = %s;", i, in_range ? fmt(t, "(%s) ? %s : 0u", in_range[i], value) : value);
+    }
+}
+
+// The 64-bit address (lo, hi) plus a sign-extended 32-bit `offset` and an unsigned `add`, into ql_/qh_.
+static void emit_address_sum(Translator& t, const char* lo, const char* hi, s32 offset, const char* add) {
+    emit(t, "uint ql_ = %s + 0x%xu;", lo, (u32)offset);
+    emit(t, "uint qh_ = %s + (ql_ < %s ? 1u : 0u)%s;", hi, lo, offset < 0 ? " + 0xffffffffu" : "");
+    emit(t, "uint qs_ = ql_ + %s;", add);
+    emit(t, "qh_ += qs_ < ql_ ? 1u : 0u;");
+    emit(t, "ql_ = qs_;");
+}
+
+// A buffer descriptor whose dwords are known only at run time (descriptor_readable), read as the hardware
+// does into variables: base (48 bits), stride, record count and the range check's mode (OOB_SELECT).
+static void emit_descriptor_fields(Translator& t, u32 rsrc) {
+    emit(t, "uint d0_ = %s;", sgpr_data(t, rsrc));
+    emit(t, "uint d1_ = %s;", sgpr_data(t, rsrc + 1));
+    emit(t, "uint d2_ = %s;", sgpr_data(t, rsrc + 2));
+    emit(t, "uint d3_ = %s;", sgpr_data(t, rsrc + 3));
+    emit(t, "uint st_ = (d1_ >> 16) & 0x3fffu;");
+}
+
+// A scalar buffer load through a descriptor known only at run time: dwords at or past its size (its
+// records, times its stride if it has one) read 0, as for constant data in the code.
+static bool emit_directory_scalar_buffer(Translator& t, const RdnaInst& in) {
+    u32 rsrc = in.src[0].reg, dwords = in.dst[0].count;
+    emit(t, "{");
+    t.depth++;
+    emit_descriptor_fields(t, rsrc);
+    emit(t, "uint o_ = 0x%xu + %s;", (u32)in.mem.offset, soffset(t, in, 1));
+    emit(t, "uint n_ = d2_ * max(st_, 1u);");
+    emit_address_sum(t, "d0_", "(d1_ & 0xffffu)", 0, "o_");
+    const char* in_range[16];
+    for (u32 i = 0; i < dwords; i++)
+        in_range[i] = fmt(t, "o_ + %uu < n_", 4 * i);
+    emit_directory_read(t, "ql_", "qh_", dwords, in_range, "true");
+    for (u32 i = 0; i < dwords; i++)
+        write_sgpr(t, in.dst[0], i, fmt(t, "dv%u_", i));
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
+// A scalar load at an address the program computed (a plain 64-bit value).
+static bool emit_directory_scalar_load(Translator& t, const RdnaInst& in) {
+    u32 base = in.src[0].reg, dwords = in.dst[0].count;
+    emit(t, "{");
+    t.depth++;
+    emit_address_sum(t, sgpr_data(t, base), sgpr_data(t, base + 1), in.mem.offset, soffset(t, in, 1));
+    emit_directory_read(t, "ql_", "qh_", dwords, nullptr, "true");
+    for (u32 i = 0; i < dwords; i++)
+        write_sgpr(t, in.dst[0], i, fmt(t, "dv%u_", i));
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
 static void write_loaded(Translator& t, const RdnaInst& in, u32 dwords, const char* value) {
     static const char k_comp[4] = {'x', 'y', 'z', 'w'};
     for (u32 i = 0; i < dwords; i++)
@@ -428,6 +541,8 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
     if (buffer && tag_kind(lo) == TAG_HEAP && (tag_payload(lo) & 1) == HEAP_RESOURCES) {
         DescriptorOrigin origin =
             descriptor_origin(t, base, 4, HEAP_RESOURCES, buffer_fields_unused(false, false));
+        if (origin != ORIGIN_HEAP && descriptor_readable(t, base))
+            return emit_directory_scalar_buffer(t, in);
         if (origin != ORIGIN_HEAP) {
             translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
                             origin_text(origin));
@@ -495,6 +610,11 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
             write_sgpr(t, in.dst[0], i, "0u"); // an empty acceleration structure (its header, its nodes)
         return true;
     }
+    // Memory at an address or through a descriptor the program computed: through the address directory.
+    if (buffer && descriptor_readable(t, base))
+        return emit_directory_scalar_buffer(t, in);
+    if (!buffer && directory_address(t, false, base))
+        return emit_directory_scalar_load(t, in);
     char why[96];
     describe_tag_loss(t, false, base, why, sizeof(why));
     translator_fail(t, "%s at 0x%x from an address the translator cannot place%s", rdna_op_name(in.op),
@@ -1097,6 +1217,36 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
     return true;
 }
 
+// A buffer load through a descriptor known only at run time (descriptor_readable), addressed and range
+// checked as the hardware does by the descriptor's OOB_SELECT: 0 checks the index against the records and
+// the offset (each dword's end) against the stride, 1 the index only, 2 only that there are records, 3 (raw)
+// the byte offset (each dword's end) against the records. Out-of-range dwords read 0.
+static bool emit_directory_buffer(Translator& t, const RdnaInst& in) {
+    u32 rsrc = in.src[1].reg, vaddr = in.src[0].reg, dwords = buffer_dwords(in);
+    u32 voffset_reg = vaddr + (in.mem.idxen ? 1 : 0);
+    emit(t, "{");
+    t.depth++;
+    emit_descriptor_fields(t, rsrc);
+    emit(t, "uint ix_ = %s;", in.mem.idxen ? vgpr_data(t, vaddr) : "0u");
+    emit(t, "uint o_ = %s + 0x%xu + %s;", in.mem.offen ? vgpr_data(t, voffset_reg) : "0u", (u32)in.mem.offset,
+         soffset(t, in, 2));
+    emit(t, "uint b_ = ix_ * st_ + o_;");
+    emit(t, "uint ob_ = (d3_ >> 28) & 3u;");
+    emit_address_sum(t, "d0_", "(d1_ & 0xffffu)", 0, "b_");
+    const char* in_range[4];
+    for (u32 i = 0; i < dwords; i++)
+        in_range[i] = fmt(t,
+                          "ob_ == 3u ? b_ + %uu <= d2_ : ob_ == 2u ? d2_ != 0u : ix_ < d2_ && (ob_ == 1u || "
+                          "o_ + %uu <= st_)",
+                          4 * (i + 1), 4 * (i + 1));
+    emit_directory_read(t, "ql_", "qh_", dwords, in_range, exec_cond(t));
+    for (u32 i = 0; i < dwords; i++)
+        write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "dv%u_", i));
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
 static bool emit_buffer(Translator& t, const RdnaInst& in) {
     if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV)
         return true;
@@ -1182,10 +1332,13 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
         emit(t, "}");
         return true;
     }
+    bool directory = !store && !atomic && !format && descriptor_readable(t, rsrc);
     if (tag_kind(lo) == TAG_HEAP && (tag_payload(lo) & 1) == HEAP_RESOURCES) {
         bool typed = format && in.enc != ENC_MTBUF; // through a typed desktop view
         DescriptorOrigin origin =
             descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, buffer_fields_unused(typed, in.mem.idxen));
+        if (origin != ORIGIN_HEAP && directory)
+            return emit_directory_buffer(t, in);
         if (origin != ORIGIN_HEAP) {
             translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
                             origin_text(origin));
@@ -1265,6 +1418,9 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
             return true;
         }
     }
+    // A descriptor the program put together: its memory through the address directory.
+    if (directory)
+        return emit_directory_buffer(t, in);
     DescriptorOrigin origin = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES);
     if (origin == ORIGIN_MODIFIED || origin == ORIGIN_MIXED)
         translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
@@ -2518,6 +2674,30 @@ static bool emit_code_global(Translator& t, const RdnaInst& in) {
     return true;
 }
 
+// A global load at an address the program computed: a 64-bit address in a VGPR pair, or one in an SGPR
+// pair plus an unsigned 32-bit VGPR offset; then the instruction's signed offset.
+static bool emit_directory_global(Translator& t, const RdnaInst& in) {
+    const RdnaOperand& saddr = in.src[2];
+    u32 dwords = in.dst[0].count;
+    emit(t, "{");
+    t.depth++;
+    if (saddr.kind == OPND_SGPR) {
+        emit(t, "uint gl_ = %s + %s;", sgpr_data(t, saddr.reg), vgpr_data(t, in.src[0].reg));
+        emit(t, "uint gh_ = %s + (gl_ < %s ? 1u : 0u);", sgpr_data(t, saddr.reg + 1),
+             sgpr_data(t, saddr.reg));
+        emit_address_sum(t, "gl_", "gh_", in.mem.offset, "0u");
+    } else {
+        emit_address_sum(t, vgpr_data(t, in.src[0].reg), vgpr_data(t, in.src[0].reg + 1), in.mem.offset,
+                         "0u");
+    }
+    emit_directory_read(t, "ql_", "qh_", dwords, nullptr, exec_cond(t));
+    for (u32 i = 0; i < dwords; i++)
+        write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "dv%u_", i));
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
 static bool emit_global(Translator& t, const RdnaInst& in) {
     const RdnaOperand& saddr = in.src[2];
     u32 parameter = ~0u;
@@ -2552,8 +2732,13 @@ static bool emit_global(Translator& t, const RdnaInst& in) {
         Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
         if (bvh_address(t, lo, hi))
             return emit_bvh_global(t, in);
-                if (tag_kind(lo) == TAG_PC)
+        if (tag_kind(lo) == TAG_PC)
             return emit_code_global(t, in);
+        // An address the program computed: through the address directory.
+        bool plain =
+            directory_address(t, vector, reg) && (vector || t.tags.vgpr[in.src[0].reg & 255] == TAG_NONE);
+        if (plain && in.op >= OP_GLOBAL_LOAD_DWORD && in.op <= OP_GLOBAL_LOAD_DWORDX3)
+            return emit_directory_global(t, in);
         char why[96];
         if (saddr.kind == OPND_SGPR)
             describe_tag_loss(t, false, saddr.reg, why, sizeof(why));

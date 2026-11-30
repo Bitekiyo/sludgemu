@@ -604,6 +604,15 @@ s32 register_code_pool(Translator& t);
 // Whether a load through a code address descriptor (TAG_PC) reads the code pool: its address is known only
 // at run time.
 bool reads_code_pool(const Translator& t, u32 rsrc_reg);
+// Whether the buffer descriptor in registers [reg, reg + 4) can be read as its dwords at run time, for
+// accesses through the address directory (see translate.h): each dword a plain value, or one loaded from a
+// resource slot and unchanged (read from the descriptor shadow, see register_data).
+bool descriptor_readable(const Translator& t, u32 reg);
+// Whether the 64-bit address in registers [reg, reg + 2) (VGPRs if `vector`) reads through the address
+// directory: plain values both, and not known to be below 4 GiB, where only descriptor heaps are (translated
+// code holds addresses in them as desktop heap offsets, which joins of different heaps' addresses leave
+// behind as plain values).
+bool directory_address(const Translator& t, bool vector, u32 reg);
 
 // Buffer instructions.
 u32 buffer_dwords(const RdnaInst& in); // data registers a load writes (without the TFE status)

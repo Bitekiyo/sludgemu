@@ -575,6 +575,126 @@ static bool pc_values(IrTranslator& x, const RdnaInst& in, s32 pool, IrVal index
     return true;
 }
 
+// --- the address directory (see translate_memory.cpp) ----------------------------------------------------
+
+// The directory entry of the page holding title GPU address (lo, hi).
+static IrVal directory_entry(IrTranslator& x, IrVal lo, IrVal hi) {
+    IrVal granule = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
+                          x.bor(x.shli(hi, 1), x.lshri(lo, 31)), x.k(SHADER_DIRECTORY_GRANULES));
+    IrVal block = ti_directory_dword(x, x.add(x.k(SHADER_DIRECTORY_GRANULES_OFFSET), x.shli(granule, 2)));
+    IrVal at =
+        x.add(x.add(x.k(SHADER_DIRECTORY_BLOCKS_OFFSET), x.mul(block, x.k(SHADER_DIRECTORY_BLOCK_BYTES))),
+              x.band(x.lshri(lo, 14), x.k(0x1FFFCu)));
+    return ti_directory_dword(x, at);
+}
+
+// Where `cond` holds: notes the page of (lo, hi) in the miss record (the first pages, then the latest).
+static void directory_miss(IrTranslator& x, IrVal cond, IrVal lo, IrVal hi) {
+    ti_begin_guard(x, cond);
+    IrVal handle = ti_directory_misses(x);
+    IrVal undef = ir_undef(x.m, IR_I32);
+    IrVal c[3] = {x.k(0), undef, undef};
+    IrVal n = atomic_op(x, handle, DX_ATOMIC_ADD, c, x.k(1));
+    IrVal page = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
+                       x.bor(x.shli(hi, 16), x.lshri(lo, 16)), x.k(0xFFFFFFFFu));
+    IrVal at = x.add(x.k(4), x.shli(x.umin(n, x.k(SHADER_DIRECTORY_MISS_PAGES)), 2));
+    IrVal values[4] = {page, undef, undef, undef};
+    ti_raw_store(x, handle, at, values, 1);
+    ti_end_guard(x);
+}
+
+// The dword at title GPU address `a` through directory entry `e`.
+static IrVal directory_read(IrTranslator& x, IrVal e, IrVal a) {
+    IrVal index = x.add(ti_directory_dword(x, x.k(0)), x.lshri(e, 16));
+    IrVal handle = ti_heap_handle(x, index, raw_shape(false), true);
+    IrVal offset = x.bor(x.shli(x.band(e, x.k(0xFFFFu)), 16), x.band(a, x.k(0xFFFCu)));
+    return ir_extract(x.m, ti_raw_load(x, handle, offset, 1), 0);
+}
+
+// Reads `dwords` dwords at title GPU address (lo, hi) into `out` (see emit_directory_read in
+// translate_memory.cpp): `in_range` (i1 per dword, or nullptr) zeroes dwords out of a buffer's range, which
+// note no misses; `record` (i1) is whether the lane runs the instruction.
+static void directory_read_dwords(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, const IrVal* in_range,
+                                  IrVal record, IrVal* out) {
+    IrVal e0 = directory_entry(x, lo, hi);
+    IrVal first = in_range ? x.land(record, in_range[0]) : record;
+    directory_miss(x, x.land(first, x.eq(x.lshri(e0, 16), x.k(0))), lo, hi);
+    IrVal e1 = e0;
+    IrVal low = x.band(lo, x.k(0xFFFFu));
+    if (dwords > 1) {
+        u32 last = 4 * (dwords - 1);
+        IrVal bl = x.add(lo, x.k(last));
+        IrVal bh = x.add(hi, x.bool32(x.icmp(IR_ICMP_ULT, bl, lo)));
+        IrVal straddle = x.icmp(IR_ICMP_UGE, x.add(low, x.k(last)), x.k(0x10000u));
+        IrVar entry = ir_var(x.m, IR_I32);
+        ir_var_write(x.m, entry, e0);
+        ti_begin_guard(x, straddle);
+        ir_var_write(x.m, entry, directory_entry(x, bl, bh));
+        ti_end_guard(x);
+        e1 = ir_var_read(x.m, entry);
+        IrVal end = in_range ? x.land(record, in_range[dwords - 1]) : record;
+        directory_miss(x, x.land(x.land(end, straddle), x.eq(x.lshri(e1, 16), x.k(0))), bl, bh);
+    }
+    for (u32 i = 0; i < dwords; i++) {
+        IrVal e = i == 0 ? e0 : x.sel(x.icmp(IR_ICMP_UGE, x.add(low, x.k(4 * i)), x.k(0x10000u)), e1, e0);
+        IrVal value = directory_read(x, e, x.add(lo, x.k(4 * i)));
+        out[i] = in_range ? x.sel(in_range[i], value, x.k(0)) : value;
+    }
+}
+
+// The 64-bit address (lo, hi) plus a sign-extended 32-bit `offset` and an unsigned `add`.
+static void address_sum(IrTranslator& x, IrVal lo, IrVal hi, s32 offset, IrVal add, IrVal* out_lo,
+                        IrVal* out_hi) {
+    IrVal ql = x.add(lo, x.k((u32)offset));
+    IrVal qh = x.add(x.add(hi, x.bool32(x.icmp(IR_ICMP_ULT, ql, lo))), x.k(offset < 0 ? 0xFFFFFFFFu : 0));
+    IrVal qs = x.add(ql, add);
+    *out_hi = x.add(qh, x.bool32(x.icmp(IR_ICMP_ULT, qs, ql)));
+    *out_lo = qs;
+}
+
+// A buffer descriptor's dwords known only at run time: base low and high, stride, records, OOB_SELECT.
+struct RuntimeDescriptor {
+    IrVal lo, hi, stride, records, oob;
+};
+
+static RuntimeDescriptor runtime_descriptor(IrTranslator& x, u32 rsrc) {
+    RuntimeDescriptor d;
+    IrVal d1 = ti_sgpr_data(x, rsrc + 1);
+    d.lo = ti_sgpr_data(x, rsrc);
+    d.hi = x.band(d1, x.k(0xFFFFu));
+    d.stride = x.band(x.lshri(d1, 16), x.k(0x3FFFu));
+    d.records = ti_sgpr_data(x, rsrc + 2);
+    d.oob = x.band(x.lshri(ti_sgpr_data(x, rsrc + 3), 28), x.k(3));
+    return d;
+}
+
+static bool emit_directory_scalar_buffer(IrTranslator& x, const RdnaInst& in) {
+    u32 rsrc = in.src[0].reg, dwords = in.dst[0].count;
+    RuntimeDescriptor d = runtime_descriptor(x, rsrc);
+    IrVal o = x.add(x.k((u32)in.mem.offset), soffset(x, in, 1));
+    IrVal size = x.mul(d.records, x.umax(d.stride, x.k(1)));
+    IrVal lo, hi;
+    address_sum(x, d.lo, d.hi, 0, o, &lo, &hi);
+    IrVal in_range[16], values[16];
+    for (u32 i = 0; i < dwords; i++)
+        in_range[i] = x.icmp(IR_ICMP_ULT, x.add(o, x.k(4 * i)), size);
+    directory_read_dwords(x, lo, hi, dwords, in_range, x.kbool(true), values);
+    for (u32 i = 0; i < dwords; i++)
+        ti_write_sgpr(x, in.dst[0], i, values[i]);
+    return true;
+}
+
+static bool emit_directory_scalar_load(IrTranslator& x, const RdnaInst& in) {
+    u32 base = in.src[0].reg, dwords = in.dst[0].count;
+    IrVal lo, hi, values[16];
+    address_sum(x, ti_sgpr_data(x, base), ti_sgpr_data(x, base + 1), in.mem.offset, soffset(x, in, 1), &lo,
+                &hi);
+    directory_read_dwords(x, lo, hi, dwords, nullptr, x.kbool(true), values);
+    for (u32 i = 0; i < dwords; i++)
+        ti_write_sgpr(x, in.dst[0], i, values[i]);
+    return true;
+}
+
 // Code pool reads through a descriptor whose base is known only at run time (see register_code_pool):
 // the `dwords` values at byte offset `offset` into the buffer, those at or past its size (its records,
 // times its stride if it has one) 0.
@@ -637,6 +757,8 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
     if (buffer && tag_kind(lo) == TAG_HEAP && (tag_payload(lo) & 1) == HEAP_RESOURCES) {
         DescriptorOrigin origin =
             descriptor_origin(t, base, 4, HEAP_RESOURCES, buffer_fields_unused(false, false));
+        if (origin != ORIGIN_HEAP && descriptor_readable(t, base))
+            return emit_directory_scalar_buffer(x, in);
         if (origin != ORIGIN_HEAP) {
             translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
                             origin_text(origin));
@@ -699,6 +821,11 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             ti_write_sgpr(x, in.dst[0], i, x.k(0)); // an empty acceleration structure (its header, its nodes)
         return true;
     }
+    // Memory at an address or through a descriptor the program computed: through the address directory.
+    if (buffer && descriptor_readable(t, base))
+        return emit_directory_scalar_buffer(x, in);
+    if (!buffer && directory_address(t, false, base))
+        return emit_directory_scalar_load(x, in);
     char why[96];
     describe_tag_loss(t, false, base, why, sizeof(why));
     translator_fail(t, "%s at 0x%x from an address the translator cannot place%s", rdna_op_name(in.op),
@@ -920,6 +1047,33 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
     return true;
 }
 
+// A buffer load through a descriptor known only at run time (see emit_directory_buffer in
+// translate_memory.cpp).
+static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
+    u32 rsrc = in.src[1].reg, vaddr = in.src[0].reg, dwords = buffer_dwords(in);
+    u32 voffset_reg = vaddr + (in.mem.idxen ? 1 : 0);
+    RuntimeDescriptor d = runtime_descriptor(x, rsrc);
+    IrVal index = in.mem.idxen ? ti_vgpr_data(x, vaddr) : x.k(0);
+    IrVal voffset = in.mem.offen ? ti_vgpr_data(x, voffset_reg) : x.k(0);
+    IrVal o = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
+    IrVal b = x.add(x.mul(index, d.stride), o);
+    IrVal lo, hi;
+    address_sum(x, d.lo, d.hi, 0, b, &lo, &hi);
+    IrVal raw = x.eq(d.oob, x.k(3)), unchecked = x.eq(d.oob, x.k(2)), index_only = x.eq(d.oob, x.k(1));
+    IrVal index_ok = x.icmp(IR_ICMP_ULT, index, d.records);
+    IrVal in_range[4], values[4];
+    for (u32 i = 0; i < dwords; i++) {
+        IrVal end = x.k(4 * (i + 1));
+        IrVal structured = x.land(index_ok, x.lor(index_only, x.icmp(IR_ICMP_ULE, x.add(o, end), d.stride)));
+        in_range[i] = x.sel(raw, x.icmp(IR_ICMP_ULE, x.add(b, end), d.records),
+                            x.sel(unchecked, x.ne(d.records, x.k(0)), structured));
+    }
+    directory_read_dwords(x, lo, hi, dwords, in_range, ti_exec_cond(x), values);
+    for (u32 i = 0; i < dwords; i++)
+        ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+    return true;
+}
+
 static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV)
@@ -1000,10 +1154,13 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         end_exec_guard(x, guarded);
         return ok;
     }
+    bool directory = !store && !atomic && !format && descriptor_readable(t, rsrc);
     if (tag_kind(lo) == TAG_HEAP && (tag_payload(lo) & 1) == HEAP_RESOURCES) {
         bool typed = format && in.enc != ENC_MTBUF; // through a typed desktop view
         DescriptorOrigin origin =
             descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, buffer_fields_unused(typed, in.mem.idxen));
+        if (origin != ORIGIN_HEAP && directory)
+            return emit_directory_buffer(x, in);
         if (origin != ORIGIN_HEAP) {
             translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
                             origin_text(origin));
@@ -1067,6 +1224,9 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             return true;
         }
     }
+    // A descriptor the program put together: its memory through the address directory.
+    if (directory)
+        return emit_directory_buffer(x, in);
     DescriptorOrigin origin = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES);
     if (origin == ORIGIN_MODIFIED || origin == ORIGIN_MIXED) {
         translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
@@ -2039,6 +2199,26 @@ static bool emit_bvh_global(IrTranslator& x, const RdnaInst& in) {
     return true;
 }
 
+// A global load at an address the program computed (see emit_directory_global in translate_memory.cpp).
+static bool emit_directory_global(IrTranslator& x, const RdnaInst& in) {
+    const RdnaOperand& saddr = in.src[2];
+    u32 dwords = in.dst[0].count;
+    IrVal lo, hi, values[4];
+    if (saddr.kind == OPND_SGPR) {
+        IrVal base_lo = ti_sgpr_data(x, saddr.reg);
+        IrVal gl = x.add(base_lo, ti_vgpr_data(x, in.src[0].reg));
+        IrVal gh = x.add(ti_sgpr_data(x, saddr.reg + 1), x.bool32(x.icmp(IR_ICMP_ULT, gl, base_lo)));
+        address_sum(x, gl, gh, in.mem.offset, x.k(0), &lo, &hi);
+    } else {
+        address_sum(x, ti_vgpr_data(x, in.src[0].reg), ti_vgpr_data(x, in.src[0].reg + 1), in.mem.offset,
+                    x.k(0), &lo, &hi);
+    }
+    directory_read_dwords(x, lo, hi, dwords, nullptr, ti_exec_cond(x), values);
+    for (u32 i = 0; i < dwords; i++)
+        ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+    return true;
+}
+
 // A global load at a code address plus a per-lane offset: constant data in the code, from the code pool
 // (see emit_code_global in translate_memory.cpp).
 static bool emit_code_global(IrTranslator& x, const RdnaInst& in) {
@@ -2095,8 +2275,13 @@ static bool emit_global(IrTranslator& x, const RdnaInst& in) {
         Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
         if (bvh_address(t, lo, hi))
             return emit_bvh_global(x, in);
-                if (tag_kind(lo) == TAG_PC)
+        if (tag_kind(lo) == TAG_PC)
             return emit_code_global(x, in);
+        // An address the program computed: through the address directory.
+        bool plain =
+            directory_address(t, vector, reg) && (vector || t.tags.vgpr[in.src[0].reg & 255] == TAG_NONE);
+        if (plain && in.op >= OP_GLOBAL_LOAD_DWORD && in.op <= OP_GLOBAL_LOAD_DWORDX3)
+            return emit_directory_global(x, in);
         char why[96];
         if (saddr.kind == OPND_SGPR)
             describe_tag_loss(t, false, saddr.reg, why, sizeof(why));
