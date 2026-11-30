@@ -45,8 +45,9 @@ static struct {
     SRWLOCK lock;
     ID3D12Resource* directory;
     ID3D12Resource* misses;
+    ID3D12Resource* misses_zeros; // what clears the miss record
     ID3D12Resource* readback;
-    const u32* copies;                // the readback's slots, mapped
+    u32* copies;                      // the readback's slots, mapped
     ID3D12DescriptorHeap* views_heap; // CPU-only: each view as written into the shader-visible heaps
     u64 views_cpu;
     u32 stride;
@@ -66,7 +67,6 @@ static struct {
     // Reports.
     volatile s64 next_report;
     volatile long next_slot;
-    u32 reported; // misses counted by the last report
 } g_dir = {SRWLOCK_INIT};
 
 static ID3D12Resource* create_buffer(D3D12_HEAP_TYPE type, u64 size, D3D12_RESOURCE_FLAGS flags,
@@ -100,12 +100,15 @@ void gpu_directory_init() {
                                               D3D12_RESOURCE_FLAG_NONE, "address directory");
     g_dir.misses = create_buffer(D3D12_HEAP_TYPE_DEFAULT, REPORT_SLOT_BYTES,
                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, "address directory misses");
+    g_dir.misses_zeros = create_buffer(D3D12_HEAP_TYPE_UPLOAD, REPORT_SLOT_BYTES, D3D12_RESOURCE_FLAG_NONE,
+                                       "address directory miss record zeros");
     g_dir.readback = create_buffer(D3D12_HEAP_TYPE_READBACK, REPORT_SLOTS * REPORT_SLOT_BYTES,
                                    D3D12_RESOURCE_FLAG_NONE, "address directory miss copies");
     void* copies = nullptr;
-    if (!directory || !g_dir.misses || !g_dir.readback ||
+    void* zeros = nullptr;
+    if (!directory || !g_dir.misses || !g_dir.misses_zeros || !g_dir.readback ||
         FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dir.views_heap))) ||
-        FAILED(g_dir.readback->Map(0, nullptr, &copies))) {
+        FAILED(g_dir.readback->Map(0, nullptr, &copies)) || FAILED(g_dir.misses_zeros->Map(0, nullptr, &zeros))) {
         LOG_E("gpu", "cannot create the address directory; translated programs reading memory at computed "
                      "addresses read zeros");
         if (directory)
@@ -113,7 +116,8 @@ void gpu_directory_init() {
         return;
     }
     memset(copies, 0, REPORT_SLOTS * REPORT_SLOT_BYTES);
-    g_dir.copies = (const u32*)copies;
+    memset(zeros, 0, REPORT_SLOT_BYTES);
+    g_dir.copies = (u32*)copies;
     g_dir.views_cpu = g_dir.views_heap->GetCPUDescriptorHandleForHeapStart().ptr;
     g_dir.stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     // View 0, the null view: reads through it return zeros.
@@ -339,38 +343,37 @@ static void buffer_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* buf
     list->Barrier(1, &group);
 }
 
-// Hands the pages the latest finished copy noted to the page tables. Counts only grow, so the copy with the
-// highest count is the latest the GPU finished.
+// Hands the pages the copies of the miss record noted to the page tables, and clears the copies. Each copy
+// holds the pages noted between two clears of the record; one the GPU hasn't made yet holds nothing new
+// (cleared after the last look), and a page lost to a copy landing while it is read misses again later.
 static void route_misses() {
-    const u32* best = nullptr;
+    u32 pages = 0;
     for (u32 s = 0; s < REPORT_SLOTS; s++) {
-        const u32* c = g_dir.copies + s * (REPORT_SLOT_BYTES / 4);
-        if (!best || c[0] > best[0])
-            best = c;
-    }
-    u32 count = best[0];
-    if (count <= g_dir.reported)
-        return;
-    u32 pages[SHADER_DIRECTORY_MISS_PAGES + 1];
-    u32 n = 0;
-    for (u32 i = 0; i < SHADER_DIRECTORY_MISS_PAGES + 1 && i < count; i++)
-        pages[n++] = best[1 + (i < SHADER_DIRECTORY_MISS_PAGES ? i : SHADER_DIRECTORY_MISS_PAGES)];
-    LOG_W_ONCE("gpu",
-               "translated programs read title memory the address directory had no entry for (first at "
-               "0x%llx): zeros this time, routed for later work",
-               (u64)pages[0] << SHADER_DIRECTORY_PAGE_SHIFT);
-    LOG_D("gpu", "address directory misses: %u so far", count);
-    g_dir.reported = count;
-    for (u32 i = 0; i < n; i++) {
-        if (pages[i] == 0xFFFFFFFFu)
-            continue; // past the granules: nothing is mapped there
-        u64 address = (u64)pages[i] << SHADER_DIRECTORY_PAGE_SHIFT;
-        if (!gpu_page_tables_route(address))
+        volatile u32* copy = g_dir.copies + s * (REPORT_SLOT_BYTES / 4);
+        for (u32 i = 0; i < SHADER_DIRECTORY_MISS_SLOTS; i++) {
+            u32 page = copy[i];
+            if (!page)
+                continue;
+            copy[i] = 0;
+            pages++;
+            if (page == 0xFFFFFFFFu) {
+                LOG_W_ONCE("gpu", "translated programs read title GPU memory past 1 TiB: it reads as zeros");
+                continue;
+            }
+            u64 address = (u64)page << SHADER_DIRECTORY_PAGE_SHIFT;
             LOG_W_ONCE("gpu",
-                       "translated programs read title GPU memory nothing is mapped at (0x%llx): it reads "
-                       "as zeros",
+                       "translated programs read title memory the address directory had no entry for (first at "
+                       "0x%llx): zeros this time, routed for later work",
                        address);
+            if (!gpu_page_tables_route(address))
+                LOG_W_ONCE("gpu",
+                           "translated programs read title GPU memory nothing is mapped at (0x%llx): it reads "
+                           "as zeros",
+                           address);
+        }
     }
+    if (pages)
+        LOG_D("gpu", "address directory: %u pages missed since the last look", pages);
 }
 
 void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
@@ -387,6 +390,11 @@ void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
     list->CopyBufferRegion(g_dir.readback, (u64)slot * REPORT_SLOT_BYTES, g_dir.misses, 0,
                            SHADER_DIRECTORY_MISS_BYTES);
+    // Cleared for the pages missed from now on. Lanes on other queues noting a page meanwhile may lose it:
+    // it misses again later.
     buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+    list->CopyBufferRegion(g_dir.misses, 0, g_dir.misses_zeros, 0, SHADER_DIRECTORY_MISS_BYTES);
+    buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 }

@@ -1462,6 +1462,44 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     return true;
 }
 
+// The miss record after program P (its only user), whose both paths read the page without an entry and
+// past the granules: each noted once, in its slot (see shader/translate.h), the other slots empty.
+static u32 miss_slot(u32 page) {
+    return (page * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
+}
+
+static bool check_directory_misses(GpuBench& b) {
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyBufferRegion(b.readback, 0, b.misses, 0, SHADER_DIRECTORY_MISS_BYTES);
+    b.list->Close();
+    ID3D12CommandList* lists[] = {b.list};
+    b.queue->ExecuteCommandLists(1, lists);
+    b.queue->Signal(b.fence, ++b.fence_value);
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    b.fence->SetEventOnCompletion(b.fence_value, done);
+    WaitForSingleObject(done, 10000);
+    CloseHandle(done);
+    u32* p = nullptr;
+    D3D12_RANGE range = {0, SHADER_DIRECTORY_MISS_BYTES};
+    if (b.fence->GetCompletedValue() < b.fence_value || FAILED(b.readback->Map(0, &range, (void**)&p))) {
+        printf("FAIL shader lanes: the address directory's miss record could not be read\n");
+        return false;
+    }
+    u32 missing = (u32)((DIRECTORY_FIRST_PAGE >> SHADER_DIRECTORY_PAGE_SHIFT) + 2);
+    bool ok = true;
+    for (u32 i = 0; i < SHADER_DIRECTORY_MISS_SLOTS; i++) {
+        u32 expected = i == miss_slot(missing) ? missing : i == miss_slot(0xFFFFFFFFu) ? 0xFFFFFFFFu : 0;
+        if (p[i] != expected) {
+            printf("FAIL shader lanes: miss record slot %u holds 0x%x, expected 0x%x\n", i, p[i], expected);
+            ok = false;
+        }
+    }
+    D3D12_RANGE none = {0, 0};
+    b.readback->Unmap(0, &none);
+    return ok;
+}
+
 // HLSL path: translation, the expected texts, DXC, the run. `dispatched`: the translation dispatches
 // blocks it can't structure. False if a step failed (reported).
 static bool run_hlsl(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
@@ -2793,6 +2831,8 @@ void test_shader_lanes() {
         if (!run_program(b, f.name, f.code, f.size, f.info, f.expected, nullptr, f.expect, options))
             g_failures++;
     }
+    if (!check_directory_misses(b))
+        g_failures++;
 
     // Programs F: the first GRAPH_PROGRAMS random graphs that end.
     static u32 code[16 + GRAPH_MAX_BLOCKS * GRAPH_BLOCK_WORDS + 8];
