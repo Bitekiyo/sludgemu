@@ -2186,12 +2186,32 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         }
         return true;
     }
+    case OP_DS_MIN_I32:
+    case OP_DS_MAX_I32:
+    case OP_DS_MIN_RTN_I32:
+    case OP_DS_MAX_RTN_I32: {
+        // HLSL's InterlockedMin/Max take their signedness from the destination, and the LDS array is
+        // uint: a compare-exchange loop on the signed values instead (every pass, some lane's exchange
+        // succeeds).
+        bool rtn = in.op == OP_DS_MIN_RTN_I32 || in.op == OP_DS_MAX_RTN_I32;
+        const char* fn = in.op == OP_DS_MIN_I32 || in.op == OP_DS_MIN_RTN_I32 ? "min" : "max";
+        emit(t,
+             "{ uint o_ = 0u; if (%s) { uint a_ = (%s + %uu) >> 2; o_ = g_lds[a_]; [loop] for (;;) { uint r_; "
+             "InterlockedCompareExchange(g_lds[a_], o_, (uint)%s((int)o_, (int)%s), r_); if (r_ == o_) break; "
+             "o_ = r_; } }",
+             exec_cond(t), addr, offset, fn, d0);
+        if (rtn) {
+            t.depth++;
+            write_vgpr(t, in, in.dst[0].reg, "o_");
+            t.depth--;
+        }
+        emit(t, "}");
+        return true;
+    }
     case OP_DS_ADD_U32:
     case OP_DS_SUB_U32:
     case OP_DS_MIN_U32:
     case OP_DS_MAX_U32:
-    case OP_DS_MIN_I32:
-    case OP_DS_MAX_I32:
     case OP_DS_AND_B32:
     case OP_DS_OR_B32:
     case OP_DS_XOR_B32:
@@ -2217,12 +2237,10 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
             break;
         case OP_DS_MIN_U32:
         case OP_DS_MIN_RTN_U32:
-        case OP_DS_MIN_I32:
             fn = "InterlockedMin";
             break;
         case OP_DS_MAX_U32:
         case OP_DS_MAX_RTN_U32:
-        case OP_DS_MAX_I32:
             fn = "InterlockedMax";
             break;
         case OP_DS_AND_B32:
@@ -2239,10 +2257,6 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         default:
             fn = "InterlockedXor";
             break;
-        }
-        if (in.op == OP_DS_MIN_I32 || in.op == OP_DS_MAX_I32) {
-            translator_fail(t, "signed LDS atomics");
-            return false;
         }
         if (rtn) {
             emit(t, "{ uint o_ = 0u; if (%s) %s(g_lds[(%s + %uu) >> 2], %s, o_);", exec_cond(t), fn, addr,
