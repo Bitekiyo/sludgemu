@@ -108,7 +108,8 @@ void gpu_directory_init() {
     void* zeros = nullptr;
     if (!directory || !g_dir.misses || !g_dir.misses_zeros || !g_dir.readback ||
         FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dir.views_heap))) ||
-        FAILED(g_dir.readback->Map(0, nullptr, &copies)) || FAILED(g_dir.misses_zeros->Map(0, nullptr, &zeros))) {
+        FAILED(g_dir.readback->Map(0, nullptr, &copies)) ||
+        FAILED(g_dir.misses_zeros->Map(0, nullptr, &zeros))) {
         LOG_E("gpu", "cannot create the address directory; translated programs reading memory at computed "
                      "addresses read zeros");
         if (directory)
@@ -366,15 +367,17 @@ static void route_misses() {
                 continue;
             }
             u64 address = (u64)page << SHADER_DIRECTORY_PAGE_SHIFT;
-            LOG_W_ONCE("gpu",
-                       "translated programs read title memory the address directory had no entry for (first at "
-                       "0x%llx): zeros this time, routed for later work",
-                       address);
+            LOG_W_ONCE(
+                "gpu",
+                "translated programs read title memory the address directory had no entry for (first at "
+                "0x%llx): zeros this time, routed for later work",
+                address);
             if (!gpu_page_tables_route(address))
-                LOG_W_ONCE("gpu",
-                           "translated programs read title GPU memory nothing is mapped at (0x%llx): it reads "
-                           "as zeros",
-                           address);
+                LOG_W_ONCE(
+                    "gpu",
+                    "translated programs read title GPU memory nothing is mapped at (0x%llx): it reads "
+                    "as zeros",
+                    address);
         }
     }
     if (pages)
