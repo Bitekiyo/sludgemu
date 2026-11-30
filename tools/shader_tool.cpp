@@ -1323,6 +1323,6 @@ int main(int argc, char** argv) {
             "usage: shader_tool [--wave <min> <max>] disasm <code.bin> | stats <dir> [filter] | "
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
             "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory] | "
-            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--dxc] [--pso] [-r <runs>]\n");
+            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--dxc] [--pso] [-r <runs>] [-v]\n");
     return 1;
 }

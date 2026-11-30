@@ -281,7 +281,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     bool cache = title_data_dir(L"shader_cache", cache_root, MAX_PATH);
     if (!cache)
         LOG_W("gpu", "no folder for the shader cache; programs are translated on every run");
-    shader_programs_init(shader_target(g_device), cache ? cache_root : nullptr);
+    shader_programs_init(g_device, shader_target(g_device), cache ? cache_root : nullptr);
     return TRUE;
 }
 

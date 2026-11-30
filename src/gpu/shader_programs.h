@@ -1,5 +1,8 @@
-// Translated console shader programs: translation to HLSL and compilation to DXIL on worker
-// threads, cached by program code and translation inputs, in memory and on disk (gpu/shader_cache).
+// Translated console shader programs, built on worker threads and cached by program code and translation
+// inputs, in memory and on disk (gpu/shader_cache). Compute programs are written as DXIL directly (the
+// IR front end, shader/translate_ir.h, and the lowering, shader/dxil/dxil_from_ir.h); programs it doesn't
+// handle yet, and other stages, are translated to HLSL and compiled by DXC. SLUDGE_SHADER_BACKEND=hlsl
+// takes the HLSL path for everything; SLUDGE_DXIL_VALIDATE=1 has dxil.dll check every DXIL program.
 //
 // Programs are requested when pipelines are created and built in the background. A draw that needs a
 // program not built yet waits for it (shader_program_wait): a console never skips a draw, and a frame
@@ -50,14 +53,14 @@ struct ShaderProgram {
     bool urgent;                   // a draw needs it: built first, at full speed
     bool urgent_queued;            // a job for it is in the urgent lane
     u32 blocked;                   // threads blocked on it: its compile starts whatever the memory
-    TranslatedShader* translation; // PROGRAM_TRANSLATED: the HLSL to compile
+    TranslatedShader* translation; // PROGRAM_TRANSLATED: the HLSL to compile (DXIL builds never wait)
     u64 compile_cost;              // PROGRAM_TRANSLATED: the compile's estimated memory
     ProgramThen* then;             // jobs to queue once it's built (shader_program_then)
 };
 
-// Starts the workers, translating for a device that runs `target`, with the disk cache under
+// Starts the workers, translating for `device`, which runs `target`, with the disk cache under
 // `cache_root` (nullptr: none). Returns false if the shader compiler is missing.
-bool shader_programs_init(const ShaderTarget& target, const wchar_t* cache_root);
+bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, const wchar_t* cache_root);
 
 // The program for `code` translated with `info`: an existing one, or a new one queued for building.
 // Programs live until shutdown. Returns nullptr only when out of memory.

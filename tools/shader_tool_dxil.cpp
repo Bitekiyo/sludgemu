@@ -1,7 +1,7 @@
 // shader_tool dxil-all: the direct DXIL path (IR front end -> ir_optimize -> dxil_from_ir) over runtime
 // dumps' compute programs, checked by dxil.dll's validator and measured against the HLSL + DXC path.
 //
-//   shader_tool dxil-all <sources> [out dir] [--dxc] [--pso] [-r <runs>]
+//   shader_tool dxil-all <sources> [out dir] [--dxc] [--pso] [-r <runs>] [-v]
 //
 // <sources>: dump directories (<key>.bin + <key>.info) and "@<list>" files (a line per program: its
 // path without extension), separated by ';'; a key found twice counts once. For every compute program:
@@ -16,7 +16,9 @@
 //   driver caches compiled pipelines per executable: copy shader_tool.exe to a new name for cold numbers.
 //   It also shares work between nearly identical programs within a process (the second of our and DXC's
 //   container for a small program can take half the time): --pso-ours and --pso-dxc create only one
-//   kind, for runs in separate processes whose numbers don't depend on each other.
+//   kind, for runs in separate processes whose numbers don't depend on each other. With a device, our
+//   containers carry the hash the emulator gives them there (bypass where the runtime takes it).
+// -v prints each program that fails a step, with the reason.
 // The out dir gets <key>.dxil (ours), <key>.dxc.dxil, <key>.txt (validator messages of invalid ones) and
 // dxil_all.csv (a row per program).
 //
@@ -646,6 +648,7 @@ struct DxilAllOptions {
     bool dxc;
     u8 pso; // PSO_* bits
     u32 runs;
+    bool verbose;
 };
 
 static ProgramList g_programs;
@@ -681,6 +684,14 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         return 1;
     }
     IDxcBlob* empty_program = device && compiler ? warm_up_driver(device, compiler) : nullptr;
+    // The container hash the emulator writes for this device: the runtime skips checking a bypass hash.
+    DxilHashMode hash = DXIL_HASH_RETAIL;
+    D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED bypass = {};
+    if (device &&
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED, &bypass,
+                                              sizeof(bypass))) &&
+        bypass.Supported)
+        hash = DXIL_HASH_BYPASS;
     FILE* csv = nullptr;
     if (o.out_dir) {
         // The directory and any missing parents.
@@ -743,7 +754,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
                 break;
             desc.desc.resources = desc.resources;
             code.size = 0;
-            r.lowered = dxil_from_ir(lowering, ir, desc.desc, DXIL_HASH_RETAIL, &code, error, sizeof(error));
+            r.lowered = dxil_from_ir(lowering, ir, desc.desc, hash, &code, error, sizeof(error));
             f64 t2 = milliseconds_now();
             if (t2 - t1 < r.lower_ms)
                 r.lower_ms = t2 - t1;
@@ -754,9 +765,13 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             snprintf(error, sizeof(error), "%s", out.error);
             r.front_ms = r.lower_ms = 0;
             count_message(&failures, "translation fails (see ir-all)", r.key);
+            if (o.verbose)
+                printf("%s: IR front end: %s\n", r.key, error);
         } else if (!r.lowered) {
             r.lower_ms = 0;
             count_message(&failures, error, r.key);
+            if (o.verbose)
+                printf("%s: lowering: %s\n", r.key, error);
         } else {
             DxilLoweringStats stats = dxil_lowering_stats(lowering);
             r.dxil_bytes = code.size;
@@ -766,6 +781,8 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             r.valid = validate_dxil(validator, code, &messages);
             if (!r.valid) {
                 count_validator_errors(&invalid, messages, r.key);
+                if (o.verbose)
+                    printf("%s: validation:\n%s\n", r.key, messages ? messages : "");
                 snprintf(error, sizeof(error), "invalid");
             }
             if (o.out_dir) {
@@ -842,7 +859,8 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         lowered += rows[i].lowered;
         valid += rows[i].valid;
     }
-    printf("%u compute programs: %u translate, %u lower, %u validate\n", count, translated, lowered, valid);
+    printf("%u compute programs: %u translate, %u lower, %u validate (container hash: %s)\n", count, translated,
+           lowered, valid, hash == DXIL_HASH_BYPASS ? "bypass" : "retail");
     if (failures.used) {
         printf("\nnot lowered or not compared:\n");
         print_messages(&failures);
@@ -920,6 +938,8 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
         }
         else if (!strcmp(argv[i], "-r") && i + 1 < argc)
             o.runs = (u32)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-v"))
+            o.verbose = true;
         else if (argv[i][0] != '-' && !o.out_dir)
             o.out_dir = argv[i];
         else
@@ -927,7 +947,7 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
     }
     if (!sources || !o.runs) {
         fprintf(stderr, "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--dxc] [--pso | --pso-ours | "
-                        "--pso-dxc] [-r <runs>]\n");
+                        "--pso-dxc] [-r <runs>] [-v]\n");
         return 1;
     }
     return dxil_all(sources, o, target);
