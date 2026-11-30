@@ -262,8 +262,9 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
     // so the image covers the graphics layout, the longer one.
     ShaderInfo info = {};
     u32 user_sgprs = console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
-    rs->user_dwords = (u8)((user_sgprs + 3) & ~3u);             // shaders read the user data as uint4s
-    D3D12_ROOT_PARAMETER1 params[2 + ROOT_MAX_PARAMETERS] = {}; // user data, root descriptors, the shadow
+    rs->user_dwords = (u8)((user_sgprs + 3) & ~3u); // shaders read the user data as uint4s
+    // User data, root descriptors, the shadow, the address directory and its miss record.
+    D3D12_ROOT_PARAMETER1 params[4 + ROOT_MAX_PARAMETERS] = {};
     u32 count = 0;
     D3D12_ROOT_PARAMETER1& user = params[count++];
     user.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -312,6 +313,32 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
         LOG_E("d3d12",
               "root signature: no room for the descriptor shadow (%u dwords); pipelines whose "
               "programs read it fail to build",
+              dwords);
+    }
+    // The address directory (filled by the page tables' queue, maybe while work runs) and its miss record,
+    // for programs reading memory at addresses they compute; at the same place in every variant, as the
+    // shadow.
+    if (dwords + 4 <= 64) {
+        D3D12_ROOT_PARAMETER1& d = params[count];
+        d.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        d.Descriptor.ShaderRegister = 0;
+        d.Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
+        d.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        d.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_PARAMETER1& m = params[count + 1];
+        m.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        m.Descriptor.ShaderRegister = 0;
+        m.Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
+        m.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        m.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rs->directory_parameter = (s8)count;
+        count += 2;
+        dwords += 4;
+    } else {
+        rs->directory_parameter = -1;
+        LOG_E("d3d12",
+              "root signature: no room for the address directory (%u dwords); pipelines whose programs read "
+              "memory at addresses they compute fail to build",
               dwords);
     }
     D3D12_STATIC_SAMPLER_DESC1 samplers[64 + 3 * SHADER_MAX_INLINE_SAMPLERS];

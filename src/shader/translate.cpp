@@ -1343,6 +1343,14 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     default:
         break;
     }
+    // A code address plus a per-lane offset (an index into constant data in the code) stays a code
+    // address: translated code holds code addresses as offsets into the program, whose high dword is 0,
+    // so the carry and the high dword it goes into don't matter.
+    bool code_address = false;
+    if (in.op == OP_V_ADD_CO_U32 && !in.has_sdwa && !in.has_dpp && !in.clamp) {
+        Tag a = tag_of(s, in.src[0]), b = tag_of(s, in.src[1]);
+        code_address = (tag_kind(a) == TAG_PC && b == TAG_NONE) || (tag_kind(b) == TAG_PC && a == TAG_NONE);
+    }
     // Compares and saveexec write masks; everything else writes plain values.
     for (u32 d = 0; d < 2; d++) {
         const RdnaOperand& dst = in.dst[d];
@@ -1356,6 +1364,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
             set_descriptor(s, dst, i, NO_DESCRIPTOR);
         }
     }
+    if (code_address)
+        set_tag(s, in.dst[0], 0, make_tag(TAG_PC, 0));
 }
 
 // A register's tag where paths join: what both paths agree on (merged_tag; `converting` as there). With

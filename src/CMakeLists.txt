@@ -170,6 +170,7 @@ add_executable(sludgemu WIN32
     gpu/indirect_check.h
     gpu/indirect_check.cpp
     gpu/gpu_window.h
+    gpu/address_directory.cpp
     gpu/gpu_window.cpp
     gpu/tile_pool.h
     gpu/tile_pool.cpp

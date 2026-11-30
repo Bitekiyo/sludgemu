@@ -306,6 +306,15 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, GpuAdd
     return true;
 }
 
+bool gpu_window_find(u64 address, GpuAddress* out) {
+    AcquireSRWLockShared(&g_windows.lock);
+    const Window* w = find_window(address);
+    if (w)
+        fill(w, address, out);
+    ReleaseSRWLockShared(&g_windows.lock);
+    return w != nullptr;
+}
+
 void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
     *chunks = *blocks = *replaced = 0;
     AcquireSRWLockShared(&g_chunk_lock);

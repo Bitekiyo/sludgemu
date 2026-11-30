@@ -440,6 +440,15 @@ static DxilResource shadow_resource() {
     return r;
 }
 
+static DxilResource directory_resource(bool misses) {
+    DxilResource r = {};
+    r.resource_class = misses ? DXIL_CLASS_UAV : DXIL_CLASS_SRV;
+    r.kind = DXIL_KIND_RAW_BUFFER;
+    r.space = SHADER_DIRECTORY_SPACE;
+    r.count = 1;
+    return r;
+}
+
 static DxilResource root_resource(const Translator& t, u32 parameter) {
     const UserDataParameter& p = t.info->parameters[parameter];
     DxilResource r = {};
@@ -507,6 +516,19 @@ IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
 
 IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask) {
     return shadow_raw_load(x, ti_shadow_at(x, address), mask);
+}
+
+// The directory too is filled by the host only (see shadow_raw_load).
+IrVal ti_directory_dword(IrTranslator& x, IrVal offset) {
+    x.t.out->uses_address_directory = true;
+    IrVal args[5] = {binding_handle(x, directory_resource(false)), offset, ir_undef(x.m, IR_I32), x.k(1),
+                     x.k(4)};
+    return ir_extract(x.m, ir_dxop_invariant(x.m, DXOP_RawBufferLoad, IR_I32, args, 5), 0);
+}
+
+IrVal ti_directory_misses(IrTranslator& x) {
+    x.t.out->uses_address_directory = true;
+    return binding_handle(x, directory_resource(true));
 }
 
 IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
@@ -1196,7 +1218,7 @@ static bool describe(IrTranslator& x) {
     const Translator& t = x.t;
     IrShaderDesc& d = *x.desc;
     u32 n = 0;
-    bool raw = x.uses_shadow || t.root_used != 0;
+    bool raw = x.uses_shadow || t.root_used != 0 || t.out->uses_address_directory;
     // The prologue reads every user SGPR: the buffer is declared only if a read survives ir_optimize.
     bool reads_user_data = false;
     u64 flags = 0;
@@ -1206,6 +1228,10 @@ static bool describe(IrTranslator& x) {
         d.resources[n++] = user_data_resource(t);
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();
+    }
+    if (t.out->uses_address_directory) {
+        d.resources[n++] = directory_resource(false);
+        d.resources[n++] = directory_resource(true);
     }
     for (u32 i = 0; i < t.info->parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++)
         if (t.root_used & (1ull << i))

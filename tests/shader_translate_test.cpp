@@ -594,7 +594,8 @@ static void test_changed_descriptors() {
         CHECK(same ? hlsl_has("SamplerDescriptorHeap[s16 >> 4]")
                    : error_has("sampler loaded on some paths only"));
     }
-    // Buffers: a raw view ignores a new record count, not a moved base address.
+    // Buffers: a raw view ignores a new record count; a moved base address is read through the address
+    // directory (the descriptor's dwords at run time).
     for (u32 moved = 0; moved < 2; moved++) {
         Asm a = {};
         a.sop1(SOP1_MOV_B32, 2, 0);
@@ -606,8 +607,9 @@ static void test_changed_descriptors() {
             a.sop2(SOP2_AND_B32, 10, 10, LIT, 0xFFFFu);
         a.mubuf_offen(MUBUF_LOAD_DWORD, 4, 0, 8);
         a.end();
-        CHECK(translate(a, info) == !moved);
-        CHECK(moved ? error_has("buffer descriptor changed after loading") : hlsl_has("ByteAddressBuffer"));
+        CHECK(translate(a, info));
+        CHECK(moved ? hlsl_has("uint dv0_ = (") && hlsl_has("directory_read(e0_, al_ + 0u)")
+                    : hlsl_has("ByteAddressBuffer b_ = ResourceDescriptorHeap"));
     }
     {
         // A scalar load through the address in a descriptor reads the memory behind it.
