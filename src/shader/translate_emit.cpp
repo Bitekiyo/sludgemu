@@ -374,29 +374,10 @@ void write_sgpr(Translator& t, const RdnaOperand& dst, u32 part, const char* val
 
 // --- pixel shader input VGPRs ------------------------------------------------------------------------
 
-// SPI_PS_INPUT_ADDR bits and the VGPRs each one brings, in VGPR order.
-static const u8 k_ps_input_vgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+// SPI_PS_INPUT_ADDR bits and the VGPRs each one brings, in VGPR order (the bits: PsInput).
+const u8 k_ps_input_vgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 
-enum PsInput : u8 {
-    PS_PERSP_SAMPLE,
-    PS_PERSP_CENTER,
-    PS_PERSP_CENTROID,
-    PS_PERSP_PULL_MODEL,
-    PS_LINEAR_SAMPLE,
-    PS_LINEAR_CENTER,
-    PS_LINEAR_CENTROID,
-    PS_LINE_STIPPLE,
-    PS_POS_X,
-    PS_POS_Y,
-    PS_POS_Z,
-    PS_POS_W,
-    PS_FRONT_FACE,
-    PS_ANCILLARY,
-    PS_SAMPLE_COVERAGE,
-    PS_POS_FIXED_PT,
-};
-
-static void layout_ps_inputs(Translator& t) {
+void layout_ps_inputs(Translator& t) {
     u32 next = 0;
     for (u32 i = 0; i < 16; i++) {
         t.ps_input_vgpr[i] = ~0u;
@@ -413,7 +394,7 @@ static bool covers(const RdnaOperand& o, u32 reg) {
 
 // Whether the program reads `reg` before writing it, taken in program order: input VGPRs are read
 // where the program starts, before their registers are reused.
-static bool vgpr_live_in(const Translator& t, u32 reg) {
+bool vgpr_live_in(const Translator& t, u32 reg) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
@@ -438,7 +419,7 @@ static bool ps_input_read(const Translator& t, PsInput input) {
 }
 
 // The interpolation an I/J VGPR pair stands for.
-static Interpolation interpolation_of(const Translator& t, u32 reg) {
+Interpolation interpolation_of(const Translator& t, u32 reg) {
     static const Interpolation k_modes[7] = {
         INTERP_PERSPECTIVE_SAMPLE, INTERP_PERSPECTIVE, INTERP_PERSPECTIVE_CENTROID, INTERP_NONE,
         INTERP_LINEAR_SAMPLE,      INTERP_LINEAR,      INTERP_LINEAR_CENTROID};
@@ -1086,7 +1067,7 @@ static const char* element_hlsl_type(u32 components, bool typed, u8 value_class)
 }
 
 // Raw dword fetches read the element as 32-bit unsigned integers.
-static u32 raw_element_format(u32 components) {
+u32 raw_element_format(u32 components) {
     static const u32 k_formats[5] = {0, 42 /* R32_UINT */, 17 /* R32G32_UINT */, 7 /* R32G32B32_UINT */,
                                      3 /* R32G32B32A32_UINT */};
     return k_formats[components > 4 ? 4 : components];

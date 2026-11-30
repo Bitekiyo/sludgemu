@@ -504,9 +504,27 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_mul_zero, sizeof(k_mul_zero), wave64_info(), true, &desc, &out, &dump, true));
     CHECK(strstr(dump.data, "fmul") != nullptr);
 
-    // Only compute programs so far.
+    // Graphics programs have no exact lanes: s_flbit_i32_b32 of a mask finds the wave's last lane whose
+    // mask is set (the HLSL's wave_last, a ballot), not the first set bit of the lane's broadcast mask.
+    static const u32 k_flbit_mask[] = {
+        0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x7d880285,             // v_cmp_gt_u32_e32 vcc_lo, 5, v1
+        0xbe80156a,             // s_flbit_i32_b32 s0, vcc_lo
+        0x7e040a00,             // v_cvt_f32_i32_e32 v2, s0
+        0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+        END,
+    };
+    ShaderInfo pixel = {};
+    pixel.stage = SHADER_PIXEL;
+    pixel.wave_size = 32;
+    pixel.ps_input_addr = 1u << 1; // persp center
+    pixel.resource_heap_sgpr = pixel.sampler_heap_sgpr = NO_HEAP_SGPR;
+    CHECK(translate_with(ir, k_flbit_mask, sizeof(k_flbit_mask), pixel, false, &desc, &out, &dump));
+    CHECK(count(dump, "waveActiveBallot") == 1);
+
+    // Compute, vertex and pixel programs so far: mesh programs take the HLSL path.
     ShaderInfo info = wave64_info();
-    info.stage = SHADER_PIXEL;
+    info.stage = SHADER_MESH;
     CHECK(!shader_translate_ir(k_full_exec, sizeof(k_full_exec), info, {32, 32}, ir, &desc, &out));
 
     dump.release();

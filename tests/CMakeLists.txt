@@ -11,6 +11,7 @@ add_executable(sludgemu_tests
     console_pipeline_test.cpp
     shader_lanes_test.cpp
     shader_mesh_test.cpp
+    shader_graphics_test.cpp
     shader_cache_test.cpp
     shader_schedule_test.cpp
     submission_test.cpp

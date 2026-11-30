@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "shader/dxil/dxil_container.h"
+
 // A blob over memory we own, for the validator.
 struct MemoryBlob : IDxcBlob {
     void* data;
@@ -52,37 +54,25 @@ bool dxil_validate(IDxcValidator* validator, const char* what, DxilBytes& contai
 }
 
 void signature_text(const void* container, usize size, const char* part, char* out, usize out_size) {
-    const u8* c = (const u8*)container;
     out[0] = 0;
-    if (size < 32 || memcmp(c, "DXBC", 4) != 0)
+    const u8* p = nullptr;
+    u32 part_size = 0;
+    if (!dxil_container_part((const u8*)container, (u32)size, part, &p, &part_size) || part_size < 8)
         return;
-    u32 count = 0;
-    memcpy(&count, c + 28, 4);
-    for (u32 i = 0; i < count && 32 + i * 4 + 4 <= size; i++) {
-        u32 offset = 0, part_size = 0;
-        memcpy(&offset, c + 32 + i * 4, 4);
-        if (offset + 8 > size || memcmp(c + offset, part, 4) != 0)
-            continue;
-        memcpy(&part_size, c + offset + 4, 4);
-        const u8* p = c + offset + 8;
-        if (offset + 8 + part_size > size || part_size < 8)
+    u32 rows = 0, first = 0;
+    memcpy(&rows, p, 4);
+    memcpy(&first, p + 4, 4);
+    usize n = 0;
+    for (u32 r = 0; r < rows && first + r * 32 + 32 <= part_size; r++) {
+        const u8* e = p + first + r * 32;
+        u32 f[6];
+        memcpy(f, e, 24);
+        const char* name = f[1] < part_size ? (const char*)p + f[1] : "?";
+        int w = snprintf(out + n, out_size - n, "%s%u sv%u t%u r%u m%x rw%x\n", name, f[2], f[3], f[4], f[5],
+                         e[24], e[25]);
+        if (w < 0 || (usize)w >= out_size - n)
             return;
-        u32 rows = 0, first = 0;
-        memcpy(&rows, p, 4);
-        memcpy(&first, p + 4, 4);
-        usize n = 0;
-        for (u32 r = 0; r < rows && first + r * 32 + 32 <= part_size; r++) {
-            const u8* e = p + first + r * 32;
-            u32 f[6];
-            memcpy(f, e, 24);
-            const char* name = f[1] < part_size ? (const char*)p + f[1] : "?";
-            int w = snprintf(out + n, out_size - n, "%s%u sv%u t%u r%u m%x rw%x\n", name, f[2], f[3], f[4],
-                             f[5], e[24], e[25]);
-            if (w < 0 || (usize)w >= out_size - n)
-                return;
-            n += (usize)w;
-        }
-        return;
+        n += (usize)w;
     }
 }
 
@@ -532,6 +522,206 @@ bool draw_mesh(Gpu& g, const char* what, const MeshDraw& d, f32* pixels) {
     release(target);
     release(readback);
     release(list6);
+    release(pso);
+    release(root);
+    return ok;
+}
+
+// Copies texture `src` (one subresource, `bytes_per_texel` per texel) to `readback` at `offset` with rows of
+// D3D12_TEXTURE_DATA_PITCH_ALIGNMENT bytes.
+static void copy_to_readback(Gpu& g, ID3D12Resource* src, DXGI_FORMAT format, ID3D12Resource* readback,
+                             u64 offset) {
+    const u32 size = DRAW_TARGET_SIZE;
+    D3D12_TEXTURE_COPY_LOCATION dst = {};
+    dst.pResource = readback;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Offset = offset;
+    dst.PlacedFootprint.Footprint = {format, size, size, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+    D3D12_TEXTURE_COPY_LOCATION from = {};
+    from.pResource = src;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    g.list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+}
+
+static ID3D12Resource* make_texture(Gpu& g, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags,
+                                    D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC td = {};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = DRAW_TARGET_SIZE;
+    td.Height = DRAW_TARGET_SIZE;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = format;
+    td.SampleDesc.Count = 1;
+    td.Flags = flags;
+    ID3D12Resource* r = nullptr;
+    if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, state, clear,
+                                                 IID_PPV_ARGS(&r))))
+        return nullptr;
+    return r;
+}
+
+bool run_draw(Gpu& g, const char* what, const DrawSetup& d, D3D12_SHADER_BYTECODE vs,
+              D3D12_SHADER_BYTECODE ps, f32* pixels, f32* depth) {
+    const u32 size = DRAW_TARGET_SIZE;
+    const u32 pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT; // >= size * 16 bytes
+    const u64 target_bytes = (u64)pitch * size;
+    D3D12_ROOT_PARAMETER1 params[2] = {};
+    u32 param_count = 0;
+    if (d.constant_count) {
+        D3D12_ROOT_PARAMETER1& p = params[param_count++];
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p.Constants.Num32BitValues = d.constant_count;
+        p.Constants.RegisterSpace = 100;
+    }
+    D3D12_ROOT_PARAMETER1& shadow = params[param_count++];
+    shadow.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    shadow.Descriptor.RegisterSpace = 101;
+    shadow.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    ID3D12RootSignature* root = make_root(g, params, param_count,
+                                          D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+                                              D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = root;
+    pd.VS = vs;
+    pd.PS = ps;
+    pd.GS = d.gs;
+    for (u32 i = 0; i < DRAW_MAX_TARGETS; i++)
+        pd.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = 0xFFFFFFFFu;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.InputLayout = {d.elements, d.element_count};
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = d.targets;
+    for (u32 i = 0; i < d.targets; i++)
+        pd.RTVFormats[i] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    pd.SampleDesc.Count = 1;
+    if (d.depth) {
+        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    }
+    ID3D12PipelineState* pso = nullptr;
+    HRESULT hr = root ? g.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)) : E_FAIL;
+    if (FAILED(hr)) {
+        printf("FAIL draw: %s: graphics pipeline creation failed (0x%08lx)\n", what, (unsigned long)hr);
+        release(root);
+        return false;
+    }
+    ID3D12Resource* targets[DRAW_MAX_TARGETS] = {};
+    ID3D12Resource* depth_target = nullptr;
+    ID3D12Resource* buffers[2] = {};
+    ID3D12Resource* readback =
+        make_buffer(g.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST, target_bytes * (DRAW_MAX_TARGETS + 1));
+    ID3D12DescriptorHeap* rtv_heap = nullptr;
+    ID3D12DescriptorHeap* dsv_heap = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = DRAW_MAX_TARGETS;
+    bool ok = readback && SUCCEEDED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap)));
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    hd.NumDescriptors = 1;
+    ok = ok && SUCCEEDED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsv_heap)));
+    for (u32 i = 0; i < d.targets && ok; i++)
+        ok = (targets[i] =
+                  make_texture(g, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                               D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr)) != nullptr;
+    D3D12_CLEAR_VALUE depth_clear = {};
+    depth_clear.Format = DXGI_FORMAT_D32_FLOAT;
+    depth_clear.DepthStencil.Depth = 1.0f;
+    if (d.depth && ok)
+        ok = (depth_target = make_texture(g, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                          D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear)) != nullptr;
+    for (u32 s = 0; s < 2 && ok; s++) {
+        if (!d.vertices[s])
+            continue;
+        buffers[s] = make_buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                                 D3D12_RESOURCE_STATE_GENERIC_READ, d.vertex_bytes[s]);
+        void* p = nullptr;
+        ok = buffers[s] && SUCCEEDED(buffers[s]->Map(0, nullptr, &p));
+        if (ok) {
+            memcpy(p, d.vertices[s], d.vertex_bytes[s]);
+            buffers[s]->Unmap(0, nullptr);
+        }
+    }
+    if (!ok) {
+        printf("FAIL draw: %s: cannot set up the draw\n", what);
+    } else {
+        u32 rtv_step = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvs[DRAW_MAX_TARGETS];
+        for (u32 i = 0; i < d.targets; i++) {
+            rtvs[i] = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            rtvs[i].ptr += (SIZE_T)i * rtv_step;
+            g.device->CreateRenderTargetView(targets[i], nullptr, rtvs[i]);
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+        if (d.depth)
+            g.device->CreateDepthStencilView(depth_target, nullptr, dsv);
+        g.allocator->Reset();
+        g.list->Reset(g.allocator, pso);
+        g.list->SetDescriptorHeaps(1, &g.heap);
+        g.list->SetGraphicsRootSignature(root);
+        u32 at = 0;
+        if (d.constant_count)
+            g.list->SetGraphicsRoot32BitConstants(at++, d.constant_count, d.constants, 0);
+        g.list->SetGraphicsRootShaderResourceView(at, g.info->GetGPUVirtualAddress());
+        static const f32 k_clear[4] = {DRAW_CLEAR, DRAW_CLEAR, DRAW_CLEAR, DRAW_CLEAR};
+        for (u32 i = 0; i < d.targets; i++)
+            g.list->ClearRenderTargetView(rtvs[i], k_clear, 0, nullptr);
+        if (d.depth)
+            g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        g.list->OMSetRenderTargets(d.targets, d.targets ? rtvs : nullptr, FALSE, d.depth ? &dsv : nullptr);
+        D3D12_VIEWPORT viewport = {0, 0, (f32)size, (f32)size, 0, 1};
+        D3D12_RECT scissor = {0, 0, (LONG)size, (LONG)size};
+        g.list->RSSetViewports(1, &viewport);
+        g.list->RSSetScissorRects(1, &scissor);
+        D3D12_VERTEX_BUFFER_VIEW views[2] = {};
+        for (u32 s = 0; s < 2; s++)
+            if (buffers[s])
+                views[s] = {buffers[s]->GetGPUVirtualAddress(), d.vertex_bytes[s], d.strides[s]};
+        g.list->IASetVertexBuffers(0, 2, views);
+        g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.list->DrawInstanced(d.vertex_count, d.instance_count ? d.instance_count : 1, 0, 0);
+        for (u32 i = 0; i < d.targets; i++) {
+            barrier(g.list, targets[i], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_to_readback(g, targets[i], DXGI_FORMAT_R32G32B32A32_FLOAT, readback, target_bytes * i);
+        }
+        if (d.depth) {
+            barrier(g.list, depth_target, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_to_readback(g, depth_target, DXGI_FORMAT_R32_FLOAT, readback,
+                             target_bytes * DRAW_MAX_TARGETS);
+        }
+        ok = execute_and_wait(g);
+        if (!ok)
+            printf("FAIL draw: %s: the GPU did not finish\n", what);
+        u8* p = nullptr;
+        D3D12_RANGE range = {0, (SIZE_T)(target_bytes * (DRAW_MAX_TARGETS + 1))};
+        if (ok && SUCCEEDED(readback->Map(0, &range, (void**)&p))) {
+            for (u32 i = 0; i < d.targets; i++)
+                for (u32 y = 0; y < size; y++)
+                    memcpy(pixels + (i * size + y) * size * 4, p + target_bytes * i + y * pitch, size * 16);
+            for (u32 y = 0; d.depth && depth && y < size; y++)
+                memcpy(depth + y * size, p + target_bytes * DRAW_MAX_TARGETS + y * pitch, size * 4);
+            D3D12_RANGE none = {0, 0};
+            readback->Unmap(0, &none);
+        } else {
+            ok = false;
+        }
+    }
+    for (u32 i = 0; i < DRAW_MAX_TARGETS; i++)
+        release(targets[i]);
+    release(depth_target);
+    release(buffers[0]);
+    release(buffers[1]);
+    release(rtv_heap);
+    release(dsv_heap);
+    release(readback);
     release(pso);
     release(root);
     return ok;

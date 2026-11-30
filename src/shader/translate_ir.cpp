@@ -128,6 +128,8 @@ IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
 
 IrVal ti_mask_nonzero(IrTranslator& x, u32 reg) {
     Translator& t = x.t;
+    if (!t.exact) // wave_any: any lane of the desktop wave
+        return ti_wave_any(x, x.ne(ti_sgpr(x, reg), x.k(0)));
     if (t.in_lane_op) {
         translator_fail(t, "whole-mask test of s%u by a vector instruction at 0x%x", reg, t.inst_offset);
         return x.kbool(false);
@@ -169,7 +171,8 @@ IrVal ti_register_data(IrTranslator& x, Tag tag, IrVal raw, bool vector) {
 IrVal ti_sgpr_data(IrTranslator& x, u32 reg) {
     Translator& t = x.t;
     reg &= 127;
-    if (!ti_sgpr_is_mask(x, reg))
+    // Without exact lanes (graphics) masks are read as they are held (see sgpr_data).
+    if (!t.exact || !ti_sgpr_is_mask(x, reg))
         return ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false);
     if (!t.in_lane_op)
         return ti_mask_bits(x, ti_sgpr(x, reg));
@@ -276,6 +279,8 @@ IrVal ti_raw_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part) {
 
 IrVal ti_mask_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part) {
     Translator& t = x.t;
+    if (!t.exact)
+        return ti_src_u32(x, in, i, TYPE_32, part);
     const RdnaOperand& o = in.src[i];
     if (is_scalar_register(o)) {
         u32 reg = (o.reg + part) & 127;
@@ -657,8 +662,10 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
         case OP_S_DECPERFLEVEL:
             return true; // scheduling, waits and modes: nothing to do on the desktop
         case OP_S_BARRIER:
-            // GroupMemoryBarrierWithGroupSync: sync the group, fence groupshared memory.
-            x.dx(DXOP_Barrier, IR_VOID, x.k(9));
+            // GroupMemoryBarrierWithGroupSync: sync the group, fence groupshared memory (graphics stages
+            // have no groups to sync).
+            if (t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH)
+                x.dx(DXOP_Barrier, IR_VOID, x.k(9));
             return true;
         case OP_S_SENDMSG:
             // Mesh shaders tell the hardware how many vertices and primitives the group outputs (m0:
@@ -681,13 +688,10 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
             return true;
         return ti_emit_alu(x, in);
     case ENC_VINTRP:
-        translator_fail(t, "interpolation outside a pixel shader");
-        return false;
+        return ti_emit_interpolation(x, in);
     case ENC_VOP3:
-        if (in.op == OP_V_INTERP_P1LL_F16 || in.op == OP_V_INTERP_P1LV_F16 || in.op == OP_V_INTERP_P2_F16) {
-            translator_fail(t, "interpolation outside a pixel shader");
-            return false;
-        }
+        if (in.op == OP_V_INTERP_P1LL_F16 || in.op == OP_V_INTERP_P1LV_F16 || in.op == OP_V_INTERP_P2_F16)
+            return ti_emit_interpolation(x, in);
         return ti_emit_alu(x, in);
     case ENC_EXP:
         return ti_emit_export(x, in);
@@ -764,7 +768,7 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     t.write_all_lanes = t.lane_write[i] != 0;
     t.lane_written = 0;
     x.scc_live = x.scc_live_after[i] != 0;
-    if (whole_wave(t, in))
+    if (!t.exact || whole_wave(t, in))
         ti_emit_instruction(x, in);
     else
         emit_lanes(x, in);
@@ -831,13 +835,17 @@ static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
     return any;
 }
 
+// The program's end as a jump target. Where the outputs are stored there (graphics stages), it is filled
+// once every block that jumps to it is (build).
 static IrBlock exit_block(IrTranslator& x) {
     if (x.exit_block == IR_NO_BLOCK) {
         IrBlock current = ir_current_block(x.m);
         x.exit_block = ir_block(x.m);
-        ir_set_block(x.m, x.exit_block);
-        ir_ret(x.m);
-        ir_set_block(x.m, current);
+        if (!x.store_outputs) {
+            ir_set_block(x.m, x.exit_block);
+            ir_ret(x.m);
+            ir_set_block(x.m, current);
+        }
     }
     return x.exit_block;
 }
@@ -900,7 +908,10 @@ static void emit_jump(IrTranslator& x, u32 b) {
     bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ && taken != other;
     if (!conditional) {
         if (taken < 0) {
-            ir_ret(x.m);
+            if (x.store_outputs)
+                ir_br(x.m, exit_block(x));
+            else
+                ir_ret(x.m);
             return;
         }
         join_conversions(x, taken, true);
@@ -980,6 +991,19 @@ static void emit_prologue(IrTranslator& x) {
     Translator& t = x.t;
     const ShaderInfo& info = *t.info;
     IrModule* m = x.m;
+    if (!t.exact) {
+        // Graphics: each desktop thread runs a console lane (see translate.h).
+        x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+        ti_graphics_prologue(x);
+        write_var(x, x.scc_var, x.kbool(false));
+        for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
+            for (u32 lane = 0; lane < 64; lane++)
+                if (t.spill_lanes[slot] & (1ull << lane))
+                    write_var(x, x.spill_var[slot][lane], x.k(0));
+        if (!x.stub_memory)
+            ti_memory_prologue(x);
+        return;
+    }
     bool mesh = info.stage == SHADER_MESH;
     if (mesh) {
         ti_mesh_start(x);
@@ -1198,6 +1222,8 @@ static bool describe(IrTranslator& x) {
         ti_mesh_finish(x);
         return true;
     }
+    if (!t.exact)
+        return ti_graphics_describe(x, s);
     s.kind = DXIL_SHADER_COMPUTE;
     s.numthreads[0] = t.group_waves * 32;
     s.numthreads[1] = s.numthreads[2] = 1;
@@ -1228,7 +1254,7 @@ static bool build(IrTranslator& x) {
         translator_fail(t, "IR: control flow with %s", why);
         return false;
     }
-    t.uses_lds = program_uses_lds(t);
+    t.uses_lds = t.exact && program_uses_lds(t);
     // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
     if (t.info->stage != SHADER_MESH && program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
         free(rpo);
@@ -1276,8 +1302,15 @@ static bool build(IrTranslator& x) {
             emit_jump(x, b);
     }
     free(rpo);
-    if (t.failed)
+    if (t.failed || (!t.exact && !ti_graphics_finish(x)))
         return false;
+    if (x.store_outputs && x.exit_block != IR_NO_BLOCK) {
+        // Every jump to the end is in: the outputs as they are there.
+        ir_seal(m, x.exit_block);
+        ir_set_block(m, x.exit_block);
+        ti_graphics_exit(x);
+        ir_ret(m);
+    }
     // Blocks whose expected edges didn't all come (jumps on known conditions) are complete now.
     for (IrBlock b = 0; b < ir_block_count(m); b++)
         ir_seal(m, b);
@@ -1298,8 +1331,9 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     // lowered in precise mode, whose folds must keep what the precise instructions would compute.
     ir_set_fast_math(ir, !options.precise);
     // Compute waves are pinned to 32 lanes (describe: wave_size); mesh programs run their code only in
-    // waves of 32 lanes (ti_mesh_start).
-    ir_set_wave_lanes(ir, 32);
+    // waves of 32 lanes (ti_mesh_start); vertex and pixel shader waves have the size the device picks.
+    bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL;
+    ir_set_wave_lanes(ir, any_wave_size ? 0 : 32);
     *recheck = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
     if (!x) {
@@ -1315,10 +1349,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_memory = options.stub_memory;
     x->stub_sink = ~0u;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
-    if (ok && !x->t.exact) {
-        translator_fail(x->t, "IR: only compute and mesh programs are ported");
-        ok = false;
-    }
+    if (ok && !x->t.exact)
+        ok = ti_graphics_prepare(*x);
     if (ok)
         ok = build(*x) && !x->t.failed;
     if (ok) {
@@ -1332,7 +1364,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     if (ok) {
         desc->insts_final = count_insts(ir);
         if (!describe(*x)) {
-            snprintf(out->error, sizeof(out->error), "out of memory");
+            if (!out->error[0])
+                snprintf(out->error, sizeof(out->error), "out of memory");
             ok = false;
         }
     }
@@ -1351,18 +1384,15 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
                          const IrTranslateOptions* options) {
     IrTranslateOptions defaults = {};
     const IrTranslateOptions& o = options ? *options : defaults;
-    bool mesh_root_mismatch = info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info);
-    if ((info.stage != SHADER_COMPUTE && info.stage != SHADER_MESH) || mesh_root_mismatch) {
+    if (info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info)) {
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
         out->hlsl.clear();
-        if (mesh_root_mismatch) // as shader_translate refuses it
-            snprintf(out->error, sizeof(out->error),
-                     "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
-                     mesh_user_end(info));
-        else
-            snprintf(out->error, sizeof(out->error), "IR: only compute and mesh programs are ported");
+        // As shader_translate refuses it.
+        snprintf(out->error, sizeof(out->error),
+                 "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
+                 mesh_user_end(info));
         return false;
     }
     bool recheck = false;

@@ -842,6 +842,7 @@ void test_shader_ir();
 void test_shader_translate_ir();
 void test_dxil_from_ir();
 void test_shader_mesh();
+void test_shader_graphics();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -883,6 +884,7 @@ int main() {
     test_dxil_writer();
     test_dxil_from_ir();
     test_shader_mesh();
+    test_shader_graphics();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }

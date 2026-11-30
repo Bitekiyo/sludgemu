@@ -664,16 +664,7 @@ static bool emit_mtbuf_access(Translator& t, const RdnaInst& in, const char* buf
     return true;
 }
 
-// Vertex element formats: components and bytes per component (0 for packed formats), and which
-// input assembler component each component in memory becomes.
-struct FormatLayout {
-    u8 components;
-    u8 component_bytes;
-    u8 order[4];
-    u8 value_class; // 0 float (also unorm/snorm), 1 uint, 2 sint
-};
-
-static bool vertex_format_layout(u32 format, FormatLayout* out) {
+bool vertex_format_layout(u32 format, FormatLayout* out) {
     static const u8 k_rgba[4] = {0, 1, 2, 3};
     u8 components = 0, bytes = 0;
     switch (format) {

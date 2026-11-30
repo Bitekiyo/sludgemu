@@ -638,6 +638,32 @@ bool dxil_write_container(const DxilShaderDesc& d, const u8* bitcode, u32 bitcod
     return true;
 }
 
+bool dxil_container_part(const u8* c, u32 size, const char* name, const u8** part, u32* part_size) {
+    // "DXBC", digest, version, total size, part count, part offsets; parts are fourcc, size, data.
+    if (size < 32 || memcmp(c, "DXBC", 4) != 0)
+        return false;
+    u32 count;
+    memcpy(&count, c + 28, 4);
+    if (count > (size - 32) / 4)
+        return false;
+    for (u32 i = 0; i < count; i++) {
+        u32 at;
+        memcpy(&at, c + 32 + i * 4, 4);
+        if (at > size - 8)
+            return false;
+        u32 n;
+        memcpy(&n, c + at + 4, 4);
+        if (n > size - at - 8)
+            return false;
+        if (memcmp(c + at, name, 4) == 0) {
+            *part = c + at + 8;
+            *part_size = n;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool dxil_build_shader(DxilModule* m, DxilValue entry, const DxilShaderDesc& desc, DxilHashMode hash,
                        DxilBytes* out, char* error, u32 error_size) {
     DxilBytes bitcode;
