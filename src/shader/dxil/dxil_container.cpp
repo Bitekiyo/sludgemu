@@ -203,6 +203,8 @@ static u8 cols_mask(const DxilSigElement& e) {
 }
 
 static u8 used_mask(const DxilSigElement& e) {
+    if (e.used_mask == DXIL_SIG_USED_NONE)
+        return 0;
     u8 used = e.used_mask ? e.used_mask : (u8)((1u << e.cols) - 1);
     return (u8)(used << e.start_col);
 }
@@ -634,6 +636,32 @@ bool dxil_write_container(const DxilShaderDesc& d, const u8* bitcode, u32 bitcod
     else
         memset(digest, 0x01, 16);
     return true;
+}
+
+bool dxil_container_part(const u8* c, u32 size, const char* name, const u8** part, u32* part_size) {
+    // "DXBC", digest, version, total size, part count, part offsets; parts are fourcc, size, data.
+    if (size < 32 || memcmp(c, "DXBC", 4) != 0)
+        return false;
+    u32 count;
+    memcpy(&count, c + 28, 4);
+    if (count > (size - 32) / 4)
+        return false;
+    for (u32 i = 0; i < count; i++) {
+        u32 at;
+        memcpy(&at, c + 32 + i * 4, 4);
+        if (at > size - 8)
+            return false;
+        u32 n;
+        memcpy(&n, c + at + 4, 4);
+        if (n > size - at - 8)
+            return false;
+        if (memcmp(c + at, name, 4) == 0) {
+            *part = c + at + 8;
+            *part_size = n;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool dxil_build_shader(DxilModule* m, DxilValue entry, const DxilShaderDesc& desc, DxilHashMode hash,
