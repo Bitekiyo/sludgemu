@@ -203,6 +203,8 @@ static u8 cols_mask(const DxilSigElement& e) {
 }
 
 static u8 used_mask(const DxilSigElement& e) {
+    if (e.used_mask == DXIL_SIG_USED_NONE)
+        return 0;
     u8 used = e.used_mask ? e.used_mask : (u8)((1u << e.cols) - 1);
     return (u8)(used << e.start_col);
 }

@@ -391,6 +391,49 @@ bool writes_sgpr(const RdnaInst& in, u32 reg); // whether a destination covers s
 // accesses (t.uses_lds).
 u32 program_lds_bytes(const Translator& t);
 
+// --- vertex and mesh outputs, shared by the front ends (translate_emit.cpp) ----------------------------
+
+// Clip and cull distances, by PA_CL_VS_OUT_CNTL: position exports after pos0 hold, in this order and
+// each only if enabled, the misc vector (point size, edge flag, layer, viewport), distances 0-3 and
+// distances 4-7. A distance clips if its clip bit is set, else culls if its cull bit is, else nothing
+// uses it.
+#define VS_OUT_MISC_VECTOR (1u << 21)
+#define VS_OUT_DISTANCES_0 (1u << 22)
+#define VS_OUT_DISTANCES_4 (1u << 23)
+
+enum PositionSlot : u8 {
+    POSITION_SLOT_NONE,
+    POSITION_SLOT_MISC,
+    POSITION_SLOT_DISTANCES_0,
+    POSITION_SLOT_DISTANCES_4,
+};
+
+// What position export `pos` (1..4) holds.
+PositionSlot position_slot(u32 vs_out_cntl, u32 pos);
+u32 clip_distance_mask(u32 vs_out_cntl);
+u32 cull_distance_mask(u32 vs_out_cntl);
+
+// The desktop arrays of one kind of distance (clip or cull). The eight hardware distances are shared by
+// both kinds, so cull distances that follow clip distances (the usual order) don't start at 0: each array
+// starts at its kind's first enabled distance, else it would begin with a hole per distance of the other
+// kind, and legal mixes would pass the desktop's limit of eight in total. Holes between enabled distances
+// of one kind keep their place (written as 0).
+struct DistanceArray {
+    u32 mask;  // the hardware distances of this kind
+    u32 first; // the hardware distance at component 0
+    u32 count; // components declared: through the highest enabled distance
+};
+
+DistanceArray distance_array(u32 mask);
+
+// Desktop mesh groups have 28 KiB of group shared memory.
+#define DESKTOP_MAX_MESH_LDS_BYTES 28672
+
+// What a translated mesh program needs that only emission finds out (exports, the input registers it
+// reads, its group shared memory), from t.position_exported, t.mesh_primitive_exported, t.vgpr_used and
+// t.uses_lds; fails translation where it falls short.
+bool check_mesh_program(Translator& t);
+
 bool emit_alu(Translator& t, const RdnaInst& in);    // translate_alu.cpp
 bool emit_memory(Translator& t, const RdnaInst& in); // translate_memory.cpp
 
