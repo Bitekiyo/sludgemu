@@ -24,7 +24,7 @@
 struct Warmup {
     BookPipeline* entries; // in the order handed out (list order)
     u32 count;
-    u32 finished, made, bad, skipped;
+    u32 finished, made, bad, skipped, later;
     LARGE_INTEGER start, frequency;
     // The progress window.
     HWND window;
@@ -130,6 +130,12 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
         entry.flags = 0;
         entry.driver_ms = ms;
         pipeline_book_note(entry, nullptr, 0);
+    } else if (status == WARM_LATER) {
+        // The helper's device was lost or out of memory: nothing known about the pipeline, tried again
+        // next run (a new helper goes on with the rest).
+        if (w->later++ == 0)
+            LOG_W("gpu", "pipeline warm-up: a helper process lost its device or ran out of memory; its "
+                         "pipeline is tried again next run");
     } else if (status == WARM_NO_PROGRAM) {
         // Not in the shader cache (deleted, or never stored): the title translates it again, and later
         // runs try again.
@@ -263,9 +269,9 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     DeleteFileW(list_path);
     free(w.entries);
     LOG_I("gpu",
-          "pipeline warm-up: %u made, %u failed, %u skipped (program not in the shader cache), %u left; "
-          "%.1f s",
-          w.made, w.bad, w.skipped, count - w.finished, (f64)elapsed_ms(&w) / 1000.0);
+          "pipeline warm-up: %u made, %u failed, %u skipped (program not in the shader cache), %u for "
+          "next run (device lost or out of memory), %u left; %.1f s",
+          w.made, w.bad, w.skipped, w.later, count - w.finished, (f64)elapsed_ms(&w) / 1000.0);
     if (w.closed) {
         LOG_I("gpu", "pipeline warm-up: window closed; quitting");
         log_shutdown();

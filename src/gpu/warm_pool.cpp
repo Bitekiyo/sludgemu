@@ -204,12 +204,12 @@ static bool start_helper(Pool* pool, Helper* h) {
     if (ok) {
         STARTUPINFOEXW si = {};
         si.StartupInfo.cb = sizeof(si);
+        // No standard handles at all (not ours either): the pipe goes by its value on the command line.
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        // No error handle: the log writes there, which would garble the replies.
-        si.StartupInfo.hStdInput = si.StartupInfo.hStdOutput = theirs;
         si.lpAttributeList = attributes;
         wchar_t command[2 * MAX_PATH + 64];
-        _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\"", d.exe, d.list);
+        _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu", d.exe, d.list,
+                   (unsigned long long)(uintptr_t)theirs);
         command[ARRAY_COUNT(command) - 1] = 0;
         // Suspended until it is in the job: a helper must never outlive us.
         ok = CreateProcessW(d.exe, command, nullptr, nullptr, TRUE,
@@ -313,7 +313,7 @@ static void on_reply(Pool* pool, Helper* h) {
         h->ready = true;
         pool->any_ready = true;
     } else {
-        if (r.entry != h->current || r.status > WARM_FAILED) {
+        if (r.entry != h->current || r.status > WARM_LATER) {
             LOG_W_ONCE("gpu", "pipeline warm-up: a helper process replied out of turn; stopped");
             TerminateProcess(h->process, 1);
             helper_gone(pool, h);
@@ -489,6 +489,12 @@ static bool read_list(const wchar_t* path, HelperList* list) {
     return true;
 }
 
+// A refusal that says nothing about the pipeline: the device is gone (a reset), or memory ran out (other
+// helpers, the title's process). Neither the pipeline nor its root signature is to blame.
+static bool no_verdict(ID3D12Device* device, HRESULT hr) {
+    return hr == E_OUTOFMEMORY || FAILED(device->GetDeviceRemovedReason());
+}
+
 // Makes the list's entry `i`: the outcome, and the driver's time over the pipeline in `*ms`.
 static WarmStatus make(ID3D12Device* device, const HelperList& list, u32 i, u32* ms) {
     *ms = 0;
@@ -501,7 +507,10 @@ static WarmStatus make(ID3D12Device* device, const HelperList& list, u32 i, u32*
         return WARM_NO_PROGRAM;
     ID3D12RootSignature* rs = nullptr;
     WarmStatus status = WARM_BAD_SIGNATURE;
-    if (SUCCEEDED(device->CreateRootSignature(0, signature, fixed[3], IID_PPV_ARGS(&rs)))) {
+    HRESULT made = device->CreateRootSignature(0, signature, fixed[3], IID_PPV_ARGS(&rs));
+    if (FAILED(made) && no_verdict(device, made))
+        status = WARM_LATER;
+    if (SUCCEEDED(made)) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
         d.pRootSignature = rs;
         d.CS = {binary.dxil, binary.dxil_size};
@@ -512,7 +521,7 @@ static WarmStatus make(ID3D12Device* device, const HelperList& list, u32 i, u32*
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
         *ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
-        status = SUCCEEDED(hr) ? WARM_MADE : WARM_FAILED;
+        status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
         if (pso)
             pso->Release();
         rs->Release();
@@ -521,12 +530,13 @@ static WarmStatus make(ID3D12Device* device, const HelperList& list, u32 i, u32*
     return status;
 }
 
-int warm_helper_main(const wchar_t* list_path, ID3D12Device* device) {
+int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device* device) {
     // A crash in the driver ends this helper quietly; the parent reports the pipeline it was on.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!in || in == INVALID_HANDLE_VALUE || !out || out == INVALID_HANDLE_VALUE)
+    wchar_t* end = nullptr;
+    HANDLE in = (HANDLE)(uintptr_t)wcstoull(pipe, &end, 10);
+    HANDLE out = in;
+    if (!in || *end || GetFileType(in) != FILE_TYPE_PIPE)
         return 2; // not started by a parent
     HelperList list;
     u32 hello = HELLO_READY;
@@ -554,6 +564,8 @@ int warm_helper_main(const wchar_t* list_path, ID3D12Device* device) {
         WarmStatus status = make(device, list, entry, &ms);
         if (!send(out, entry, status, ms))
             return 5;
+        if (status == WARM_LATER)
+            return 6; // a lost device stays lost: a new helper makes the rest
     }
     return 0; // the parent closed the pipe: the batch is done
 }
