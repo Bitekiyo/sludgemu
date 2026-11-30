@@ -66,3 +66,31 @@ bool make_mesh_pipeline(Gpu& g, const DxilBytes& ms, const DxilBytes& ps);
 // reads it back (MESH_TARGET_SIZE^2 * 4 floats, row-major).
 #define MESH_TARGET_SIZE 8
 bool run_mesh(Gpu& g, const char* what, const DxilBytes& ms, const DxilBytes& ps, f32* pixels);
+
+// A draw for the graphics translation tests: triangles from up to two vertex buffers through an input
+// layout, with the root signature the emulator gives translated programs (user data as root constants at
+// b0 space100, the descriptor shadow at t0 space101 over `info`, directly indexed heaps), into
+// R32G32B32A32_FLOAT render targets DRAW_TARGET_SIZE square cleared to DRAW_CLEAR and an optional
+// D32_FLOAT depth target (cleared to 1, every fragment passes and writes).
+#define DRAW_TARGET_SIZE 8
+#define DRAW_MAX_TARGETS 4
+#define DRAW_CLEAR       (-7.0f)
+struct DrawSetup {
+    const D3D12_INPUT_ELEMENT_DESC* elements;
+    u32 element_count;
+    const void* vertices[2]; // per vertex buffer slot (null: none)
+    u32 vertex_bytes[2];
+    u32 strides[2];
+    u32 vertex_count;
+    u32 instance_count;
+    const u32* constants; // user data: root constants at b0 space100 (a multiple of 4, at most 16)
+    u32 constant_count;
+    u32 targets; // render targets, 0..DRAW_MAX_TARGETS
+    bool depth;
+    D3D12_SHADER_BYTECODE gs; // an optional geometry shader
+};
+// Creates the pipeline (false, printed, if the runtime refuses it), draws and reads back every target
+// (`pixels`: DRAW_TARGET_SIZE^2 * 4 floats per target, row-major, targets one after another) and the depth
+// (`depth`: DRAW_TARGET_SIZE^2 floats; may be null without a depth target).
+bool run_draw(Gpu& g, const char* what, const DrawSetup& d, D3D12_SHADER_BYTECODE vs,
+              D3D12_SHADER_BYTECODE ps, f32* pixels, f32* depth);
