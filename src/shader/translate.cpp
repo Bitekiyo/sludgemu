@@ -950,7 +950,8 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
             }
         }
         transfer(t, s, in, inst_idx);
-        bvh_results(s, in, bvh, kept);
+        if (writes_destination(in))
+            bvh_results(s, in, bvh, kept);
     }
     if (fold)
         set_constant(s, in.dst[0], 0, folded);
