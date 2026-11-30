@@ -457,11 +457,33 @@ static s32 pc_pool_of(Translator& t, const RdnaInst& in, bool* dynamic) {
     const TagState& s = t.tags;
     if (in.enc == ENC_SMEM) {
         u32 base = in.src[0].reg;
+        bool load = in.op >= OP_S_LOAD_DWORD && in.op <= OP_S_LOAD_DWORDX16;
+        if (load && tag_kind(s.sgpr[base & 127]) == TAG_PC &&
+            tag_kind(s.sgpr[(base + 1) & 127]) != TAG_ROOT_HI) {
+            *dynamic = true;
+            return register_code_pool(t);
+        }
         if (in.op < OP_S_BUFFER_LOAD_DWORD || in.op > OP_S_BUFFER_LOAD_DWORDX16 ||
             tag_kind(s.sgpr[(base + 1) & 127]) == TAG_ROOT_HI || tag_kind(s.sgpr[base & 127]) != TAG_PC)
             return -1;
         *dynamic = is_scalar_register(in.src[1]);
-        return register_pc_pool(t, base);
+        s32 pool = register_pc_pool(t, base);
+        if (pool < 0 && reads_code_pool(t, base)) {
+            *dynamic = true;
+            pool = register_code_pool(t);
+        }
+        return pool;
+    }
+    if (in.enc == ENC_GLOBAL) {
+        bool vector = in.src[2].kind != OPND_SGPR;
+        u32 reg = vector ? in.src[0].reg : in.src[2].reg;
+        Tag lo = vector ? s.vgpr[reg & 255] : s.sgpr[reg & 127];
+        Tag hi = vector ? s.vgpr[(reg + 1) & 255] : s.sgpr[(reg + 1) & 127];
+        if (in.op < OP_GLOBAL_LOAD_DWORD || in.op > OP_GLOBAL_LOAD_DWORDX3 || tag_kind(lo) != TAG_PC ||
+            tag_kind(hi) == TAG_ROOT_HI)
+            return -1;
+        *dynamic = true;
+        return register_code_pool(t);
     }
     if (in.enc != ENC_MUBUF && in.enc != ENC_MTBUF)
         return -1;
@@ -471,7 +493,12 @@ static s32 pc_pool_of(Translator& t, const RdnaInst& in, bool* dynamic) {
         tag_kind(s.sgpr[(rsrc + 1) & 127]) == TAG_ROOT_HI || tag_kind(s.sgpr[rsrc & 127]) != TAG_PC)
         return -1;
     *dynamic = in.mem.idxen || in.mem.offen || is_scalar_register(in.src[2]);
-    return register_pc_pool(t, rsrc);
+    s32 pool = register_pc_pool(t, rsrc);
+    if (pool < 0 && reads_code_pool(t, rsrc)) {
+        *dynamic = true;
+        pool = register_code_pool(t);
+    }
+    return pool;
 }
 
 void ti_memory_prologue(IrTranslator& x) {
@@ -493,9 +520,10 @@ void ti_memory_prologue(IrTranslator& x) {
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
             const RdnaInst& in = p.insts[i];
             bool dynamic = false;
-            s32 pool = in.enc == ENC_SMEM || in.enc == ENC_MUBUF || in.enc == ENC_MTBUF
-                           ? pc_pool_of(t, in, &dynamic)
-                           : -1;
+            s32 pool =
+                in.enc == ENC_SMEM || in.enc == ENC_MUBUF || in.enc == ENC_MTBUF || in.enc == ENC_GLOBAL
+                    ? pc_pool_of(t, in, &dynamic)
+                    : -1;
             if (pool >= 0 && dynamic)
                 dynamic_pool[pool] = true;
             tags_transfer(t, t.tags, in, i);
@@ -544,6 +572,22 @@ static bool pc_values(IrTranslator& x, const RdnaInst& in, s32 pool, IrVal index
             memcpy(&v, t.code + off, 4);
         out[i] = x.k(v);
     }
+    return true;
+}
+
+// Code pool reads through a descriptor whose base is known only at run time (see register_code_pool):
+// the `dwords` values at byte offset `offset` into the buffer, those at or past its size (its records,
+// times its stride if it has one) 0.
+static bool code_pool_values(IrTranslator& x, const RdnaInst& in, s32 pool, u32 rsrc, IrVal offset,
+                             u32 dwords, IrVal* out) {
+    Translator& t = x.t;
+    IrVal index = x.lshri(x.sub(x.add(ti_sgpr(x, rsrc), offset), x.k(t.pc_pools[pool].base_off)), 2);
+    IrVal stride = x.umax(x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu)), x.k(1));
+    IrVal size = x.mul(ti_sgpr_data(x, rsrc + 2), stride);
+    if (!pc_values(x, in, pool, index, dwords, out))
+        return false;
+    for (u32 i = 0; i < dwords; i++)
+        out[i] = x.sel(x.icmp(IR_ICMP_ULT, x.add(offset, x.k(4 * i)), size), out[i], x.k(0));
     return true;
 }
 
@@ -626,6 +670,28 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
                 ti_write_sgpr(x, in.dst[0], i, values[i]);
             return true;
         }
+        pool = reads_code_pool(t, base) ? register_code_pool(t) : -1;
+        if (pool >= 0) {
+            IrVal values[16];
+            IrVal offset = x.add(x.k((u32)in.mem.offset), soffset(x, in, 1));
+            if (!code_pool_values(x, in, pool, base, offset, dwords, values))
+                return false;
+            for (u32 i = 0; i < dwords; i++)
+                ti_write_sgpr(x, in.dst[0], i, values[i]);
+            return true;
+        }
+    }
+    // Constant data in the code at a code address plus an offset.
+    s32 code_pool = !buffer && tag_kind(lo) == TAG_PC ? register_code_pool(t) : -1;
+    if (code_pool >= 0) {
+        IrVal a = x.add(ti_sgpr(x, base), x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)));
+        IrVal index = x.lshri(x.sub(a, x.k(t.pc_pools[code_pool].base_off)), 2);
+        IrVal values[16];
+        if (!pc_values(x, in, code_pool, index, dwords, values))
+            return false;
+        for (u32 i = 0; i < dwords; i++)
+            ti_write_sgpr(x, in.dst[0], i, values[i]);
+        return true;
     }
     // Nothing else holds the address: an acceleration structure's memory, if computed from its descriptor.
     if (!buffer && bvh_address(t, lo, hi)) {
@@ -984,6 +1050,17 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal stride = x.band(x.lshri(ti_sgpr(x, rsrc + 1), 16), x.k(0x3FFFu));
             IrVal values[4];
             if (!pc_values(x, in, pool, x.lshri(x.add(x.mul(index, stride), offset), 2), dwords, values))
+                return false;
+            for (u32 i = 0; i < dwords; i++)
+                ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+            return true;
+        }
+        pool = reads_code_pool(t, rsrc) ? register_code_pool(t) : -1;
+        if (pool >= 0) {
+            IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
+            IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
+            IrVal values[4];
+            if (!code_pool_values(x, in, pool, rsrc, x.add(x.mul(index, stride), offset), dwords, values))
                 return false;
             for (u32 i = 0; i < dwords; i++)
                 ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
@@ -1962,6 +2039,28 @@ static bool emit_bvh_global(IrTranslator& x, const RdnaInst& in) {
     return true;
 }
 
+// A global load at a code address plus a per-lane offset: constant data in the code, from the code pool
+// (see emit_code_global in translate_memory.cpp).
+static bool emit_code_global(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    s32 pool = in.op >= OP_GLOBAL_LOAD_DWORD && in.op <= OP_GLOBAL_LOAD_DWORDX3 ? register_code_pool(t) : -1;
+    if (pool < 0) {
+        translator_fail(t, "%s at 0x%x from a code address", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    const RdnaOperand& saddr = in.src[2];
+    IrVal address = ti_vgpr_data(x, in.src[0].reg);
+    if (saddr.kind == OPND_SGPR)
+        address = x.add(ti_sgpr(x, saddr.reg), address);
+    IrVal index = x.lshri(x.sub(x.add(address, x.k((u32)in.mem.offset)), x.k(t.pc_pools[pool].base_off)), 2);
+    IrVal values[4];
+    if (!pc_values(x, in, pool, index, in.dst[0].count, values))
+        return false;
+    for (u32 i = 0; i < in.dst[0].count; i++)
+        ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+    return true;
+}
+
 static bool emit_global(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     const RdnaOperand& saddr = in.src[2];
@@ -1996,6 +2095,8 @@ static bool emit_global(IrTranslator& x, const RdnaInst& in) {
         Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
         if (bvh_address(t, lo, hi))
             return emit_bvh_global(x, in);
+                if (tag_kind(lo) == TAG_PC)
+            return emit_code_global(x, in);
         char why[96];
         if (saddr.kind == OPND_SGPR)
             describe_tag_loss(t, false, saddr.reg, why, sizeof(why));
