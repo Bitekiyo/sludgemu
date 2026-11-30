@@ -588,18 +588,16 @@ static IrVal directory_entry(IrTranslator& x, IrVal lo, IrVal hi) {
     return ti_directory_dword(x, at);
 }
 
-// Where `cond` holds: notes the page of (lo, hi) in the miss record (the first pages, then the latest).
+// Where `cond` holds: notes the page of (lo, hi) in the miss record, in its slot if that is empty.
 static void directory_miss(IrTranslator& x, IrVal cond, IrVal lo, IrVal hi) {
     ti_begin_guard(x, cond);
     IrVal handle = ti_directory_misses(x);
     IrVal undef = ir_undef(x.m, IR_I32);
-    IrVal c[3] = {x.k(0), undef, undef};
-    IrVal n = atomic_op(x, handle, DX_ATOMIC_ADD, c, x.k(1));
     IrVal page = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
                        x.bor(x.shli(hi, 16), x.lshri(lo, 16)), x.k(0xFFFFFFFFu));
-    IrVal at = x.add(x.k(4), x.shli(x.umin(n, x.k(SHADER_DIRECTORY_MISS_PAGES)), 2));
-    IrVal values[4] = {page, undef, undef, undef};
-    ti_raw_store(x, handle, at, values, 1);
+    IrVal slot = x.lshri(x.mul(page, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
+    IrVal args[6] = {handle, x.shli(slot, 2), undef, undef, x.k(0), page};
+    ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, args, 6);
     ti_end_guard(x);
 }
 

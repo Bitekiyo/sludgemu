@@ -1311,12 +1311,11 @@ static void write_declarations(Translator& t, Text& h) {
               SHADER_DIRECTORY_GRANULES / 2, SHADER_DIRECTORY_GRANULES, SHADER_DIRECTORY_GRANULES_OFFSET,
               SHADER_DIRECTORY_BLOCKS_OFFSET, SHADER_DIRECTORY_BLOCK_BYTES);
         h.put("void directory_miss(uint lo, uint hi) {\n"
-              "    uint n;\n"
-              "    g_directory_misses.InterlockedAdd(0, 1u, n);\n"
-              "    g_directory_misses.Store(4u + 4u * min(n, %uu), hi < %uu ? (hi << 16) | (lo >> 16) : "
-              "0xffffffffu);\n"
+              "    uint page = hi < %uu ? (hi << 16) | (lo >> 16) : 0xffffffffu;\n"
+              "    uint old;\n"
+              "    g_directory_misses.InterlockedCompareExchange(((page * 0x%xu) >> %uu) * 4u, 0u, page, old);\n"
               "}\n",
-              SHADER_DIRECTORY_MISS_PAGES, SHADER_DIRECTORY_GRANULES / 2);
+              SHADER_DIRECTORY_GRANULES / 2, SHADER_DIRECTORY_MISS_HASH, 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
         h.put("uint directory_read(uint e, uint a) {\n"
               "    ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(g_directory.Load(0) "
               "+ (e "

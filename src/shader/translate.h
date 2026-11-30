@@ -226,8 +226,11 @@ enum ShadowViewKind : u32 {
 // - from SHADER_DIRECTORY_BLOCKS_OFFSET, blocks of an entry per page of a granule; block 0 is all zeros.
 // An entry is (view << 16) | the page's index in the view, 0 where nothing is known of the page. Translated
 // code reads a page through view 0 (as zeros) and notes it in the miss record, a raw buffer at register u0
-// of this space: dword 0 counts them, the SHADER_DIRECTORY_MISS_PAGES dwords after hold the first pages read
-// (title address >> 16) and the one after those the latest.
+// of this space: SHADER_DIRECTORY_MISS_SLOTS dwords, 0 where empty, which the host reads and clears now and
+// then. Page P (title address >> 16, or 0xffffffff past the granules) goes into slot
+// (P * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_DIRECTORY_MISS_SLOT_BITS) if that slot is empty (a
+// compare-exchange): every lane reading a page notes it in the same slot, so a page is noted once however
+// many lanes miss it, and pages that collide with one noted first wait for the next clear.
 #define SHADER_DIRECTORY_SPACE           104
 #define SHADER_DIRECTORY_PAGE_SHIFT      16
 #define SHADER_DIRECTORY_GRANULE_SHIFT   31
@@ -236,8 +239,10 @@ enum ShadowViewKind : u32 {
 #define SHADER_DIRECTORY_BLOCKS_OFFSET   4096
 #define SHADER_DIRECTORY_BLOCK_BYTES                                                                         \
     ((1u << (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT)) * 4u)
-#define SHADER_DIRECTORY_MISS_PAGES 14
-#define SHADER_DIRECTORY_MISS_BYTES ((SHADER_DIRECTORY_MISS_PAGES + 2) * 4)
+#define SHADER_DIRECTORY_MISS_SLOT_BITS 6
+#define SHADER_DIRECTORY_MISS_SLOTS     (1u << SHADER_DIRECTORY_MISS_SLOT_BITS)
+#define SHADER_DIRECTORY_MISS_HASH      0x9E3779B1u
+#define SHADER_DIRECTORY_MISS_BYTES     (SHADER_DIRECTORY_MISS_SLOTS * 4u)
 
 // The translation's result: HLSL source plus what the pipeline needs to know about it.
 struct TranslatedShader {
