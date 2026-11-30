@@ -42,6 +42,7 @@ struct GepCacheEntry {
 struct DxilLowering {
     DxilModule* module;
     bool precise;
+    DxilMd precise_node;        // !{i32 1} of this program's dx.precise attachments, made on first use
     bool mesh_or_amplification; // the program's stage: derivatives there need a flag
     // Per program, kept for the next one.
     DxilArray<DxilValue> values; // IrVal -> DxilValue; DXIL_NO_VALUE until written
@@ -603,6 +604,15 @@ static void lower_block(DxilLowering* l, const IrModule* ir, IrBlock b) {
                 args[k] = operand(l, a[k]);
             if (fn != DXIL_NO_VALUE)
                 r = dxil_call(m, fn, args, in.arg_count);
+            // Precise: float operations get dx.precise, as DXC marks them with -Gis (without it the
+            // driver may treat them as fast math, as it may the binops without flags).
+            if (l->precise && r != DXIL_NO_VALUE && is_float_type(in.type)) {
+                if (l->precise_node == DXIL_MD_NULL) {
+                    DxilMd one = dxil_md_i32(m, 1);
+                    l->precise_node = dxil_md_node(m, &one, 1);
+                }
+                dxil_md_attach(m, r, "dx.precise", l->precise_node);
+            }
             break;
         }
         case IR_OP_LOAD:
@@ -710,6 +720,7 @@ static void begin_program(DxilLowering* l) {
     for (u32 t = 0; t < IR_TYPE_COUNT; t++)
         l->types[t] = DXIL_NO_TYPE;
     l->flags = 0;
+    l->precise_node = DXIL_MD_NULL;
     l->error[0] = 0;
     memset(l->gep_cache, 0xFF, sizeof l->gep_cache); // array ~0u: empty (values and blocks are per program)
     memset(&l->stats, 0, sizeof l->stats);

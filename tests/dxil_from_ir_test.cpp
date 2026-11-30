@@ -6,6 +6,7 @@
 //   - a root constant buffer, a loop with phis, a switch, selects, groupshared atomics and barriers,
 //     wave ops under [WaveSize(32)], local arrays, i64 and float casts;
 //   - a heap texture sampled with a static sampler, plus a root SRV;
+//   - float math lowered in precise mode (binops without fast-math flags, dx.precise on dx.op calls);
 //   - a mesh shader with a pixel shader, drawn and read back;
 //   - a program of several thousand instructions, for the lowering time.
 //   - one small program per op that implies a shader flag (msad, residency checks, advanced texture
@@ -13,6 +14,7 @@
 // Also: deterministic output, refusal of unoptimized modules and of ops the writer cannot declare.
 // GPU parts are skipped without a shader model 6.6 device; validation without dxil.dll.
 
+#include <math.h>
 #include <string.h>
 
 #include "dxil_test_gpu.h"
@@ -329,6 +331,27 @@ static bool build_flow(DxilBytes out[2]) {
     bool ok = lower("flow", d, out);
     if (ok)
         CHECK(dxil_lowering_stats(g_lowering).implied_flags == (DXIL_FLAG_WAVE_OPS | DXIL_FLAG_INT64));
+    return ok;
+}
+
+// Precise mode: out[tid] = fptosi(Round_ne(FMax(float(tid) * 0.5 - 8.0, -2.5))) + 100, the float binops
+// without fast-math flags and the dx.op calls marked dx.precise (which the validator checks).
+static bool build_precise(DxilBytes out[2]) {
+    begin();
+    DxilResource uav = raw_uav_u0();
+    IrVal h = binding_handle(uav);
+    IrVal tid = thread_id_x();
+    IrVal x =
+        ir_binop(g_ir, IR_FADD, ir_binop(g_ir, IR_FMUL, ir_cast(g_ir, IR_SITOFP, IR_F32, tid), f32c(0.5f)),
+                 f32c(-8.0f));
+    IrVal max_args[2] = {x, f32c(-2.5f)};
+    IrVal m = op(DXOP_FMax, IR_F32, max_args, 2);
+    IrVal r = op(DXOP_Round_ne, IR_F32, &m, 1);
+    store_dword(h, binop(IR_SHL, tid, c32(2)), binop(IR_ADD, ir_cast(g_ir, IR_FPTOSI, IR_I32, r), c32(100)));
+    ir_ret(g_ir);
+    dxil_lowering_set_precise(g_lowering, true);
+    bool ok = lower("precise", compute_desc(DXIL_FLAG_RAW_STRUCTURED_BUFFERS, &uav, 1), out);
+    dxil_lowering_set_precise(g_lowering, false);
     return ok;
 }
 
@@ -889,6 +912,12 @@ static u32 sample_expected(u32 tid) {
     return INFO_VALUE(tid);
 }
 
+static u32 precise_expected(u32 tid) {
+    f32 m = (f32)tid * 0.5f - 8.0f;
+    m = m > -2.5f ? m : -2.5f;
+    return (u32)((s32)rintf(m) + 100); // the C runtime rounds to nearest even
+}
+
 void test_dxil_from_ir() {
     g_ir = ir_create();
     g_lowering = dxil_lowering_create();
@@ -899,13 +928,14 @@ void test_dxil_from_ir() {
         S_STORE_DOUBLES,
         S_FLOW,
         S_SAMPLE,
+        S_PRECISE,
         S_MS,
         S_PS,
         S_COUNT
     };
-    static const char* const k_names[S_COUNT] = {
-        "ir_store_root", "ir_store_heap", "ir_store16", "ir_store_doubles",
-        "ir_flow",       "ir_sample",     "ir_ms",      "ir_ps"};
+    static const char* const k_names[S_COUNT] = {"ir_store_root",    "ir_store_heap", "ir_store16",
+                                                 "ir_store_doubles", "ir_flow",       "ir_sample",
+                                                 "ir_precise",       "ir_ms",         "ir_ps"};
     DxilBytes code[S_COUNT][2];
     bool built[S_COUNT];
     built[S_STORE_ROOT] = build_store(false, code[S_STORE_ROOT]);
@@ -914,6 +944,7 @@ void test_dxil_from_ir() {
     built[S_STORE_DOUBLES] = build_store_doubles(code[S_STORE_DOUBLES]);
     built[S_FLOW] = build_flow(code[S_FLOW]);
     built[S_SAMPLE] = build_sample(code[S_SAMPLE]);
+    built[S_PRECISE] = build_precise(code[S_PRECISE]);
     built[S_MS] = build_ms(code[S_MS]);
     built[S_PS] = build_ps(code[S_PS]);
     for (u32 s = 0; s < S_COUNT; s++)
@@ -963,6 +994,7 @@ void test_dxil_from_ir() {
             {S_STORE_DOUBLES, BIND_ROOT_UAV, store_expected, NEED_DOUBLES},
             {S_FLOW, BIND_ROOT_UAV_AND_CONSTANTS, flow_expected, NEED_WAVE32},
             {S_SAMPLE, BIND_SAMPLE, sample_expected, NEED_NOTHING},
+            {S_PRECISE, BIND_ROOT_UAV, precise_expected, NEED_NOTHING},
         };
         u32 constants[8] = {FLOW_X, FLOW_Y};
         for (u32 r = 0; r < ARRAY_COUNT(k_runs); r++) {
