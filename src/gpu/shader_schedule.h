@@ -58,6 +58,32 @@ struct ShaderJob {
 // dispatches wait until they are built (programs are far smaller than this).
 #define SHADER_GRAPHICS_COST_CLASS (1ull << 23)
 
+// --- slow jobs ---
+//
+// Background jobs known to hold a worker for a second or more: desktop pipelines the driver took that
+// long over before (gpu/pipeline_book.h; the driver's own cache makes most of them quick in later runs,
+// but not after it is cleared or the driver updated). The few dozen largest, queued together, would hold
+// every worker for minutes while the jobs behind them, most of which take milliseconds, wait (dispatches
+// wait for those). So they take at most a quarter of the threads at once (at least one); one something
+// waits for is urgent, as any other job. They are marked by SHADER_COST_SLOW in the cost they are
+// queued at, and wait in a queue of their own.
+#define SHADER_SLOW_JOB_MS 1000
+#define SHADER_COST_SLOW   (1ull << 63)
+
+// Slow jobs running at once at most, of `threads` (workers and burst workers).
+u32 shader_slow_slots(u32 threads);
+
+enum ShaderLane : u32 {
+    LANE_NONE,   // no background job may start
+    LANE_NORMAL, // the cheapest job of the normal queue
+    LANE_SLOW,   // the cheapest slow job
+};
+
+// The queue the next background job comes from, by the cost of each one's cheapest job
+// (shader_job_heap_top_cost, ~0 when empty): the cheaper, the slow one only while `slow_running` is
+// below `slow_slots`. Equal costs go to the normal queue: its jobs end sooner.
+ShaderLane shader_background_lane(u64 normal_top, u64 slow_top, u32 slow_running, u32 slow_slots);
+
 // Background jobs in order of cost, cheapest first; equal costs in the order queued.
 struct ShaderJobHeap {
     struct Entry {
