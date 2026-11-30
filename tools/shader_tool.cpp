@@ -11,15 +11,16 @@
 //                                                    <key>_vs/ps/cs/ms.hlsl; -v lists every failure
 //   shader_tool pipelines <dir>                      what the graphics packets of a dump say: stages,
 //                                                    user SGPRs, clip and cull distances, mesh shapes
-//   shader_tool ir-all <dir> [-v] [-o <csv>]         the IR front end over a runtime dump's compute
-//                                                    programs: coverage, failures (both front ends'),
+//   shader_tool ir-all <dir> [-v] [-o <csv>] [--stage cs|ms]   the IR front end over a runtime dump's
+//                                                    compute and mesh programs (--stage: only one kind):
+//                                                    coverage, failures (both front ends'),
 //                                                    disagreements with the HLSL front end, ir_verify,
 //                                                    timing, instruction and wave operation counts
 //                                                    (-o: a CSV row per program)
 //   shader_tool ir-dump <dir> <key> [--stub-memory]  one program's IR as text
 //   shader_tool dxil-all <dir> [out] [--dxc] [--pso]  the direct DXIL path over a runtime dump's compute
-//                                                    programs: dxil.dll validation, timing and sizes,
-//                                                    against HLSL + DXC and in the driver (see
+//                                                    and mesh programs: dxil.dll validation, timing and
+//                                                    sizes, against HLSL + DXC and in the driver (see
 //                                                    shader_tool_dxil.cpp)
 //   shader_tool ir-gpu <dir> [-v]                    the compute programs of a runtime dump through the
 //                                                    IR front end, the DXIL lowering, dxil.dll validation
@@ -675,12 +676,13 @@ static void print_ir_run(IrRunStats& s, u32 programs) {
     }
 }
 
-// The IR front end over the compute programs of a runtime dump: coverage (and why the others fail) against
+// The IR front end over the compute and mesh programs (those of `stages`, a bit per ShaderStage) of a
+// runtime dump: coverage (and why the others fail) against
 // the HLSL front end, and where the two disagree; whether ir_verify accepts the modules, how long
 // translation takes, how many instructions ir_optimize leaves and how many of them are wave operations;
 // then again with memory instructions stubbed out (IrTranslateOptions), which shows what everything but
 // memory covers. A row per program goes to `csv_path` if given.
-static int ir_all(const char* dir, const char* csv_path, bool verbose) {
+static int ir_all(const char* dir, const char* csv_path, bool verbose, u32 stages) {
     static IrRunStats real, stubbed;
     static FailureCount hlsl_failures[512];
     u32 hlsl_kinds = 0;
@@ -701,7 +703,7 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
     IrShaderDesc desc;
     IrTranslateOptions stub = {};
     stub.stub_memory = true;
-    u32 programs = 0, hlsl_ok = 0;
+    u32 programs = 0, meshes = 0, hlsl_ok = 0;
     // The IR translates what the HLSL refuses: a refusal the IR doesn't mirror.
     u32 ir_only = 0;
     f64 hlsl_time = 0;
@@ -713,11 +715,12 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         u32 size = 0;
         if (!load_dump(dir, key, &info, &code, &size))
             continue;
-        if (info.stage != SHADER_COMPUTE) {
+        if ((info.stage != SHADER_COMPUTE && info.stage != SHADER_MESH) || !(stages & (1u << info.stage))) {
             free(code);
             continue;
         }
         programs++;
+        meshes += info.stage == SHADER_MESH;
         f64 t0 = seconds_now();
         bool h = shader_translate(code, size, info, g_target, &out);
         f64 hlsl_elapsed = seconds_now() - t0;
@@ -757,8 +760,8 @@ static int ir_all(const char* dir, const char* csv_path, bool verbose) {
         fclose(csv);
     out.hlsl.release();
     ir_destroy(ir);
-    printf("%u compute programs: HLSL front end translates %u (%.2f ms per program)\n", programs, hlsl_ok,
-           programs ? hlsl_time * 1e3 / programs : 0.0);
+    printf("%u programs (%u compute, %u mesh): HLSL front end translates %u (%.2f ms per program)\n",
+           programs, programs - meshes, meshes, hlsl_ok, programs ? hlsl_time * 1e3 / programs : 0.0);
     if (hlsl_kinds) {
         printf("HLSL failures:\n");
         print_failures(hlsl_failures, hlsl_kinds, 20);
@@ -1305,13 +1308,18 @@ int main(int argc, char** argv) {
     if (argc >= 3 && strcmp(argv[1], "ir-all") == 0) {
         const char* csv = nullptr;
         bool verbose = false;
+        u32 stages = 1u << SHADER_COMPUTE | 1u << SHADER_MESH;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "-v") == 0)
                 verbose = true;
             else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
                 csv = argv[++i];
+            else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) {
+                i++;
+                stages = strcmp(argv[i], "ms") == 0 ? 1u << SHADER_MESH : 1u << SHADER_COMPUTE;
+            }
         }
-        return ir_all(argv[2], csv, verbose);
+        return ir_all(argv[2], csv, verbose, stages);
     }
     if (argc >= 3 && strcmp(argv[1], "ir-gpu") == 0)
         return ir_gpu(argv[2], argc >= 4 && strcmp(argv[3], "-v") == 0);
@@ -1322,7 +1330,8 @@ int main(int argc, char** argv) {
     fprintf(stderr,
             "usage: shader_tool [--wave <min> <max>] disasm <code.bin> | stats <dir> [filter] | "
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
-            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] | ir-dump <dir> <key> [--stub-memory] | "
+            "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] [--stage cs|ms] | ir-dump <dir> <key> "
+            "[--stub-memory] | "
             "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--dxc] [--pso] [-r <runs>] [-v]\n");
     return 1;
 }
