@@ -11,8 +11,12 @@
 // - --dxc: the HLSL front end's program compiled by dxcompiler.dll as the emulator compiles it (-O3),
 //   timed (HLSL translation + compile) and sized;
 // - --pso: CreateComputePipelineState on the Agility device with the emulator's root signature for the
-//   program, for our container and (with --dxc) DXC's, one after the other per program. The driver
-//   caches compiled pipelines per executable: copy shader_tool.exe to a new name for cold numbers.
+//   program, for our container and (with --dxc) DXC's, one after the other per program (alternating
+//   which goes first), after two throwaway pipelines that take the driver's start-up (with --dxc). The
+//   driver caches compiled pipelines per executable: copy shader_tool.exe to a new name for cold numbers.
+//   It also shares work between nearly identical programs within a process (the second of our and DXC's
+//   container for a small program can take half the time): --pso-ours and --pso-dxc create only one
+//   kind, for runs in separate processes whose numbers don't depend on each other.
 // The out dir gets <key>.dxil (ours), <key>.dxc.dxil, <key>.txt (validator messages of invalid ones) and
 // dxil_all.csv (a row per program).
 //
@@ -458,6 +462,51 @@ static ID3D12Device* create_device() {
     return device;
 }
 
+// The first pipelines a process creates pay for the driver's compiler start-up (~5 ms for the first, ~25 ms
+// more for the first one of an empty program), which would land on whichever programs come first: two
+// throwaway pipelines from DXC (an empty program and a store) take it. Needs dxcompiler.dll (--dxc).
+// Returns the empty program, which fits every root signature: dxil_all creates it with each program's
+// root signature before the measured pipelines, because the first pipeline with a new root signature
+// pays several milliseconds more, which would land on whichever container went first.
+static IDxcBlob* warm_up_driver(ID3D12Device* device, IDxcCompiler3* compiler) {
+    static const char* const k_programs[2] = {
+        "[numthreads(32, 1, 1)] void main() {}",
+        "RWByteAddressBuffer u : register(u0, space100);\n"
+        "[numthreads(32, 1, 1)] void main(uint i : SV_GroupIndex) { u.Store(i * 4, i); }",
+    };
+    D3D12_ROOT_PARAMETER1 uav = {};
+    uav.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    uav.Descriptor.RegisterSpace = 100;
+    uav.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
+    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    versioned.Desc_1_1.NumParameters = 1;
+    versioned.Desc_1_1.pParameters = &uav;
+    ID3DBlob* blob = nullptr;
+    ID3D12RootSignature* rs = nullptr;
+    if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&versioned, &blob, nullptr)))
+        device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs));
+    release_com(blob);
+    IDxcBlob* empty = nullptr;
+    for (u32 i = 0; i < 2 && rs; i++) {
+        Text source = {};
+        source.put("%s", k_programs[i]);
+        IDxcBlob* object = nullptr;
+        char error[160];
+        if (dxc_compile(compiler, source, &object, error, sizeof(error)))
+            create_compute_pipeline(device, rs, object->GetBufferPointer(), object->GetBufferSize());
+        else
+            fprintf(stderr, "driver warm-up: %s\n", error);
+        if (i == 0)
+            empty = object;
+        else
+            release_com(object);
+        source.release();
+    }
+    release_com(rs);
+    return empty;
+}
+
 // --- report ------------------------------------------------------------------------------------------
 
 // One program's row of the report.
@@ -586,10 +635,16 @@ static void print_worst(const char* title, const DxilRow* rows, u32 count, RowVa
 
 // --- dxil-all ----------------------------------------------------------------------------------------
 
+// Which containers --pso creates pipelines from.
+enum : u8 {
+    PSO_OURS = 1,
+    PSO_DXC = 2,
+};
+
 struct DxilAllOptions {
     const char* out_dir;
     bool dxc;
-    bool pso;
+    u8 pso; // PSO_* bits
     u32 runs;
 };
 
@@ -613,7 +668,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         return 1;
     }
     IDxcCompiler3* compiler = nullptr;
-    if (o.dxc) {
+    if (o.dxc || o.pso) { // the driver warm-up compiles with DXC too
         DxcCreateInstanceProc create_compiler = dxc_entry(L"dxcompiler.dll");
         if (!create_compiler || FAILED(create_compiler(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
             fprintf(stderr, "dxcompiler.dll is missing (copy it next to shader_tool.exe)\n");
@@ -625,6 +680,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         fprintf(stderr, "no D3D12 device\n");
         return 1;
     }
+    IDxcBlob* empty_program = device && compiler ? warm_up_driver(device, compiler) : nullptr;
     FILE* csv = nullptr;
     if (o.out_dir) {
         // The directory and any missing parents.
@@ -726,7 +782,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
 
         // The baseline: HLSL translation + DXC.
         IDxcBlob* object = nullptr;
-        if (compiler && r.valid) {
+        if (o.dxc && compiler && r.valid) {
             f64 t0 = milliseconds_now();
             char dxc_error[160] = {};
             if (shader_translate(bin, size, info, target, &hlsl) &&
@@ -747,11 +803,14 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         if (device && r.valid) {
             ID3D12RootSignature* rs = program_root_signature(device, info, out);
             if (rs) {
+                if (empty_program)
+                    create_compute_pipeline(device, rs, empty_program->GetBufferPointer(),
+                                            empty_program->GetBufferSize());
                 for (u32 k = 0; k < 2; k++) {
                     bool ours = (k ^ (count & 1)) == 0;
-                    if (ours)
+                    if (ours && (o.pso & PSO_OURS))
                         r.pso_ms = create_compute_pipeline(device, rs, code.data, code.size);
-                    else if (object)
+                    else if (!ours && object && (o.pso & PSO_DXC))
                         r.pso_dxc_ms = create_compute_pipeline(device, rs, object->GetBufferPointer(),
                                                                object->GetBufferSize());
                 }
@@ -813,7 +872,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
     if (o.pso) {
         printf("driver pipeline creation:\n");
         print_column("ours", rows, count, scratch, col_pso, row_pso);
-        if (o.dxc) {
+        if (o.dxc && (o.pso & PSO_DXC)) {
             print_column("DXC", rows, count, scratch, col_pso_dxc, row_pso_dxc);
             printf("  programs with both:\n");
             print_column("ours", rows, count, scratch, col_pso, row_pso_both);
@@ -825,7 +884,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         print_worst("largest DXIL relative to DXC", rows, count, col_size_ratio, row_compared, 12);
         print_worst("most DXIL bytes over DXC", rows, count, col_size_excess, row_compared, 12);
     }
-    if (o.pso && o.dxc) {
+    if (o.pso == (PSO_OURS | PSO_DXC) && o.dxc) {
         print_worst("slowest pipelines relative to DXC's", rows, count, col_pso_ratio, row_pso_both, 12);
         print_worst("most driver time over DXC's", rows, count, col_pso_excess, row_pso_both, 12);
     }
@@ -837,6 +896,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
     ir_destroy(ir);
     free(rows);
     free(scratch);
+    release_com(empty_program);
     release_com(device);
     release_com(compiler);
     release_com(validator);
@@ -851,7 +911,13 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
         if (!strcmp(argv[i], "--dxc"))
             o.dxc = true;
         else if (!strcmp(argv[i], "--pso"))
-            o.pso = true;
+            o.pso = PSO_OURS | PSO_DXC;
+        else if (!strcmp(argv[i], "--pso-ours"))
+            o.pso = PSO_OURS;
+        else if (!strcmp(argv[i], "--pso-dxc")) {
+            o.pso = PSO_DXC;
+            o.dxc = true; // needs DXC's containers
+        }
         else if (!strcmp(argv[i], "-r") && i + 1 < argc)
             o.runs = (u32)atoi(argv[++i]);
         else if (argv[i][0] != '-' && !o.out_dir)
@@ -860,7 +926,8 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
             sources = nullptr;
     }
     if (!sources || !o.runs) {
-        fprintf(stderr, "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--dxc] [--pso] [-r <runs>]\n");
+        fprintf(stderr, "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--dxc] [--pso | --pso-ours | "
+                        "--pso-dxc] [-r <runs>]\n");
         return 1;
     }
     return dxil_all(sources, o, target);
