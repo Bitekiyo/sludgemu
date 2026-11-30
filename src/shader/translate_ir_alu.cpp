@@ -729,6 +729,19 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         ti_write_sgpr(x, d, 1, hi);
         return true;
     }
+    case OP_S_BREV_B64: {
+        // The 64 bits reversed: each dword reversed, and the two exchanged (a lane mask fails, as in the
+        // HLSL emitter).
+        if (result_is_mask(x, in)) {
+            translator_fail(t, "%s of a lane mask at 0x%x", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        IrVal lo = x.dx(DXOP_Bfrev, IR_I32, src(x, in, 0, 1));
+        IrVal hi = x.dx(DXOP_Bfrev, IR_I32, src(x, in, 0));
+        ti_write_sgpr(x, d, 0, lo);
+        ti_write_sgpr(x, d, 1, hi);
+        return true;
+    }
     case OP_S_GETPC_B64:
         ti_write_sgpr(x, d, 0, x.k(in.offset + 4));
         ti_write_sgpr(x, d, 1, x.k(0));

@@ -3,7 +3,8 @@
 // against what the console computes. Covers the lane mapping of wave64 programs onto desktop waves
 // (see shader/translate.h): cross-lane reads and writes across the halves, whole-mask queries, masks
 // written as data, DPP row masks, LDS append and atomics, 16-bit three-operand minimum, maximum and
-// median, spill VGPRs reused for ordinary values, console wave numbering in groups of several waves. And
+// median, spill VGPRs reused for ordinary values, console wave numbering in groups of several waves,
+// 64-bit bit reverses. And
 // control flow as the translator structures it: EXEC skip-overs, if/else on EXEC, scalar loops,
 // waterfall loops, loops lanes leave one by one, jumps out of several loops, and the dispatcher that
 // takes the graphs it can't structure; random graphs of scalar jumps against a walk on the CPU. And the
@@ -717,6 +718,36 @@ static const u32 k_ray_tracing_program[] = {
     0xbf810000,             // 0x15c: s_endpgm
 };
 
+// Program P: one console wave of 64 lanes, regions as in program A. 64-bit bit reverses of constants (one a
+// literal, its high dword 0) and of lanes 5 and 40's indices, read into the registers it writes.
+static const u32 k_brev64_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32_e32 v2, 2, v1
+    0xbe8403ff, 0x12345678, // 0x1c: s_mov_b32 s4, 0x12345678
+    0xbe8503ff, 0x9abcdef0, // 0x24: s_mov_b32 s5, 0x9abcdef0
+    0xbe860c04,             // 0x2c: s_brev_b64 s[6:7], s[4:5]
+    0x7e060206,             // 0x30: v_mov_b32_e32 v3, s6
+    0xe0701000, 0x80000302, // 0x34: buffer_store_dword v3, v2, s[0:3], 0 offen
+    0x7e060207,             // 0x3c: v_mov_b32_e32 v3, s7
+    0xe0701100, 0x80000302, // 0x40: buffer_store_dword v3, v2, s[0:3], 0 offen offset:256
+    0xbe880cff, 0x50ebc4bc, // 0x48: s_brev_b64 s[8:9], 0x50ebc4bc
+    0x7e060208,             // 0x50: v_mov_b32_e32 v3, s8
+    0xe0701200, 0x80000302, // 0x54: buffer_store_dword v3, v2, s[0:3], 0 offen offset:512
+    0x7e060209,             // 0x5c: v_mov_b32_e32 v3, s9
+    0xe0701300, 0x80000302, // 0x60: buffer_store_dword v3, v2, s[0:3], 0 offen offset:768
+    0xd760000a, 0x02010b01, // 0x68: v_readlane_b32 s10, v1, 5
+    0xd760000b, 0x02015101, // 0x70: v_readlane_b32 s11, v1, 40
+    0xbe8a0c0a,             // 0x78: s_brev_b64 s[10:11], s[10:11]
+    0x7e06020a,             // 0x7c: v_mov_b32_e32 v3, s10
+    0xe0701400, 0x80000302, // 0x80: buffer_store_dword v3, v2, s[0:3], 0 offen offset:1024
+    0x7e06020b,             // 0x88: v_mov_b32_e32 v3, s11
+    0xe0701500, 0x80000302, // 0x8c: buffer_store_dword v3, v2, s[0:3], 0 offen offset:1280
+    0xbf810000,             // 0x94: s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -944,6 +975,19 @@ static u32 lds_signed_expected(u32 r, u32 i) {
     default:
         return UNWRITTEN;
     }
+}
+
+static u32 reverse_bits(u32 v) {
+    u32 r = 0;
+    for (u32 i = 0; i < 32; i++)
+        r |= ((v >> i) & 1u) << (31 - i);
+    return r;
+}
+
+// What program P stores in region `r` (every lane): each 64-bit reverse's low dword, then its high one.
+static u32 brev64_expected(u32 r) {
+    static const u32 k_reversed[6] = {0x9abcdef0u, 0x12345678u, 0, 0x50ebc4bcu, 40, 5};
+    return r < 6 ? reverse_bits(k_reversed[r]) : UNWRITTEN;
 }
 
 // What program O stores in region `r` for lane `i`: what an empty acceleration structure gives.
@@ -1460,6 +1504,9 @@ static u32 ray_tracing_at(const void*, u32 n) {
 }
 static u32 lds_signed_at(const void*, u32 n) {
     return lds_signed_expected(n / 64, n % 64);
+}
+static u32 brev64_at(const void*, u32 n) {
+    return brev64_expected(n / 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -2545,6 +2592,7 @@ void test_shader_lanes() {
          lds_signed_at, nullptr},
         {"program O", k_ray_tracing_program, sizeof(k_ray_tracing_program), traced, ray_tracing_at,
          k_empty_structure},
+        {"program P", k_brev64_program, sizeof(k_brev64_program), compute_info(64, 0), brev64_at, nullptr},
     };
     for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
         const Fixed& f = fixed[i];
