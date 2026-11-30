@@ -463,17 +463,29 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_NOR_B64:
     case OP_S_XNOR_B64: {
         bool masks = t.exact && bitwise_on_masks(x, in);
-        IrVal v[2] = {IR_NONE, IR_NONE}, m[2] = {IR_NONE, IR_NONE};
+        // A swap's XORs work on the registers as they are held (see the HLSL emitter's).
+        bool held = masks && in_xor_swap(t);
+        IrVal v[2] = {IR_NONE, IR_NONE};
         for (u32 i = 0; i < d.count && i < 2; i++)
-            v[i] = m[i] = masks ? logic(x, in.op, ti_mask_operand(x, in, 0, i), ti_mask_operand(x, in, 1, i))
-                                : logic(x, in.op, src(x, in, 0, i), src(x, in, 1, i));
-        // A swap's XORs work on the registers as they are held; SCC still comes from the masks.
-        for (u32 i = 0; i < d.count && i < 2 && masks && in_xor_swap(t); i++)
-            v[i] = logic(x, in.op, ti_raw_operand(x, in, 0, i), ti_raw_operand(x, in, 1, i));
+            v[i] = held    ? logic(x, in.op, ti_raw_operand(x, in, 0, i), ti_raw_operand(x, in, 1, i))
+                   : masks ? logic(x, in.op, ti_mask_operand(x, in, 0, i), ti_mask_operand(x, in, 1, i))
+                           : logic(x, in.op, src(x, in, 0, i), src(x, in, 1, i));
         for (u32 i = 0; i < d.count && i < 2; i++)
             ti_write_sgpr(x, d, i, v[i]);
-        if (masks)
-            set_mask_scc(x, m[0], d.count == 2 ? m[1] : IR_NONE);
+        if (held) {
+            // Each dword of the result in its own form, the destination's tag.
+            if (ti_scc_needed(x)) {
+                IrVal any = IR_NONE;
+                for (u32 i = 0; i < d.count && i < 2; i++) {
+                    IrVal part = x.ne(v[i], x.k(0));
+                    if (ti_sgpr_is_mask(x, d.reg + i))
+                        part = ti_wave_any(x, part);
+                    any = any ? x.lor(any, part) : part;
+                }
+                ti_set_scc(x, any);
+            }
+        } else if (masks)
+            set_mask_scc(x, v[0], d.count == 2 ? v[1] : IR_NONE);
         else if (result_is_mask(x, in))
             set_mask_scc(x, v[0], IR_NONE); // wave_any(r0_)
         else

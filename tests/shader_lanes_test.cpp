@@ -751,7 +751,8 @@ static const u32 k_brev64_program[] = {
 // Program Q: one console wave of 32 lanes, regions as in program A. Three-XOR swaps of a lane mask with data:
 // of single dwords, of two (the mask's high dword data), with a read of the second register between the
 // first two XORs, and with a compare in between whose wave32 mask result names a register pair reaching
-// into the swap's registers.
+// into the swap's registers. And SCC after the third XOR, which tests the result in its own form: zero data
+// that was swapped with a mask, and a mask of no lanes that was swapped with data.
 static const u32 k_mask_swaps_program[] = {
     0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
     0xbe830380,             // 0x4: s_mov_b32 s3, 0
@@ -805,7 +806,27 @@ static const u32 k_mask_swaps_program[] = {
     0xe0701a00, 0x80000302, // 0x12c: buffer_store_dword v3, v2, s[0:3], 0 offen offset:2560
     0xd5010003, 0x003d0280, // 0x134: v_cndmask_b32_e64 v3, 0, 1, s15
     0xe0701b00, 0x80000302, // 0x13c: buffer_store_dword v3, v2, s[0:3], 0 offen offset:2816
-    0xbf810000,             // 0x144: s_endpgm
+    0xd4c40012, 0x02020289, // 0x144: v_cmp_gt_u32_e64 s18, 9, v1
+    0xbe930380,             // 0x14c: s_mov_b32 s19, 0
+    0x89121312,             // 0x150: s_xor_b32 s18, s18, s19
+    0x89131312,             // 0x154: s_xor_b32 s19, s18, s19
+    0x89121312,             // 0x158: s_xor_b32 s18, s18, s19
+    0x85148281,             // 0x15c: s_cselect_b32 s20, 1, 2
+    0x7e060214,             // 0x160: v_mov_b32_e32 v3, s20
+    0xe0701c00, 0x80000302, // 0x164: buffer_store_dword v3, v2, s[0:3], 0 offen offset:3072
+    0xd5010003, 0x004d0280, // 0x16c: v_cndmask_b32_e64 v3, 0, 1, s19
+    0xe0701d00, 0x80000302, // 0x174: buffer_store_dword v3, v2, s[0:3], 0 offen offset:3328
+    0xbe9503ff, 0x00007777, // 0x17c: s_mov_b32 s21, 0x7777
+    0xd4c10016, 0x020202bf, // 0x184: v_cmp_lt_u32_e64 s22, 63, v1
+    0x89151615,             // 0x18c: s_xor_b32 s21, s21, s22
+    0x89161615,             // 0x190: s_xor_b32 s22, s21, s22
+    0x89151615,             // 0x194: s_xor_b32 s21, s21, s22
+    0x85148281,             // 0x198: s_cselect_b32 s20, 1, 2
+    0x7e060214,             // 0x19c: v_mov_b32_e32 v3, s20
+    0xe0701e00, 0x80000302, // 0x1a0: buffer_store_dword v3, v2, s[0:3], 0 offen offset:3584
+    0x7e060216,             // 0x1a8: v_mov_b32_e32 v3, s22
+    0xe0701f00, 0x80000302, // 0x1ac: buffer_store_dword v3, v2, s[0:3], 0 offen offset:3840
+    0xbf810000,             // 0x1b4: s_endpgm
 };
 
 // Program R: one console wave of 64 lanes, regions as in program A. Three loops whose counter takes the
@@ -1144,6 +1165,13 @@ static u32 mask_swaps_expected(u32 r, u32 i) {
         return 0x7777u;
     case 11:
         return i < 3 ? 1 : 0;
+    case 12: // SCC of zero data
+    case 14: // SCC of a mask of no lanes
+        return 2;
+    case 13:
+        return i < 9 ? 1 : 0;
+    case 15:
+        return 0x7777u;
     default:
         return UNWRITTEN;
     }
