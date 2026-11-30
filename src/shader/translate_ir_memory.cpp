@@ -1840,16 +1840,14 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     case OP_DS_XOR_B32:
     case OP_DS_ADD_RTN_U32:
     case OP_DS_SUB_RTN_U32:
+    case OP_DS_MIN_RTN_I32:
+    case OP_DS_MAX_RTN_I32:
     case OP_DS_MIN_RTN_U32:
     case OP_DS_MAX_RTN_U32:
     case OP_DS_AND_RTN_B32:
     case OP_DS_OR_RTN_B32:
     case OP_DS_XOR_RTN_B32:
     case OP_DS_WRXCHG_RTN_B32: {
-        if (in.op == OP_DS_MIN_I32 || in.op == OP_DS_MAX_I32) {
-            translator_fail(t, "signed LDS atomics");
-            return false;
-        }
         bool rtn = in.op >= OP_DS_ADD_RTN_U32;
         IrAtomicOp op;
         bool negate = false;
@@ -1862,6 +1860,14 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         case OP_DS_SUB_RTN_U32:
             op = IR_ATOMIC_ADD; // of the negated data, which wraps the same way
             negate = true;
+            break;
+        case OP_DS_MIN_I32:
+        case OP_DS_MIN_RTN_I32:
+            op = IR_ATOMIC_SMIN;
+            break;
+        case OP_DS_MAX_I32:
+        case OP_DS_MAX_RTN_I32:
+            op = IR_ATOMIC_SMAX;
             break;
         case OP_DS_MIN_U32:
         case OP_DS_MIN_RTN_U32:

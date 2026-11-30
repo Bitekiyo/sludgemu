@@ -242,11 +242,17 @@ static const u32 k_lds16_global[] = {
     END,
 };
 
-// Refused as the HLSL refuses it.
+// A signed LDS minimum: a signed atomic (the HLSL, whose LDS array is uint, loops on a compare-exchange).
 static const u32 k_signed_lds_atomic[] = {
     0x34020082, // v_lshlrev_b32_e32 v1, 2, v0
     0xd8140000,
     0x00000001, // ds_min_i32 v1, v0
+    END,
+};
+
+// Refused as the HLSL refuses it, for the same reason: ray tracing.
+static const u32 k_ray_tracing[] = {
+    0xf1989f01, 0x00000408, // image_bvh_intersect_ray v[4:7], v[8:18], s[0:3]
     END,
 };
 
@@ -420,12 +426,17 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_lds16_global, sizeof(k_lds16_global), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "cmpxchg") == 1 && count(dump, "rawBufferLoad") == 1);
 
-    // What the HLSL refuses fails here with the same reason.
     TranslatedShader hlsl = {};
-    CHECK(!translate_with(ir, k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, false, &desc, &out,
-                          &dump));
-    CHECK(!shader_translate(k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, {32, 32}, &hlsl));
-    CHECK(strcmp(out.error, hlsl.error) == 0 && strstr(out.error, "signed LDS atomics") != nullptr);
+    CHECK(translate_with(ir, k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "atomicrmw min") == 1);
+    CHECK(shader_translate(k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "InterlockedCompareExchange(g_lds[a_]") != nullptr);
+
+    // What the HLSL refuses fails here with the same reason.
+    CHECK(!translate_with(ir, k_ray_tracing, sizeof(k_ray_tracing), wave32, false, &desc, &out, &dump));
+    CHECK(!shader_translate(k_ray_tracing, sizeof(k_ray_tracing), wave32, {32, 32}, &hlsl));
+    CHECK(strcmp(out.error, hlsl.error) == 0 && strstr(out.error, "ray tracing") != nullptr);
     hlsl.hlsl.release();
 }
 

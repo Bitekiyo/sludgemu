@@ -602,6 +602,48 @@ static const u32 k_wrap_program[] = {
     0xbf810000,                         // 0x98: s_endpgm
 };
 
+// Program N: one console wave of 64 lanes, regions as in program A. Signed LDS minimum and maximum, with
+// and without the old value: every lane's i - 32 into one dword holding 5 (minimum) and one holding -100
+// (maximum), where unsigned comparisons would pick other values, and into a dword per lane holding 16 - i
+// (both signs on either side).
+static const u32 k_lds_signed_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32 v2, 2, v1
+    0xbefc03c1,             // 0x1c: s_mov_b32 m0, -1
+    0x4e0602a0,             // 0x20: v_subrev_nc_u32 v3, 32, v1
+    0x4c080290,             // 0x24: v_sub_nc_u32 v4, 16, v1
+    0x7e0a0280,             // 0x28: v_mov_b32 v5, 0
+    0x7e0c0285,             // 0x2c: v_mov_b32 v6, 5
+    0x7e0e02ff, 0xffffff9c, // 0x30: v_mov_b32 v7, 0xffffff9c (-100)
+    0xd8340000, 0x00000605, // 0x38: ds_write_b32 v5, v6
+    0xd8340004, 0x00000705, // 0x40: ds_write_b32 v5, v7 offset:4
+    0xd8340100, 0x00000402, // 0x48: ds_write_b32 v2, v4 offset:256
+    0xd8340200, 0x00000402, // 0x50: ds_write_b32 v2, v4 offset:512
+    0xbf8cc07f,             // 0x58: s_waitcnt lgkmcnt(0)
+    0xbf8a0000,             // 0x5c: s_barrier
+    0xd8140000, 0x00000305, // 0x60: ds_min_i32 v5, v3
+    0xd8180004, 0x00000305, // 0x68: ds_max_i32 v5, v3 offset:4
+    0xd8940100, 0x08000302, // 0x70: ds_min_rtn_i32 v8, v2, v3 offset:256
+    0xd8980200, 0x09000302, // 0x78: ds_max_rtn_i32 v9, v2, v3 offset:512
+    0xbf8cc07f,             // 0x80: s_waitcnt lgkmcnt(0)
+    0xbf8a0000,             // 0x84: s_barrier
+    0xd8d80000, 0x0a000005, // 0x88: ds_read_b32 v10, v5
+    0xd8d80004, 0x0b000005, // 0x90: ds_read_b32 v11, v5 offset:4
+    0xd8d80100, 0x0c000002, // 0x98: ds_read_b32 v12, v2 offset:256
+    0xd8d80200, 0x0d000002, // 0xa0: ds_read_b32 v13, v2 offset:512
+    0xbf8cc07f,             // 0xa8: s_waitcnt lgkmcnt(0)
+    0xe0701000, 0x80000a02, // 0xac: buffer_store_dword v10, v2, s[0:3], 0 offen
+    0xe0701100, 0x80000b02, // 0xb4: buffer_store_dword v11, v2, s[0:3], 0 offen offset:256
+    0xe0701200, 0x80000802, // 0xbc: buffer_store_dword v8, v2, s[0:3], 0 offen offset:512
+    0xe0701300, 0x80000c02, // 0xc4: buffer_store_dword v12, v2, s[0:3], 0 offen offset:768
+    0xe0701400, 0x80000902, // 0xcc: buffer_store_dword v9, v2, s[0:3], 0 offen offset:1024
+    0xe0701500, 0x80000d02, // 0xd4: buffer_store_dword v13, v2, s[0:3], 0 offen offset:1280
+    0xbf810000,             // 0xdc: s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -806,6 +848,26 @@ static u32 wrap_expected(u32 r, u32 i) {
         s32 d = (s32)(0x7FFFFFF0u - 0x80000010u);
         return (u32)(d < 0 ? -d : d);
     }
+    default:
+        return UNWRITTEN;
+    }
+}
+
+// What program N stores in region `r` for lane `i`.
+static u32 lds_signed_expected(u32 r, u32 i) {
+    s32 d = (s32)i - 32, x = 16 - (s32)i;
+    switch (r) {
+    case 0: // the minimum of 5 and every lane's i - 32
+        return (u32)-32;
+    case 1: // the maximum of -100 and every lane's i - 32
+        return 31;
+    case 2: // ds_min_rtn_i32: the old value
+    case 4: // ds_max_rtn_i32
+        return (u32)x;
+    case 3: // what the minimum left
+        return (u32)(d < x ? d : x);
+    case 5: // and the maximum
+        return (u32)(d > x ? d : x);
     default:
         return UNWRITTEN;
     }
@@ -1302,6 +1364,9 @@ static u32 round_at(const void*, u32 n) {
 }
 static u32 wrap_at(const void*, u32 n) {
     return wrap_expected(n / 64, n % 64);
+}
+static u32 lds_signed_at(const void*, u32 n) {
+    return lds_signed_expected(n / 64, n % 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -2378,6 +2443,8 @@ void test_shader_lanes() {
          spill_reuse_at, k_spill_lanes},
         {"program L", k_round_program, sizeof(k_round_program), compute_info(64, 0), round_at, nullptr},
         {"program M", k_wrap_program, sizeof(k_wrap_program), compute_info(64, 0), wrap_at, nullptr, true},
+        {"program N", k_lds_signed_program, sizeof(k_lds_signed_program), compute_info(64, 1024),
+         lds_signed_at, nullptr},
     };
     for (u32 i = 0; i < ARRAY_COUNT(fixed); i++) {
         const Fixed& f = fixed[i];
