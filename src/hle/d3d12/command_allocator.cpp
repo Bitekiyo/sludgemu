@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "gpu/gpu.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/xmem/xmem.h"
@@ -36,6 +37,9 @@ static void allocator_destroy(void* object) {
     for (u32 i = 0; i < self->chunk_count; i++)
         xmem_free(self->chunks[i].memory, chunk_attributes(self->chunks[i].size));
     free(self->chunks);
+    for (u32 i = 0; i < self->scratch_count; i++)
+        gpu_retire(self->scratch[i].buffer);
+    free(self->scratch);
 }
 
 void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 alignment) {
@@ -76,11 +80,78 @@ void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 al
     }
 }
 
+// --- scratch memory for our own work -------------------------------------------------------------------
+//
+// Small: a few dozen bytes per checked ExecuteIndirect. Titles keep hundreds of allocators, so chunks
+// are the smallest a buffer takes (64 KiB), and made only once a recording needs one.
+
+#define SCRATCH_BYTES     KiB(64)
+#define SCRATCH_ALIGNMENT 16
+
+static ID3D12Resource* scratch_buffer(u64 size) {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* buffer = nullptr;
+    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&buffer));
+    if (FAILED(hr)) {
+        if (!gpu_device_lost(hr))
+            LOG_E("d3d12", "cannot create %llu KiB of command allocator scratch memory (0x%08lx)", size >> 10,
+                  (unsigned long)hr);
+        return nullptr;
+    }
+    gpu_set_name(buffer, "command allocator scratch (%llu KiB)", size >> 10);
+    return buffer;
+}
+
+bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Resource** buffer,
+                               u64* offset) {
+    if (size > UINT32_MAX - SCRATCH_BYTES)
+        return false;
+    for (;;) {
+        if (self->scratch_current < self->scratch_count) {
+            AllocatorScratch& c = self->scratch[self->scratch_current];
+            u64 at = ALIGN_UP((u64)self->scratch_used, SCRATCH_ALIGNMENT);
+            if (at + size <= c.size) {
+                self->scratch_used = (u32)(at + size);
+                *buffer = c.buffer;
+                *offset = at;
+                return true;
+            }
+            self->scratch_current++;
+            self->scratch_used = 0;
+            continue;
+        }
+        u32 chunk_size = size > SCRATCH_BYTES ? (u32)ALIGN_UP(size, SCRATCH_BYTES) : SCRATCH_BYTES;
+        AllocatorScratch* grown =
+            (AllocatorScratch*)realloc(self->scratch, (self->scratch_count + 1) * sizeof(AllocatorScratch));
+        if (!grown)
+            return false;
+        self->scratch = grown;
+        ID3D12Resource* b = scratch_buffer(chunk_size);
+        if (!b)
+            return false;
+        self->scratch[self->scratch_count++] = {b, chunk_size};
+        // scratch_current == the new chunk's index: the loop allocates from it
+    }
+}
+
 // --- entries -----------------------------------------------------------------------------------------
 
 static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->current_chunk = 0;
     self->chunk_used = 0;
+    self->scratch_current = 0;
+    self->scratch_used = 0;
     return self->desktop->Reset();
 }
 
