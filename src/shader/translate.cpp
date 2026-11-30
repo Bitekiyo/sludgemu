@@ -1396,7 +1396,9 @@ bool sgpr_neutral(const TagState& s, u32 reg) {
     return sgpr_constant(s, reg, &value) && (value == 0 || value == 0xFFFFFFFFu);
 }
 
-static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block) {
+// Merges the state `from` (where a predecessor ends) into block `block`'s entry `into`; whether that changed
+// it. Adds to `late` the SGPRs that held a loaded dword on entry until this join made them a value.
+static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block, u64 late[2]) {
     bool changed = false;
     // EXEC: still the starting one only if on both paths; a version of its own where they differ.
     if (into.exec_full && !from.exec_full) {
@@ -1418,6 +1420,8 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
     for (u32 i = 0; i < 128; i++) {
         bool into_neutral = sgpr_neutral(into, i), from_neutral = sgpr_neutral(from, i);
         Tag joined_tag = merge_tag(t, into.sgpr[i], from.sgpr[i], into_neutral, from_neutral, true);
+        if (join_converts(into.sgpr[i]) && !heap_loaded(joined_tag))
+            late[i / 64] |= 1ull << (i % 64);
         changed |= lower_tag(into.sgpr[i], joined_tag);
         // Neutral on both paths (if different constants) stays neutral.
         u64 bit = 1ull << (i % 64);
@@ -1897,6 +1901,65 @@ bool sgpr_live_in(const Translator& t, u32 block, u32 reg) {
     return (t.live_in[block][reg / 64] >> (reg % 64)) & 1ull;
 }
 
+// A block's entry where a path first reaches it: the state `s` that path brings, with the SGPRs in
+// `values` that hold loaded dwords made values (see analyze_tags).
+static void tags_first_entry(TagState& entry, const TagState& s, const u64 values[2]) {
+    entry = s;
+    for (u32 r = 0; r < 128; r++) {
+        if (!((values[r / 64] >> (r % 64)) & 1ull) || !join_converts(entry.sgpr[r]))
+            continue;
+        entry.sgpr[r] = TAG_NONE;
+        entry.descriptor[r] = NO_DESCRIPTOR;
+    }
+}
+
+// Iterates the tags to a fixed point from the program's start. `late` (a pair of bit sets per block): SGPRs
+// to take as values where blocks start (they become values there anyway); adds those that joins made values
+// after the block had passed on a loaded dword to its successors. Whether it added any. `passed`: scratch, a
+// flag per block.
+static bool tags_fixpoint(Translator& t, u64 (*late)[2], bool* passed) {
+    Program& p = t.program;
+    bool* reached = t.block_reached;
+    memset(reached, 0, p.block_count);
+    memset(passed, 0, p.block_count);
+    u64 added = 0;
+    tags_entry(t, *t.info, t.block_entry[0]);
+    reached[0] = true;
+    // Joins only ever lower tags (table addresses to a table not known, loaded dwords to modified ones,
+    // anything to TAG_NONE), so this terminates.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 b = 0; b < p.block_count; b++) {
+            if (!reached[b])
+                continue;
+            TagState s = t.block_entry[b];
+            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
+                tags_transfer(t, s, p.insts[i], i);
+            passed[b] = true;
+            for (u32 k = 0; k < 2; k++) {
+                s32 n = p.blocks[b].next[k];
+                if (n < 0)
+                    continue;
+                if (!reached[n]) {
+                    tags_first_entry(t.block_entry[n], s, late[n]);
+                    reached[n] = true;
+                    changed = true;
+                    continue;
+                }
+                u64 made[2] = {};
+                if (tags_merge(t, t.block_entry[n], s, (u32)n, made))
+                    changed = true;
+                if (passed[n]) {
+                    added |= (made[0] & ~late[n][0]) | (made[1] & ~late[n][1]);
+                    late[n][0] |= made[0];
+                    late[n][1] |= made[1];
+                }
+            }
+        }
+    }
+    return added != 0;
+}
+
 static bool analyze_tags(Translator& t) {
     Program& p = t.program;
     find_spill_vgprs(t);
@@ -1906,35 +1969,22 @@ static bool analyze_tags(Translator& t) {
     find_xor_swaps(t);
     t.block_entry = (TagState*)calloc(p.block_count, sizeof(TagState));
     t.block_reached = (bool*)calloc(p.block_count, 1);
-    if (!t.block_entry || !t.block_reached)
+    u64(*late)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
+    bool* passed = (bool*)calloc(p.block_count, 1);
+    if (!t.block_entry || !t.block_reached || !late || !passed) {
+        free(late);
+        free(passed);
         return false;
-    bool* reached = t.block_reached;
-    tags_entry(t, *t.info, t.block_entry[0]);
-    reached[0] = true;
-    // Iterate to a fixed point; joins only ever lower tags (table addresses to a table not known, loaded
-    // dwords to modified ones, anything to TAG_NONE), so this terminates.
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (u32 b = 0; b < p.block_count; b++) {
-            if (!reached[b])
-                continue;
-            TagState s = t.block_entry[b];
-            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-                tags_transfer(t, s, p.insts[i], i);
-            for (u32 k = 0; k < 2; k++) {
-                s32 n = p.blocks[b].next[k];
-                if (n < 0)
-                    continue;
-                if (!reached[n]) {
-                    t.block_entry[n] = s;
-                    reached[n] = true;
-                    changed = true;
-                } else if (tags_merge(t, t.block_entry[n], s, (u32)n)) {
-                    changed = true;
-                }
-            }
-        }
     }
+    // A loaded dword that a join makes a value (see merged_tag) at a block that has already passed on the
+    // address (the path bringing the value came later, a loop's back edge, say): the blocks after it saw
+    // the address, and registers it was copied to keep it there, which their joins only lower to neither
+    // (HEAP_MODIFIED) once the value comes, though every path holds the value. Iterate again with such
+    // registers values from where those blocks start, until no join makes another one a value late.
+    while (tags_fixpoint(t, late, passed))
+        continue;
+    free(late);
+    free(passed);
     return analyze_liveness(t) && analyze_lane_writes(t);
 }
 
