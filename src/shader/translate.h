@@ -36,10 +36,12 @@
 //   reads them from the descriptor shadow (below) for that address.
 // - The descriptor shadow: a record per desktop heap slot holding the console descriptor as console
 //   heap memory would (image descriptors' eight dwords, buffer descriptors' four), followed by the kind
-//   of the desktop view in the slot. Root signature ranges don't say reliably what a slot
-//   holds (titles label them loosely, and console hardware never looks), so a program's own accesses
-//   decide: a slot written through is an unordered access view, one sampled through a shader resource
-//   view, and one only read takes the kind the shadow records.
+//   of the desktop view in the slot. Console buffer descriptors are the same whatever view the title made,
+//   so every buffer view is an unordered access view on desktop and buffer accesses read and write through
+//   read-write views (but formatted loads, see ShadowViewKind). For images, root signature ranges don't
+//   say reliably what a slot holds (titles label them loosely, and console hardware never looks), so a
+//   program's own accesses decide: a slot written through is an unordered access view, one sampled
+//   through a shader resource view, and one only read takes the kind the shadow records.
 // - Root descriptors (buffer addresses in user data) become desktop root SRVs/UAVs read as raw
 //   buffers; registers holding their high address dword are tracked statically.
 // - Memory at a 64-bit address a program computes, or through a buffer descriptor whose dwords it only has
@@ -209,11 +211,13 @@ struct InlineSampler {
 #define SHADER_SHADOW_RECORD_BYTES     36
 #define SHADER_SHADOW_KIND_OFFSET      32
 
+// Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views), but
+// for typed views of formats the device can't load through one: translated programs read buffers through
+// read-write handles, and test the kind only for formatted buffer loads and image reads.
 enum ShadowViewKind : u32 {
     SHADOW_VIEW_NONE = 0, // a null view or nothing written
     SHADOW_VIEW_SRV = 1,
     SHADOW_VIEW_UAV = 2,
-    SHADOW_VIEW_CBV = 3, // a constant buffer, viewed as a raw shader resource view
 };
 
 // The GPU address directory (gpu/address_directory.h): how translated code reads title GPU memory at an

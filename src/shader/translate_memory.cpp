@@ -107,7 +107,7 @@ u8 slot_flags(const Translator& t, const TagState& s, u32 reg) {
     return slot_use(t, s.sgpr[reg & 127], s.descriptor[reg & 127]);
 }
 
-// The view for an access through the descriptor in `reg` that writes, samples or only reads: writing
+// The view for an image access through the descriptor in `reg` that writes, samples or only reads: writing
 // takes an unordered access view and sampling a shader resource view (which a program doing both
 // through one slot can't have on desktop); reads follow what the program does through the slot
 // elsewhere, or else what the slot holds.
@@ -125,6 +125,12 @@ bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool s
     else
         *out = VIEW_BY_SHADOW;
     return true;
+}
+
+ViewAccess buffer_view_access(const Translator& t, u32 reg, bool typed_load) {
+    if (!typed_load || (slot_flags(t, t.tags, reg) & SLOT_WRITTEN))
+        return VIEW_READ_WRITE;
+    return VIEW_BY_SHADOW;
 }
 
 // The kind the shadow records for the slot of the loaded descriptor in `reg`: a uniform value.
@@ -548,18 +554,12 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        ViewAccess access;
-        if (!view_access(t, in, base, false, false, &access))
-            return false;
         emit(t, "{ uint a_ = %s;", fmt(t, "(0x%xu + %s)", (u32)in.mem.offset, soffset(t, in, 1)));
         t.depth++;
-        // Constant buffers too are raw buffer views on desktop.
-        for (ViewPass v = view_begin(access, base); view_next(t, v);) {
-            emit(t, "%s b_ = ResourceDescriptorHeap[%s >> 5];",
-                 v.read_write ? "RWByteAddressBuffer" : "ByteAddressBuffer", sgpr(t, base));
-            for (u32 i = 0; i < dwords; i++)
-                write_sgpr(t, in.dst[0], i, fmt(t, "b_.Load(a_ + %uu)", 4 * i));
-        }
+        // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
+        emit(t, "RWByteAddressBuffer b_ = ResourceDescriptorHeap[%s >> 5];", sgpr(t, base));
+        for (u32 i = 0; i < dwords; i++)
+            write_sgpr(t, in.dst[0], i, fmt(t, "b_.Load(a_ + %uu)", 4 * i));
         t.depth--;
         emit(t, "}");
         return true;
@@ -1344,9 +1344,7 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        ViewAccess access;
-        if (!view_access(t, in, rsrc, store || atomic, false, &access))
-            return false;
+        ViewAccess access = buffer_view_access(t, rsrc, typed && !store && !atomic);
         // Kept out of the scratch ring: a branch on the view kind emits the access twice.
         char heap_index[64], element[160], address[320] = {};
         snprintf(heap_index, sizeof(heap_index), "(%s >> 5)", sgpr(t, rsrc));
