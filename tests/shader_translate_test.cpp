@@ -1100,8 +1100,8 @@ static void test_control_flow() {
         CHECK(hlsl_has("switch (pc) {"));
     }
     {
-        // A loop nothing leaves, on a path the program may not take: the desktop compiler rejects a
-        // `for (;;)` without a break, so the dispatcher.
+        // A loop nothing leaves, on a path the program may not take, doing nothing anyone outside the
+        // wave sees: the wave ends where it would enter it (end_endless_paths), no dispatcher.
         Asm a = {};
         a.sopc(SOPC_CMP_EQ_U32, 0, ZERO);  // 0x00
         a.sopp(SOPP_CBRANCH_SCC1, 2);      // 0x04 -> 0x10
@@ -1110,6 +1110,23 @@ static void test_control_flow() {
         a.vop1(VOP1_MOV_B32, 1, ZERO + 1); // 0x10
         a.end();
         CHECK(translate(a, info));
+        CHECK(!hlsl_has("blocks dispatched"));
+        CHECK(!hlsl_has("for (;;)"));
+    }
+    {
+        // The same loop writing LDS: the desktop compiler rejects a `for (;;)` without a break, so the
+        // dispatcher.
+        Asm a = {};
+        a.sopc(SOPC_CMP_EQ_U32, 0, ZERO); // 0x00
+        a.sopp(SOPP_CBRANCH_SCC1, 3);     // 0x04 -> 0x14
+        a.put(0xd8340000);                // 0x08: ds_write_b32 v1, v0
+        a.put(0x00000001);
+        a.sopp(SOPP_BRANCH, (u32)-3);      // 0x10 -> 0x08
+        a.vop1(VOP1_MOV_B32, 1, ZERO + 1); // 0x14
+        a.end();
+        ShaderInfo lds = info;
+        lds.lds_bytes = 256;
+        CHECK(translate(a, lds));
         CHECK(hlsl_has("// blocks dispatched: a loop with no way out"));
         CHECK(!hlsl_has("for (;;)"));
     }
@@ -1971,6 +1988,60 @@ static void test_spills_apart() {
         CHECK(hlsl_has("s5 = WaveReadLaneAt(v10_0, 3u);")); // compute: an exact lane read instead
         CHECK(!hlsl_has("WaveReadLaneAt(v35_0"));
     }
+    {
+        // A spill VGPR reused after its reloads for an ordinary value whose last lane a v_readlane_b32
+        // reads (as a wave reduction's result is read): the register keeps its slot, the reload reads the
+        // spill's variable and the lane read the value.
+        static const u32 k_program[] = {
+            0xbe840387,             // s_mov_b32 s4, 7
+            0xd7610002, 0x02010a04, // v_writelane_b32 v2, s4, 5
+            0xd7600005, 0x02010b02, // v_readlane_b32 s5, v2, 5
+            0x7e040300,             // v_mov_b32 v2, v0
+            0xd7600006, 0x02013f02, // v_readlane_b32 s6, v2, 31 (lane 63 in wave64)
+            0x7e060205,             // v_mov_b32 v3, s5
+            0x7e080206,             // v_mov_b32 v4, s6
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_program, ARRAY_COUNT(k_program));
+        ShaderInfo cs = compute_info();
+        cs.wave_size = 32;
+        CHECK(translate(a, cs));
+        CHECK(hlsl_has("spill0_5 = s4;"));
+        CHECK(hlsl_has("s5 = spill0_5;"));
+        CHECK(hlsl_has("s6 = WaveReadLaneAt(v2"));
+        CHECK(!hlsl_has("spill0_31"));
+        // Wave64: lane 31 of the second half.
+        Asm b = {};
+        put_words(b, k_program, ARRAY_COUNT(k_program));
+        b.w[7] = 0x02017f02; // v_readlane_b32 s6, v2, 63
+        cs.wave_size = 64;
+        CHECK(translate(b, cs));
+        CHECK(hlsl_has("s5 = spill0_5;"));
+        CHECK(hlsl_has("s6 = WaveReadLaneAt(v2_1, 31u);"));
+        CHECK(!hlsl_has("spill0_63"));
+    }
+    {
+        // A reload that the spill reaches on one path and an ordinary write on the other: the uses mix,
+        // the register gets no slot (lane accesses read and write the register itself).
+        static const u32 k_program[] = {
+            0xbe840387,             // s_mov_b32 s4, 7
+            0xd7610002, 0x02010a04, // v_writelane_b32 v2, s4, 5
+            0xbf068000,             // s_cmp_eq_u32 s0, 0
+            0xbf850001,             // s_cbranch_scc1 1 (over the v_mov)
+            0x7e040300,             // v_mov_b32 v2, v0
+            0xd7600005, 0x02010b02, // v_readlane_b32 s5, v2, 5
+            0x7e060205,             // v_mov_b32 v3, s5
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_program, ARRAY_COUNT(k_program));
+        ShaderInfo cs = compute_info();
+        cs.wave_size = 32;
+        CHECK(translate(a, cs));
+        CHECK(!hlsl_has("spill0_5"));
+        CHECK(hlsl_has("s5 = WaveReadLaneAt(v2"));
+    }
 }
 
 // --- LDS ---------------------------------------------------------------------------------------------
@@ -2072,6 +2143,7 @@ static void test_clip_distances() {
     CHECK(hlsl_has("    uint s8 = g_user[2].x;\n"));
     // One clip distance.
     CHECK(translate_clip_vs(0x01400101));
+    CHECK(g_out.dropped_position_exports == 0);
     CHECK(hlsl_has("    float clip0 : SV_ClipDistance0;\n"));
     CHECK(hlsl_has("output.clip0.x = asfloat(v1);"));
     CHECK(!hlsl_has("output.clip0.y"));
@@ -2089,9 +2161,17 @@ static void test_clip_distances() {
     // With the misc vector enabled, pos1 is that vector (point size, layer, viewport).
     CHECK(!translate_clip_vs(0x00600101));
     CHECK(error_has("misc vector"));
-    // Nothing enabled: pos1 has no place.
-    CHECK(!translate_clip_vs(0));
-    CHECK(error_has("places nothing"));
+    // Nothing enabled: the primitive assembler doesn't read pos1, which is dropped (no distances). The
+    // drop is reported: the console compiler never pairs such a register with the program.
+    CHECK(translate_clip_vs(0));
+    CHECK(!hlsl_has("SV_ClipDistance") && !hlsl_has("SV_CullDistance") && !hlsl_has("output.clip"));
+    CHECK(g_out.dropped_position_exports == 1u << 1);
+    // pos1 holds distances 0-3 (all clip), pos2 has no place: only pos1's values are written.
+    CHECK(translate_two_vectors_vs(0x00400F0F));
+    CHECK(hlsl_has("    float4 clip0 : SV_ClipDistance0;\n"));
+    CHECK(hlsl_has("output.clip0.w = asfloat(v1);"));
+    CHECK(!hlsl_has("clip1") && !hlsl_has("SV_CullDistance"));
+    CHECK(g_out.dropped_position_exports == 1u << 2);
     // Clip and cull distances share the eight hardware distances; each desktop array starts at its
     // first distance. 4 clip (0-3) + 1 cull (4).
     CHECK(translate_two_vectors_vs(0x00C01F0F));

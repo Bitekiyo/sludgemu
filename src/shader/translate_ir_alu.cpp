@@ -1313,9 +1313,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     }
     case OP_V_READLANE_B32: {
         // Spill VGPRs (see find_spill_vgprs) keep one variable per lane, in the form it was written in.
-        u32 lane;
-        u8 slot = in.src[0].kind == OPND_VGPR ? t.spill_slot[in.src[0].reg & 255] : 0xFF;
-        if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
+        u32 slot, lane;
+        if (spill_access(t, in, t.inst_index, &slot, &lane)) {
             t.exec_bits = t.exact && tag_kind(t.tags.spill_tag[slot][lane]) != TAG_MASK;
             ti_write_sgpr(x, in.dst[0], 0, ti_spill(x, slot, lane));
             t.exec_bits = false;
@@ -1344,9 +1343,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     }
     case OP_V_WRITELANE_B32: {
         // Writes the lane whatever EXEC says.
-        u32 lane;
-        u8 slot = in.dst[0].kind == OPND_VGPR ? t.spill_slot[in.dst[0].reg & 255] : 0xFF;
-        if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
+        u32 slot, lane;
+        if (spill_access(t, in, t.inst_index, &slot, &lane)) {
             ir_var_write(x.m, x.spill_var[slot][lane], ti_raw_operand(x, in, 0, 0));
             return true;
         }

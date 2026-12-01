@@ -75,6 +75,68 @@ static const u32 k_ps1[] = {
     0xbf810000,             // s_endpgm
 };
 
+// VS1X8: VS1 with both vertex buffer descriptors from one load (slot 0 in s[12:15], slot 1 in s[16:19]).
+static const u32 k_vs1x8[] = {
+    0xf40c0300, 0xfa000000, // s_load_dwordx8 s[12:19], s[0:1], 0x0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0082000, 0x80030400, // buffer_load_format_xyz v[4:6], v0, s[12:15], 0 idxen
+    0xe00c200c, 0x80030700, // buffer_load_format_xyzw v[7:10], v0, s[12:15], 0 idxen offset:12
+    0xe0302000, 0x80040b00, // buffer_load_dword v11, v0, s[16:19], 0 idxen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x7e1802f2,             // v_mov_b32_e32 v12, 1.0
+    0x7e1a0d0b,             // v_cvt_f32_u32_e32 v13, v11
+    0x7e1c0d00,             // v_cvt_f32_u32_e32 v14, v0
+    0x7e1e0d03,             // v_cvt_f32_u32_e32 v15, v3
+    0x7e200208,             // v_mov_b32_e32 v16, s8
+    0xf800020f, 0x0a090807, // exp param0, v7, v8, v9, v10
+    0xf800021f, 0x100f0e0d, // exp param1, v13, v14, v15, v16
+    0xf80008cf, 0x0c060504, // exp pos0, v4, v5, v6, v12 done
+    0xbf810000,             // s_endpgm
+};
+
+// VS1RAW: VS1's elements fetched raw, one fetch reading e0's last dword and e1 (the color, unpacked here):
+// e0 is read as four dwords, over e1's bytes.
+static const u32 k_vs1raw[] = {
+    0xf4080100, 0xfa000000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+    0xf4080300, 0xfa000010, // s_load_dwordx4 s[12:15], s[0:1], 0x10
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0342000, 0x80010400, // buffer_load_dwordx2 v[4:5], v0, s[4:7], 0 idxen
+    0xe0342008, 0x80010600, // buffer_load_dwordx2 v[6:7], v0, s[4:7], 0 idxen offset:8
+    0xe0302000, 0x80030b00, // buffer_load_dword v11, v0, s[12:15], 0 idxen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x7e102307,             // v_cvt_f32_ubyte0_e32 v8, v7
+    0x7e122507,             // v_cvt_f32_ubyte1_e32 v9, v7
+    0x7e142707,             // v_cvt_f32_ubyte2_e32 v10, v7
+    0x7e222907,             // v_cvt_f32_ubyte3_e32 v17, v7
+    0x7e1802f2,             // v_mov_b32_e32 v12, 1.0
+    0x7e1a0d0b,             // v_cvt_f32_u32_e32 v13, v11
+    0x7e1c0d00,             // v_cvt_f32_u32_e32 v14, v0
+    0x7e1e0d03,             // v_cvt_f32_u32_e32 v15, v3
+    0x7e200208,             // v_mov_b32_e32 v16, s8
+    0xf800020f, 0x110a0908, // exp param0, v8, v9, v10, v17
+    0xf800021f, 0x100f0e0d, // exp param1, v13, v14, v15, v16
+    0xf80008cf, 0x0c060504, // exp pos0, v4, v5, v6, v12 done
+    0xbf810000,             // s_endpgm
+};
+
+// VS1SPAN: raw fetches placed a dword at a time over e0 (float3 position), e1 (color, fetched formatted) and
+// e2 (one float, then padding): the second fetch widens e0 over e1's bytes, then goes on past e0's four
+// dwords in e2 and its padding.
+static const u32 k_vs1span[] = {
+    0xf4080100, 0xfa000000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0342000, 0x80010400, // buffer_load_dwordx2 v[4:5], v0, s[4:7], 0 idxen
+    0xe0382008, 0x80010800, // buffer_load_dwordx4 v[8:11], v0, s[4:7], 0 idxen offset:8
+    0xe00c200c, 0x80010c00, // buffer_load_format_xyzw v[12:15], v0, s[4:7], 0 idxen offset:12
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x7e0c0308,             // v_mov_b32_e32 v6, v8
+    0x7e0e02f2,             // v_mov_b32_e32 v7, 1.0
+    0xf800020f, 0x0f0e0d0c, // exp param0, v12, v13, v14, v15
+    0xf800021f, 0x07070b0a, // exp param1, v10, v11, v7, v7
+    0xf80008cf, 0x07060504, // exp pos0, v4, v5, v6, v7 done
+    0xbf810000,             // s_endpgm
+};
+
 // VS2: e0 (float2 position); pos1 holds distances 0-3 (0 and 1 clip, 2 culls, 3 is unused); params 2 and
 // 3 only.
 static const u32 k_vs2[] = {
@@ -544,6 +606,19 @@ static const Vertex1 k_vertices1[6] = {
 };
 static const u32 k_dwords1[6] = {7, 1000, 123456, 3, 99, 65536};
 
+struct VertexSpan {
+    f32 position[3];
+    u32 color;   // R8G8B8A8_UNORM
+    f32 value;   // R32_FLOAT
+    f32 padding; // in no element
+};
+
+static const VertexSpan k_vertices_span[6] = {
+    {{-1.0f, -1.0f, 0.25f}, 0xff2040ffu, 0.5f, 3.0f}, {{1.0f, -1.0f, 0.5f}, 0x80ff1020u, -2.0f, 4.0f},
+    {{-1.0f, 1.0f, 0.75f}, 0x4010ff80u, 8.0f, 5.0f},  {{1.0f, -1.0f, 0.5f}, 0x10204080u, 0.25f, 6.0f},
+    {{-1.0f, 1.0f, 0.75f}, 0xc0a08060u, 1.5f, 7.0f},  {{1.0f, 1.0f, 0.3f}, 0x30c0e0f0u, -0.75f, 9.0f},
+};
+
 static const f32 k_positions2[6][2] = {
     {-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {0.6f, 0.9f},
 };
@@ -581,6 +656,63 @@ static void test_pair1(Paths& p, Built& vs1) {
         d.constant_count = 12;
         d.targets = 2;
         draw_pairs(p, "vs1 + ps1", vs_info, vs1, ps1, d);
+
+        // The descriptors from one load: each fetch reads its own slot's element (the raw dword from
+        // slot 1, not slot 0's position).
+        Built vs1x8;
+        bool loaded = build(p, "vs1x8", k_vs1x8, sizeof(k_vs1x8), vs_info, &vs1x8);
+        CHECK(loaded);
+        if (loaded) {
+            CHECK(same_signatures("vs1x8", vs1x8));
+            for (u32 k = 0; k < 2; k++) {
+                const TranslatedShader& o = k ? vs1x8.ir_out : vs1x8.hlsl_out;
+                CHECK(o.vertex_element_mask == 7 && o.element_format[0] == DXGI_FORMAT_R32G32B32_FLOAT &&
+                      o.element_format[1] == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                      o.element_format[2] == DXGI_FORMAT_R32_UINT);
+            }
+            draw_pairs(p, "vs1x8 + ps1", vs_info, vs1x8, ps1, d);
+            built_release(vs1x8);
+        }
+        // A raw fetch across two elements: the element holding its first dword is read as four dwords,
+        // the next element's bytes included (the input assembler reads them as they are).
+        Built vs1raw;
+        bool raw = build(p, "vs1raw", k_vs1raw, sizeof(k_vs1raw), vs_info, &vs1raw);
+        CHECK(raw);
+        if (raw) {
+            CHECK(same_signatures("vs1raw", vs1raw));
+            for (u32 k = 0; k < 2; k++) {
+                const TranslatedShader& o = k ? vs1raw.ir_out : vs1raw.hlsl_out;
+                CHECK(o.vertex_element_mask == 5 && o.element_format[0] == DXGI_FORMAT_R32G32B32A32_UINT &&
+                      o.element_format[2] == DXGI_FORMAT_R32_UINT);
+            }
+            draw_pairs(p, "vs1raw + ps1", vs_info, vs1raw, ps1, d);
+            built_release(vs1raw);
+        }
+        // Raw fetches that widen an element over one fetched formatted and over padding, and one that goes
+        // on past its first element's four dwords into the next.
+        ShaderInfo span_info = vertex_info(12);
+        span_info.element_count = 3;
+        span_info.elements[0] = {0, 0, DXGI_FORMAT_R32G32B32_FLOAT};
+        span_info.elements[1] = {0, 12, DXGI_FORMAT_R8G8B8A8_UNORM};
+        span_info.elements[2] = {0, 16, DXGI_FORMAT_R32_FLOAT};
+        Built vs1span;
+        bool placed = build(p, "vs1span", k_vs1span, sizeof(k_vs1span), span_info, &vs1span);
+        CHECK(placed);
+        if (placed) {
+            CHECK(same_signatures("vs1span", vs1span));
+            for (u32 k = 0; k < 2; k++) {
+                const TranslatedShader& o = k ? vs1span.ir_out : vs1span.hlsl_out;
+                CHECK(o.vertex_element_mask == 7 && o.element_format[0] == DXGI_FORMAT_R32G32B32A32_UINT &&
+                      o.element_format[1] == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                      o.element_format[2] == DXGI_FORMAT_R32G32_UINT);
+            }
+            DrawSetup ds = d;
+            ds.vertices[0] = k_vertices_span;
+            ds.vertex_bytes[0] = sizeof(k_vertices_span);
+            ds.strides[0] = sizeof(VertexSpan);
+            draw_pairs(p, "vs1span + ps1", span_info, vs1span, ps1, ds);
+            built_release(vs1span);
+        }
 
         // A rectangle list: our VS or DXC's into the geometry shader DXC compiles for them.
         IDxcBlob* gs = dxc_compile(p, "rect gs", k_rect_gs, sizeof(k_rect_gs) - 1, L"gs_6_6");
@@ -634,6 +766,17 @@ static void test_pair2(Paths& p) {
         CHECK(same_signatures("ps5", ps5));
         d.depth = false;
         draw_pairs(p, "vs2 + ps5", vs_info, vs2, ps5, d);
+    }
+    // VS2 where PA_CL_VS_OUT_CNTL enables nothing: pos1 is dropped on both paths, nothing clips.
+    Built vs2u;
+    vs_info.vs_out_cntl = 0;
+    bool unplaced = ok && build(p, "vs2 unplaced", k_vs2, sizeof(k_vs2), vs_info, &vs2u);
+    CHECK(unplaced || !ok);
+    if (unplaced) {
+        CHECK(same_signatures("vs2 unplaced", vs2u));
+        CHECK(vs2u.hlsl_out.hlsl.data && !strstr(vs2u.hlsl_out.hlsl.data, "SV_ClipDistance"));
+        draw_pairs(p, "vs2 unplaced + ps5", vs_info, vs2u, ps5, d);
+        built_release(vs2u);
     }
     built_release(vs2);
     built_release(vs2b);

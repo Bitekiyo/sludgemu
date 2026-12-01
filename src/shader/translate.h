@@ -164,7 +164,8 @@ struct ShaderInfo {
     u16 mesh_max_primitives;
     // Vertex and mesh shaders: PA_CL_VS_OUT_CNTL. Clip distance enables in bits 7:0, cull distance
     // enables in 15:8; position exports after pos0 hold, in order, the misc vector (bit 21: point size,
-    // layer, viewport), distances 0-3 (bit 22) and distances 4-7 (bit 23), each only if enabled.
+    // layer, viewport), distances 0-3 (bit 22) and distances 4-7 (bit 23), each only if enabled;
+    // exports past the enabled vectors are dropped (TranslatedShader::dropped_position_exports).
     u32 vs_out_cntl;
     // Mesh shaders: the SGPR after the root signature's user data as the pipeline lays it out (root
     // parameters from s16, then the heap SGPRs). Translation refuses programs where this isn't
@@ -274,6 +275,11 @@ struct TranslatedShader {
     bool empty_acceleration_structure;
     // Reads title GPU memory through the address directory (SHADER_DIRECTORY_SPACE).
     bool uses_address_directory;
+    // Vertex and mesh shaders: position exports after pos0 (bit N: posN) that ShaderInfo::vs_out_cntl places
+    // no vector on, dropped as the hardware drops them. The console compiler enables a vector for every
+    // position export it makes, so a drop means the register value doesn't match the program: worth a
+    // warning.
+    u8 dropped_position_exports;
     char error[160]; // why translation failed
 };
 

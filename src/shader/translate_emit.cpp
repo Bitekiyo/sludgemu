@@ -583,9 +583,13 @@ static bool export_distances(Translator& t, u32 pos, const char* const c[4]) {
         translator_fail(t, "per-vertex misc vector (layer/viewport/point size)");
         return false;
     }
+    // No enabled vector lands on this export: the primitive assembler reads only pos0 and the vectors
+    // PA_CL_VS_OUT_CNTL enables, so the values go nowhere (neither clip, cull nor reach the pixel shader).
+    // The console compiler makes the exports and the register from one output signature, so the caller
+    // logs such a drop (TranslatedShader::dropped_position_exports).
     if (slot == POSITION_SLOT_NONE) {
-        translator_fail(t, "export to pos%u, where PA_CL_VS_OUT_CNTL 0x%08x places nothing", pos, cntl);
-        return false;
+        t.out->dropped_position_exports |= (u8)(1u << pos);
+        return true;
     }
     u32 base = slot == POSITION_SLOT_DISTANCES_0 ? 0 : 4;
     DistanceArray clip = distance_array(clip_distance_mask(cntl));

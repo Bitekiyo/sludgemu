@@ -250,13 +250,12 @@ static u32 count_bits(u64 v) {
     return n;
 }
 
-// The held slot of the spill VGPR lane a v_writelane/v_readlane at a constant lane accesses, or ~0u.
-static u32 spill_held_slot(const Translator& t, const RdnaInst& in) {
-    const RdnaOperand& v = in.op == OP_V_WRITELANE_B32 ? in.dst[0] : in.src[0];
-    u32 lane;
-    if (v.kind != OPND_VGPR || t.spill_slot[v.reg & 255] == 0xFF || !constant_lane(t, in.src[1], &lane))
+// The held slot of the spill VGPR lane a v_writelane/v_readlane (instruction `at`) parks an SGPR in or
+// reloads one from, or ~0u.
+static u32 spill_held_slot(const Translator& t, const RdnaInst& in, u32 at) {
+    u32 slot, lane;
+    if (!spill_access(t, in, at, &slot, &lane))
         return ~0u;
-    u32 slot = t.spill_slot[v.reg & 255];
     u32 index = count_bits(t.spill_lanes[slot] & ((1ull << lane) - 1));
     for (u32 k = 0; k < slot; k++)
         index += count_bits(t.spill_lanes[k]);
@@ -298,7 +297,7 @@ static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in,
         return;
     if (in.op == OP_V_WRITELANE_B32 || in.op == OP_V_READLANE_B32) {
         // Spills and reloads of SGPRs keep what they hold.
-        u32 slot = spill_held_slot(t, in);
+        u32 slot = spill_held_slot(t, in, index);
         if (in.op == OP_V_WRITELANE_B32) {
             if (slot != ~0u)
                 s.held[slot] = is_mask_register(a) ? s.held[a.reg & 127] : NO_VERSION;
