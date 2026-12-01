@@ -1418,7 +1418,7 @@ static void test_descriptor_shadow_records() {
         shadow_record(slot, nullptr, record);
         CHECK(record[0] == 0x80B3FF00u && record[1] == 0x00100000u);
         CHECK(((record[1] >> 16) & 0x3FFF) == 16 && record[2] == 64);
-        CHECK(record[4] == 0 && record[KIND_DWORD] == SHADOW_VIEW_CBV);
+        CHECK(record[4] == 0 && record[KIND_DWORD] == SHADOW_VIEW_UAV); // as every buffer view
     }
     {
         // Memory never written as a descriptor: a null view's record.
@@ -1443,6 +1443,43 @@ static void test_descriptor_shadow_records() {
         // Where the dwords 4-7 are gone (the heap that made the view), they read as zeros.
         shadow_record(slot, nullptr, record);
         CHECK(record[3] == 0x13 && record[4] == 0 && record[7] == 0);
+    }
+}
+
+// Every kind of buffer view the title makes is an unordered access view on desktop, but typed views of
+// formats the device can't load through one; the kind the title made still says whether GPU work writes
+// the memory. Copies of a slot remake the view from the plan its marker keeps.
+static void test_buffer_view_plans() {
+    struct Case {
+        ShadowViewKind made;
+        bool typed, typed_uav_load;
+        ShadowViewKind kind;
+        bool gpu_writes;
+    };
+    static const Case k_cases[] = {
+        {SHADOW_VIEW_SRV, false, false, SHADOW_VIEW_UAV, false}, // raw or structured, constant buffers
+        {SHADOW_VIEW_UAV, false, false, SHADOW_VIEW_UAV, true},
+        {SHADOW_VIEW_SRV, true, true, SHADOW_VIEW_UAV, false},  // typed, format loads through UAVs
+        {SHADOW_VIEW_SRV, true, false, SHADOW_VIEW_SRV, false}, // typed, it doesn't: stays an SRV
+        {SHADOW_VIEW_UAV, true, false, SHADOW_VIEW_UAV, true},  // made to write: a UAV all the same
+        {SHADOW_VIEW_UAV, true, true, SHADOW_VIEW_UAV, true},
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(k_cases); i++) {
+        const Case& c = k_cases[i];
+        BufferViewPlan plan = buffer_view_plan(c.made, c.typed, c.typed_uav_load);
+        CHECK(plan.kind == c.kind && plan.gpu_writes == c.gpu_writes);
+        // Through a slot marker's type word, with the other marker bits around it, and into the shadow.
+        u32 other = 2 | DESCRIPTOR_MARKER_BY_REFERENCE | 41u << DESCRIPTOR_MARKER_FORMAT_SHIFT;
+        u32 type_word = other | buffer_marker_plan_bits(plan);
+        BufferViewPlan back = buffer_marker_plan(type_word);
+        CHECK(back.kind == plan.kind && back.gpu_writes == plan.gpu_writes);
+        CHECK((type_word & ~(0xFF00u | DESCRIPTOR_MARKER_READ_ONLY)) == other);
+        u8 slot[32] = {};
+        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)type_word << 32, 0x1000};
+        memcpy(slot, marker, 16);
+        u32 record[RECORD_DWORDS];
+        shadow_record(slot, nullptr, record);
+        CHECK(record[KIND_DWORD] == (u32)c.kind);
     }
 }
 
@@ -2167,6 +2204,7 @@ void test_shader_translate() {
     test_gathers_at_a_mip();
     test_descriptors_on_paths();
     test_descriptor_shadow_records();
+    test_buffer_view_plans();
     test_image_descriptors();
     test_wave64_emission();
     test_half_interpolation();

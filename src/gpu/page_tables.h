@@ -12,10 +12,12 @@
 // taken from the CPU after each submission and copied back when the CPU next touches them.
 
 struct GpuAddress {
-    ID3D12Resource* buffer; // the segment (or window, for coherent access)
-    u64 offset;             // of the translated address within `buffer`
-    u64 desktop_address;    // desktop GPU address of the same memory
-    u64 available;          // bytes from there the same translation reaches (at least the size asked for)
+    // The segment (or window, for coherent access). Both allow unordered access: every view of title
+    // buffer memory is an unordered access view (see BufferViewPlan in hle/d3d12/descriptor_shadow.h).
+    ID3D12Resource* buffer;
+    u64 offset;          // of the translated address within `buffer`
+    u64 desktop_address; // desktop GPU address of the same memory
+    u64 available;       // bytes from there the same translation reaches (at least the size asked for)
 };
 
 enum GpuAccess {

@@ -354,22 +354,22 @@ static void mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
 
 // A title copy of a buffer view's slot keeps viewing what the view did when copied, whatever the source
 // slot holds since (titles make views in staging slots, copy them into tables and make the next ones in
-// the same slots): the view is made from the console descriptor the copy carries. The per-slot record of
-// what the slot holds (keyed like native constant buffers', with the view kind and format on top of the
-// record count) spares remaking it while the table is mirrored again.
+// the same slots): the view is made from the console descriptor the copy carries, with the plan the slot's
+// marker keeps (see BufferViewPlan). The per-slot record of what the slot holds (keyed like native constant
+// buffers', with the plan and format on top of the record count) spares remaking it while the table is
+// mirrored again.
 static void mirror_buffer_view(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
-                               bool unordered_access, DXGI_FORMAT format) {
+                               const BufferViewPlan& plan, DXGI_FORMAT format) {
     u32 descriptor[4];
     memcpy(descriptor, console + DESCRIPTOR_MARKER_BITS, sizeof(descriptor));
     u64 address = descriptor[0] | (u64)descriptor[1] << 32;
-    u64 records =
-        descriptor[2] | (u64)(unordered_access ? SHADOW_VIEW_UAV : SHADOW_VIEW_SRV) << 32 | (u64)format << 40;
+    u64 records = descriptor[2] | (u64)buffer_marker_plan_bits(plan) << 32 | (u64)format << 56;
     ConsoleDescriptorHeap::NativeView& seen = heap->native[desktop_index];
     u32 generation = gpu_window_generation();
     if (seen.generation == generation && seen.address == address && seen.records == records)
         return;
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
-    write_buffer_view_from_descriptor(unordered_access, descriptor, format, dst);
+    write_buffer_view_from_descriptor(plan, descriptor, format, dst);
     write_shadow(heap, desktop_index, console, nullptr);
     seen.address = address;
     seen.records = records;
@@ -401,10 +401,10 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
             continue; // not a descriptor of ours
         if (same_index && source == own)
             continue; // written in place, and published then
-        u32 kind = (type_word >> 8) & 0xFF;
+        BufferViewPlan plan = buffer_marker_plan(type_word);
         if (heap->native && !(type_word & (DESCRIPTOR_MARKER_IMAGE | DESCRIPTOR_MARKER_BY_REFERENCE)) &&
-            (kind == SHADOW_VIEW_SRV || kind == SHADOW_VIEW_UAV)) {
-            mirror_buffer_view(heap, d, console, kind == SHADOW_VIEW_UAV,
+            (plan.kind == SHADOW_VIEW_SRV || plan.kind == SHADOW_VIEW_UAV)) {
+            mirror_buffer_view(heap, d, console, plan,
                                (DXGI_FORMAT)(type_word >> DESCRIPTOR_MARKER_FORMAT_SHIFT));
             continue;
         }

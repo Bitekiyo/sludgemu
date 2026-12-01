@@ -25,6 +25,9 @@ ID3D12Device13* gpu_device();
 IDXGIFactory6* gpu_factory();
 // Whether the device does 64-bit atomics on typed views in the descriptor heap (after gpu_device()).
 bool gpu_int64_image_atomics();
+// Whether the device loads `format` through typed unordered access views (after gpu_device()): typed buffer
+// views of other formats stay shader resource views (see BufferViewPlan in hle/d3d12/descriptor_shadow.h).
+bool gpu_typed_uav_load(DXGI_FORMAT format);
 
 // The device's driver: a hash of the adapter's model (vendor, device, subsystem, revision) and the user
 // mode driver's version, which changes with every driver update (after gpu_device(); 0 without one).

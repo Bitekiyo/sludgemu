@@ -16,6 +16,26 @@ void shadow_buffer_descriptor(u64 base, u32 stride, u32 records, u32 out[4]) {
     out[3] = (u32)NATIVE_CBV_FORMAT_BITS;
 }
 
+BufferViewPlan buffer_view_plan(ShadowViewKind made, bool typed, bool typed_uav_load) {
+    BufferViewPlan plan;
+    plan.gpu_writes = made == SHADOW_VIEW_UAV;
+    // An unordered access view of a format the device can't load from still takes typed stores: the title
+    // made it to write.
+    plan.kind = typed && !typed_uav_load && !plan.gpu_writes ? SHADOW_VIEW_SRV : SHADOW_VIEW_UAV;
+    return plan;
+}
+
+u32 buffer_marker_plan_bits(const BufferViewPlan& plan) {
+    return (u32)plan.kind << 8 | (plan.gpu_writes ? 0u : DESCRIPTOR_MARKER_READ_ONLY);
+}
+
+BufferViewPlan buffer_marker_plan(u32 type_word) {
+    BufferViewPlan plan;
+    plan.kind = (ShadowViewKind)((type_word >> 8) & 0xFF);
+    plan.gpu_writes = !(type_word & DESCRIPTOR_MARKER_READ_ONLY);
+    return plan;
+}
+
 // --- image descriptors -------------------------------------------------------------------------------
 //
 // RDNA 2 image descriptor layout, by dword:
@@ -308,7 +328,7 @@ void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHA
     memcpy(&q1, slot + 8, 8);
     if ((q0 >> 48) == NATIVE_CBV_STRIDE_BITS && (q1 >> 32) == NATIVE_CBV_FORMAT_BITS) {
         memcpy(record, slot, 16);
-        record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_CBV;
+        record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV; // see BufferViewPlan
     } else if ((u32)q0 == DESCRIPTOR_MARKER_MAGIC) {
         u32 type_word = (u32)(q0 >> 32);
         memcpy(record, slot + DESCRIPTOR_MARKER_BITS, 16);
