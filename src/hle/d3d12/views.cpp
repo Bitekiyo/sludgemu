@@ -203,9 +203,9 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
                               u32 structure_stride, bool raw, GpuAccess access) {
     BufferView v = {};
     v.raw = raw || structure_stride != 0;
-    // An empty view reaches nothing, as a null view does; desktop D3D12 has no empty views (and the
-    // driver removes the device for one).
-    if (!num_elements)
+    // A null view (no memory, address 0) and an empty view reach nothing; desktop D3D12 has no empty views
+    // (and the driver removes the device for one).
+    if (!buffer_address || !num_elements)
         return v;
     u32 element_bytes = buffer_element_bytes(format, structure_stride, raw);
     if (element_bytes == 0) {
@@ -740,6 +740,11 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
     ConsoleResource* r = (ConsoleResource*)resource;
     if (!r && !desc)
         return; // the console API requires one or the other
+    if (!r && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        // A null buffer view: zeros, through a view of the kind every buffer view is (see BufferViewPlan).
+        write_title_buffer_srv(slot, 0, *desc);
+        return;
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC d = desc ? *desc : whole_texture_srv(r->desc);
     // A view without a texture is a null descriptor, zeros.
     u32 bits[8] = {};
@@ -770,6 +775,10 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
     if (!r && !desc)
         return;
     D3D12_UNORDERED_ACCESS_VIEW_DESC d = desc ? desktop_uav_desc(desc) : whole_texture_uav(r->desc);
+    if (!r && d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        write_title_buffer_uav(slot, 0, d, 0); // a null buffer view, raw or typed as the title made it
+        return;
+    }
     u32 bits[8] = {};
     bool image = r != nullptr;
     if (image)
