@@ -247,6 +247,37 @@ static const u32 k_gather_atomic_append[] = {
     END,
 };
 
+// The resource table's address parked in a spill VGPR (v20) that is reused after the reloads for an
+// ordinary value whose last lane is read (a reduction's result): the reloaded address keeps its meaning,
+// so the image loaded from it at a run-time offset is a heap descriptor sampled with a constant sampler.
+static const u32 k_spill_reuse_image[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xd7610014, 0x0201040c, // v_writelane_b32 v20, s12, 2
+    0xd7610014, 0x0201060d, // v_writelane_b32 v20, s13, 3
+    0xbe8c0380,             // s_mov_b32 s12, 0
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xd760000e, 0x02010514, // v_readlane_b32 s14, v20, 2
+    0xd760000f, 0x02010714, // v_readlane_b32 s15, v20, 3
+    0xbe8503a0,             // s_mov_b32 s5, 32
+    0xf40c0407, 0x0a000000, // s_load_dwordx8 s[16:23], s[14:15], s5
+    0x7e280300,             // v_mov_b32_e32 v20, v0
+    0xd7600018, 0x02013f14, // v_readlane_b32 s24, v20, 31
+    0xb0200092,             // s_movk_i32 s32, 0x92
+    0x92219682,             // s_bfm_b32 s33, 2, 22
+    0xbea203ff, 0x14500000, // s_mov_b32 s34, 0x14500000
+    0xbea30380,             // s_mov_b32 s35, 0
+    0x7e020d00,             // v_cvt_f32_u32_e32 v1, v0
+    0x7e040301,             // v_mov_b32_e32 v2, v1
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf09c0f08, 0x01040401, // image_sample_lz v[4:7], v[1:2], s[16:23], s[32:35] dmask:0xf dim:2D
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x4a080818,             // v_add_nc_u32_e32 v4, s24, v4
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    STORE_V4,
+    END,
+};
+
 // A 16-bit LDS store (a compare-exchange loop) and read, a global load through the root descriptor.
 static const u32 k_lds16_global[] = {
     0x34020081,             // v_lshlrev_b32_e32 v1, 1, v0
@@ -384,6 +415,7 @@ static bool declares(const IrShaderDesc& desc, DxilResourceClass resource_class,
 
 static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
     ShaderInfo wave32 = memory_info(32);
+    TranslatedShader hlsl = {};
 
     // No branch on the kind: one read-write heap handle, each access read once, the shadow not read at all.
     CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump));
@@ -451,10 +483,14 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(out.sampler_count == 1 && out.samplers[0].filter == 0); // the taps' point copy
     CHECK(count(dump, "atomicrmw add") == 1 && count(dump, "waveReadLaneAt") == 1);
 
+    CHECK(translate_with(ir, k_spill_reuse_image, sizeof(k_spill_reuse_image), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "waveReadLaneAt") == 1);
+    CHECK(shader_translate(k_spill_reuse_image, sizeof(k_spill_reuse_image), wave32, {32, 32}, &hlsl));
+
     CHECK(translate_with(ir, k_lds16_global, sizeof(k_lds16_global), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "cmpxchg") == 1 && count(dump, "rawBufferLoad") == 1);
 
-    TranslatedShader hlsl = {};
     CHECK(translate_with(ir, k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, false, &desc, &out,
                          &dump));
     CHECK(count(dump, "atomicrmw min") == 1);
@@ -507,6 +543,67 @@ static void test_cross_lane(IrModule* ir, IrShaderDesc* desc, TranslatedShader* 
     CHECK(strstr(dump->data, "unaryBits") == nullptr);
 }
 
+// A loop nothing leaves, entered where some lane has v0 < 20 (a console wave there would never end), whose
+// work nobody outside the wave sees: the wave ends where it enters the loop.
+static const u32 k_endless_unseen[] = {
+    0x7d880094, // v_cmp_gt_u32_e32 vcc, 20, v0
+    0xbf860001, // s_cbranch_vccz 1 (over the loop)
+    0xbf82ffff, // s_branch -1 (itself)
+    ADD_V4_V0,  STORE_V4, END,
+};
+
+// The same loop storing: what it does is seen, so it stays (and is refused).
+static const u32 k_endless_seen[] = {
+    0x7d880094, // v_cmp_gt_u32_e32 vcc, 20, v0
+    0xbf860003, // s_cbranch_vccz 3 (over the loop)
+    STORE_V4,   // buffer_store_dword v4, v2, s[0:3], 0 offen
+    0xbf82fffd, // s_branch -3 (to the store)
+    ADD_V4_V0,  STORE_V4, END,
+};
+
+// The unseen endless loop as one arm inside an outer loop that ends: the outer loop stays.
+static const u32 k_endless_in_loop[] = {
+    0xbe840380, // s_mov_b32 s4, 0
+    0x7d880094, // v_cmp_gt_u32_e32 vcc, 20, v0
+    0xbf860001, // s_cbranch_vccz 1 (over the endless loop)
+    0xbf82ffff, // s_branch -1 (itself)
+    0x80048104, // s_add_u32 s4, s4, 1
+    0xbf0a8404, // s_cmp_lt_u32 s4, 4
+    0xbf85fffa, // s_cbranch_scc1 -6 (to the v_cmp)
+    ADD_V4_V0,  STORE_V4, END,
+};
+
+static void test_endless_paths(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    CHECK(translate(ir, k_endless_unseen, sizeof(k_endless_unseen), false, desc, out, dump));
+    CHECK(count(*dump, "rawBufferStore") == 2); // one per half
+    TranslatedShader hlsl = {};
+    CHECK(shader_translate(k_endless_unseen, sizeof(k_endless_unseen), wave64_info(), {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "blocks dispatched") == nullptr);
+    hlsl.hlsl.release();
+
+    CHECK(!translate(ir, k_endless_seen, sizeof(k_endless_seen), false, desc, out, dump));
+    CHECK(strstr(out->error, "a loop with no way out") != nullptr);
+
+    CHECK(translate(ir, k_endless_in_loop, sizeof(k_endless_in_loop), false, desc, out, dump));
+    CHECK(count(*dump, "rawBufferStore") == 2 && count(*dump, "phi") >= 1);
+
+    // A pixel shader's end exports what the console never would: refused.
+    static const u32 k_endless_pixel[] = {
+        0x7d880094,             // v_cmp_gt_u32_e32 vcc, 20, v0
+        0xbf860001,             // s_cbranch_vccz 1 (over the loop)
+        0xbf82ffff,             // s_branch -1 (itself)
+        0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+        END,
+    };
+    ShaderInfo pixel = {};
+    pixel.stage = SHADER_PIXEL;
+    pixel.wave_size = 32;
+    pixel.ps_input_addr = 1u << 1; // persp center
+    pixel.resource_heap_sgpr = pixel.sampler_heap_sgpr = NO_HEAP_SGPR;
+    CHECK(!translate_with(ir, k_endless_pixel, sizeof(k_endless_pixel), pixel, false, desc, out, dump));
+    CHECK(strstr(out->error, "a loop with no way out") != nullptr);
+}
+
 void test_shader_translate_ir() {
     rdna_init();
     IrModule* ir = ir_create();
@@ -537,6 +634,7 @@ void test_shader_translate_ir() {
     CHECK(declares(desc, DXIL_CLASS_UAV, 100));
     test_memory(ir, desc, out, dump);
     test_cross_lane(ir, &desc, &out, &dump);
+    test_endless_paths(ir, &desc, &out, &dump);
 
     CHECK(translate(ir, k_mul_zero, sizeof(k_mul_zero), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "fmul") == nullptr);

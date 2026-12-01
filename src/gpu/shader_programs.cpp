@@ -571,17 +571,25 @@ static void dump_dxil(const ShaderProgram* p, const DxilBytes& dxil) {
     dump_file(p, "dxil", dxil.data, dxil.size);
 }
 
-// The pipeline's wave size (unverified) against what the code proves, where both tell; the code wins.
-static void check_wave_size(const ShaderProgram* p, const TranslatedShader& t) {
+// What the translation tells about the pipeline state it was given. The pipeline's wave size (unverified)
+// against what the code proves, where both tell; the code wins. Position exports PA_CL_VS_OUT_CNTL places
+// nothing on are dropped as the hardware would, but the console compiler never makes such a pair: the
+// register value is likely not the one the console runs with, and a clip plane or layer may be lost.
+static void check_translation(const ShaderProgram* p, const TranslatedShader& t) {
     if (p->info.wave_size && t.code_wave_size && t.code_wave_size != p->info.wave_size)
         LOG_W("gpu", "shader %016llx: launched as wave%u, but its code is wave%u", (unsigned long long)p->key,
               p->info.wave_size, t.code_wave_size);
+    if (t.dropped_position_exports)
+        LOG_W(
+            "gpu",
+            "shader %016llx: position exports 0x%x dropped: PA_CL_VS_OUT_CNTL 0x%08x places nothing on them",
+            (unsigned long long)p->key, t.dropped_position_exports, p->info.vs_out_cntl);
 }
 
 // Translates the program to HLSL in `t`; false (logged, and the HLSL released) if it can't be.
 static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
     bool translated = shader_translate(p->code, p->code_size, p->info, g_target, t);
-    check_wave_size(p, *t);
+    check_translation(p, *t);
     if (!translated) {
         LOG_W("gpu", "shader %016llx: translation failed: %s", (unsigned long long)p->key, t->error);
         dump(p, t->hlsl.data, t->error);
@@ -818,7 +826,7 @@ static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader*
         note_fallback(p, "IR front end", t->error);
         return DXIL_REFUSED;
     }
-    check_wave_size(p, *t);
+    check_translation(p, *t);
     char error[256];
     w.dxil.clear();
     if (!dxil_from_ir(w.lowering, w.ir, w.ir_desc->desc, g_dxil_hash, &w.dxil, error, sizeof(error))) {

@@ -521,7 +521,8 @@ static const u32 k_alu16_lds_program[] = {
 
 // Program J: one console wave of 64 lanes, regions as in program A. A spill VGPR (v10) that holds an
 // ordinary value before the spills and others after the reloads, as register allocators reuse them:
-// SGPRs parked in a lane of each half come back, and the ordinary values (one of them DPP) stay whole.
+// SGPRs parked in a lane of each half come back, and the ordinary values (one of them DPP) stay whole,
+// lanes of the last one read with v_readlane_b32 (as a wave reduction's result is read).
 static const u32 k_spill_reuse_program[] = {
     0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
     0xbe830380,             // 0x4: s_mov_b32 s3, 0
@@ -544,7 +545,12 @@ static const u32 k_spill_reuse_program[] = {
     0xe0701100, 0x80000a02, // 0x68: buffer_store_dword v10, v2, s[0:3], 0 offen offset:256
     0x7e1402fa, 0xff091101, // 0x70: v_mov_b32_dpp v10, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1
     0xe0701200, 0x80000a02, // 0x78: buffer_store_dword v10, v2, s[0:3], 0 offen offset:512
-    0xbf810000,             // 0x80: s_endpgm
+    0xd7600008, 0x02017f0a, // 0x80: v_readlane_b32 s8, v10, 63
+    0xd7600009, 0x0201230a, // 0x88: v_readlane_b32 s9, v10, 17
+    0x80080908,             // 0x90: s_add_u32 s8, s8, s9
+    0x7e140208,             // 0x94: v_mov_b32 v10, s8
+    0xe0701300, 0x80000a02, // 0x98: buffer_store_dword v10, v2, s[0:3], 0 offen offset:768
+    0xbf810000,             // 0xa0: s_endpgm
 };
 
 // Program L: one console wave of 64 lanes, regions as in program A. v_rndne_f32 of constants (ties at
@@ -1362,6 +1368,8 @@ static u32 spill_reuse_expected(u32 r, u32 i) {
         return 0x3333 + i;
     case 2: // row_shr:1 with bound_ctrl: the first lane of each row of 16 reads 0
         return (i & 15) ? i - 1 : 0;
+    case 3: // lanes 63 and 17 of that: 62 + 16
+        return 78;
     default:
         return UNWRITTEN;
     }

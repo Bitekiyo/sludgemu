@@ -227,6 +227,150 @@ static bool build_blocks(Program& p, char* error, usize error_size) {
     return true;
 }
 
+// Whether others can see what an instruction does: memory and LDS writes and atomics, exports, messages,
+// barriers, traps, calls (unknown code). An allowlist of what stays inside the wave (scalar and vector
+// ALU work, interpolation, loads); anything else counts as seen.
+static bool seen_outside_wave(const RdnaInst& in) {
+    const char* name = rdna_op_name(in.op);
+    switch (rdna_op_encoding(in.op)) {
+    case ENC_SOP1:
+    case ENC_SOP2:
+    case ENC_SOPC:
+        return in.op == OP_S_SWAPPC_B64;
+    case ENC_SOPK:
+        return in.op == OP_S_CALL_B64;
+    case ENC_SOPP:
+        return in.op == OP_S_BARRIER || in.op == OP_S_SENDMSG || in.op == OP_S_SENDMSGHALT ||
+               in.op == OP_S_TRAP || in.op == OP_S_TTRACEDATA || in.op == OP_S_TTRACEDATA_IMM ||
+               in.op == OP_S_SETHALT;
+    case ENC_VOP1:
+    case ENC_VOP2:
+    case ENC_VOPC:
+    case ENC_VOP3:
+    case ENC_VOP3P:
+    case ENC_VINTRP:
+        return false;
+    case ENC_SMEM:
+        return strncmp(name, "s_load_", 7) != 0 && strncmp(name, "s_buffer_load_", 14) != 0;
+    case ENC_MUBUF:
+    case ENC_MTBUF:
+        return stores_data(in) || in.mem.lds || strstr(name, "_load_") == nullptr;
+    case ENC_MIMG:
+        return stores_data(in);
+    case ENC_FLAT:
+    case ENC_GLOBAL:
+        return strstr(name, "_load_") == nullptr || strstr(name, "atomic") != nullptr;
+    case ENC_DS:
+        return strncmp(name, "ds_read", 7) != 0 && in.op != OP_DS_SWIZZLE_B32 && in.op != OP_DS_PERMUTE_B32 &&
+               in.op != OP_DS_BPERMUTE_B32 && in.op != OP_DS_NOP;
+    default:
+        return true;
+    }
+}
+
+// Compilers sometimes leave paths that never end: a long branch back to the wrong place (a trampoline
+// returning to the `then` arm's own start instead of the `else` arm) makes a loop nothing leaves. A
+// console wave that takes such a path runs on forever, and if nothing it does there is seen outside the
+// wave, the wave ending where it enters the path leaves everything exactly as the console would (memory,
+// LDS, the other waves) - except that the dispatch completes, where the console GPU would hang. The
+// desktop compiler rejects loops without a way out and a desktop GPU would hang on them, so each edge
+// from a block that can still reach the program's end into such a path goes to an s_endpgm appended to
+// the program instead, and the path is never reached. Compute programs only: a graphics or mesh
+// program's end exports outputs the console never would. Paths whose work is seen stay (the IR front end
+// refuses them).
+static bool end_endless_paths(Program& p, bool compute, char* error, usize error_size) {
+    enum : u8 { REACHES_END = 1, REACHES_SEEN = 2 };
+    if (!compute || p.count == 0)
+        return true;
+    u8* state = (u8*)calloc(p.block_count, 1);
+    if (!state) {
+        snprintf(error, error_size, "out of memory");
+        return false;
+    }
+    // Which blocks can reach the end: a backward fixpoint over the edges (blocks are in code order and
+    // most edges go forward, so it settles in a few passes). A conditional jump at the last instruction
+    // falls through to the end (next[1] < 0).
+    bool endless = false;
+    for (u32 pass = 0; pass < 2; pass++) {
+        u8 bit = pass == 0 ? REACHES_END : REACHES_SEEN;
+        for (u32 b = 0; b < p.block_count; b++) {
+            const Block& blk = p.blocks[b];
+            const RdnaInst& last = p.insts[blk.end - 1];
+            bool seed = false;
+            if (pass == 0) {
+                seed = blk.next[0] < 0 || (is_jump(last) && !is_unconditional_jump(last) && blk.next[1] < 0);
+            } else {
+                for (u32 i = blk.first; i < blk.end && !seed; i++)
+                    seed = seen_outside_wave(p.insts[i]);
+            }
+            if (seed)
+                state[b] |= bit;
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (u32 b = p.block_count; b-- > 0;)
+                for (u32 k = 0; k < 2; k++) {
+                    s32 n = p.blocks[b].next[k];
+                    if (n >= 0 && (state[n] & bit) && !(state[b] & bit)) {
+                        state[b] |= bit;
+                        changed = true;
+                    }
+                }
+        }
+        if (pass == 0) {
+            // The common case: every block can reach the end, nothing to look for.
+            for (u32 b = 0; b < p.block_count && !endless; b++)
+                endless = !(state[b] & REACHES_END);
+            if (!endless)
+                break;
+        }
+    }
+    u32 retargets = 0;
+    if (endless && (state[0] & REACHES_END)) {
+        for (u32 b = 0; b < p.block_count; b++)
+            for (u32 k = 0; k < 2; k++) {
+                s32 n = p.blocks[b].next[k];
+                if ((state[b] & REACHES_END) && n >= 0 && state[n] == 0)
+                    retargets++;
+            }
+    }
+    if (retargets == 0) {
+        free(state);
+        return true;
+    }
+    // decode_program leaves room for one more instruction, build_blocks for its block number. No branch
+    // targets its offset (past the decoded code), which keeps the offsets sorted.
+    static const u32 k_endpgm = 0xBF810000u;
+    Block* blocks = (Block*)realloc(p.blocks, sizeof(Block) * (p.block_count + 1));
+    if (blocks)
+        p.blocks = blocks;
+    if (!blocks || p.count >= p.capacity || !rdna_decode(&k_endpgm, 1, 0, &p.insts[p.count])) {
+        free(state);
+        snprintf(error, error_size, "cannot append an s_endpgm (out of memory)");
+        return false;
+    }
+    const RdnaInst& last = p.insts[p.count - 1];
+    RdnaInst& end = p.insts[p.count];
+    end.offset = last.offset + last.dwords * 4u;
+    s32 end_block = (s32)p.block_count;
+    for (u32 b = 0; b < p.block_count; b++)
+        for (u32 k = 0; k < 2; k++) {
+            s32 n = p.blocks[b].next[k];
+            if ((state[b] & REACHES_END) && n >= 0 && state[n] == 0)
+                p.blocks[b].next[k] = end_block;
+        }
+    Block& blk = p.blocks[p.block_count];
+    memset(&blk, 0, sizeof(blk));
+    blk.first = p.count;
+    blk.end = p.count + 1;
+    blk.next[0] = blk.next[1] = -1;
+    p.block_of[p.count] = p.block_count;
+    p.count++;
+    p.block_count++;
+    free(state);
+    return true;
+}
+
 // --- static register tags ----------------------------------------------------------------------------
 
 static Tag tag_of(const TagState& s, const RdnaOperand& o, u32 part = 0) {
@@ -553,6 +697,19 @@ bool constant_lane(const Translator& t, const RdnaOperand& o, u32* lane) {
     return true;
 }
 
+bool spill_access(const Translator& t, const RdnaInst& in, u32 index, u32* slot, u32* lane) {
+    bool write = in.op == OP_V_WRITELANE_B32;
+    if (!write && in.op != OP_V_READLANE_B32)
+        return false;
+    const RdnaOperand& v = write ? in.dst[0] : in.src[0];
+    if (v.kind != OPND_VGPR || t.spill_slot[v.reg & 255] == 0xFF || !constant_lane(t, in.src[1], lane))
+        return false;
+    if (!write && index != ~0u && t.lane_read_value && t.lane_read_value[index])
+        return false;
+    *slot = t.spill_slot[v.reg & 255];
+    return true;
+}
+
 static void clear_spill(const Translator& t, TagState& s, const RdnaOperand& o, u32 part) {
     if (o.kind != OPND_VGPR)
         return;
@@ -667,7 +824,7 @@ bool copies_tags(const Translator& t, const TagState& s, const RdnaInst& in, u32
         return true;
     if (selects_descriptors(s, in))
         return true;
-    u32 lane;
+    u32 slot, lane;
     switch (in.op) {
     case OP_S_MOV_B32:
     case OP_S_CMOV_B32:
@@ -679,8 +836,7 @@ bool copies_tags(const Translator& t, const TagState& s, const RdnaInst& in, u32
     case OP_V_READFIRSTLANE_B32:
         return plain_vector_move(in);
     case OP_V_WRITELANE_B32: // into a spill slot, which keeps the tag; elsewhere one lane of a value
-        return in.dst[0].kind == OPND_VGPR && t.spill_slot[in.dst[0].reg & 255] != 0xFF &&
-               constant_lane(t, in.src[1], &lane);
+        return spill_access(t, in, inst_idx, &slot, &lane);
     default:
         return false;
     }
@@ -1138,15 +1294,12 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_V_READLANE_B32: {
         Tag rt = TAG_NONE;
         u32 rd = NO_DESCRIPTOR;
-        u32 lane = 0;
-        if (in.src[0].kind == OPND_VGPR) {
-            u8 slot = t.spill_slot[in.src[0].reg & 255];
-            if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
-                rt = s.spill_tag[slot][lane];
-                rd = s.spill_desc[slot][lane];
-            } else {
-                rt = tag_of(s, in.src[0]);
-            }
+        u32 slot, lane;
+        if (spill_access(t, in, inst_idx, &slot, &lane)) {
+            rt = s.spill_tag[slot][lane];
+            rd = s.spill_desc[slot][lane];
+        } else if (in.src[0].kind == OPND_VGPR) {
+            rt = tag_of(s, in.src[0]);
         }
         set_tag(s, in.dst[0], 0, rt);
         set_descriptor(s, in.dst[0], 0, rd);
@@ -1155,9 +1308,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_V_WRITELANE_B32: {
         if (in.dst[0].kind == OPND_VGPR) {
             u32 r = in.dst[0].reg & 255;
-            u8 slot = t.spill_slot[r];
-            u32 lane = 0;
-            if (slot != 0xFF && constant_lane(t, in.src[1], &lane)) {
+            u32 slot, lane;
+            if (spill_access(t, in, inst_idx, &slot, &lane)) {
                 s.spill_tag[slot][lane] = tag_of(s, in.src[0]);
                 s.spill_desc[slot][lane] = (u16)descriptor_of(s, in.src[0]);
             } else {
@@ -1330,12 +1482,15 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
             u32 at = descriptor_of(s, in.src[0]);
             if (at != NO_DESCRIPTOR && null_soffset && in.mem.offset >= 0)
                 first = at * slot + (u32)in.mem.offset;
-        } else if (tag_kind(base) == TAG_VB_TABLE && in.src[1].kind == OPND_SPECIAL &&
-                   in.src[1].reg == SRC_NULL && in.mem.offset % 16 == 0)
-            result = make_tag(TAG_VB_DESC, (u32)in.mem.offset / 16);
+        }
+        // Vertex buffer descriptors are 16 bytes: a load can cover several (s_load_dwordx8 at 0x20 =
+        // slots 2 and 3), so each dword is tagged with the slot it belongs to.
+        bool vb_table =
+            tag_kind(base) == TAG_VB_TABLE && null_soffset && in.mem.offset >= 0 && in.mem.offset % 16 == 0;
         (void)hi;
         for (u32 i = 0; i < in.dst[0].count; i++) {
-            set_tag(s, in.dst[0], i, result);
+            Tag tag = vb_table ? make_tag(TAG_VB_DESC, ((u32)in.mem.offset + 4 * i) / 16) : result;
+            set_tag(s, in.dst[0], i, tag);
             set_descriptor(s, in.dst[0], i, first == NO_DESCRIPTOR ? NO_DESCRIPTOR : (first + 4 * i) / slot);
         }
         return;
@@ -1861,14 +2016,25 @@ static bool is_spill_access(const Translator& t, const RdnaInst& in) {
     return false;
 }
 
-// Moves the reach over one instruction, adding to `mixed` the registers it reads a value of the other
-// kind from.
-static void spill_reach_transfer(const Translator& t, const RdnaInst& in, const u32* candidates, u32 count,
-                                 SpillReach& s, VgprSet& mixed) {
+// Moves the reach over one instruction (instruction `index`), adding to `mixed` the registers it reads a
+// value of the other kind from, and flagging in `value_read` the lane reads of candidates that read
+// another write's value.
+static void spill_reach_transfer(const Translator& t, const RdnaInst& in, u32 index, const u32* candidates,
+                                 u32 count, const VgprSet& candidate, SpillReach& s, VgprSet& mixed,
+                                 u8* value_read) {
     if (is_spill_access(t, in)) {
         if (in.op == OP_V_READLANE_B32) {
-            if (vgpr_set_has(s.other, in.src[0].reg))
-                vgpr_set_put(mixed, in.src[0].reg, true);
+            // A reload reads what a spill left; a lane read of a value something else wrote is the
+            // register's other use (compilers read a wave reduction's result with v_readlane_b32 at the
+            // last lane). Either alone keeps the uses apart; both reaching one read mix them. Registers
+            // only lane accesses touch aren't candidates: their reads stay reloads (the value at the
+            // start reaches the first ones).
+            u32 r = in.src[0].reg;
+            if (vgpr_set_has(candidate, r) && vgpr_set_has(s.other, r)) {
+                value_read[index] = 1;
+                if (vgpr_set_has(s.spill, r))
+                    vgpr_set_put(mixed, r, true);
+            }
         } else {
             vgpr_set_put(s.spill, in.dst[0].reg, true);
             vgpr_set_put(s.other, in.dst[0].reg, false);
@@ -1897,20 +2063,26 @@ static void spill_reach_transfer(const Translator& t, const RdnaInst& in, const 
 // apart, and each part can keep its own variables, if no value a spill left is read by another
 // instruction and no value anything else wrote (or the value at the start) by a reload: a forward pass
 // over which kinds of writes reach each point. Writes as a whole register count here, which the spills
-// of compilers' live ranges are. Sets `apart` for the `candidates` that pass.
-static bool find_spills_apart(const Translator& t, const u32* candidates, u32 count, bool* apart) {
+// of compilers' live ranges are. Sets `apart` for the `candidates` that pass, and t.lane_read_value for
+// the lane reads that read their other use. Flags set during the fixpoint stay right: reach only grows,
+// so a read another write reaches still does at the end, and of registers that stay apart no spill
+// reaches a flagged read (that would have mixed them).
+static bool find_spills_apart(Translator& t, const u32* candidates, u32 count, bool* apart) {
     const Program& p = t.program;
     SpillReach* entry = (SpillReach*)calloc(p.block_count, sizeof(SpillReach));
     if (!entry)
         return false;
     memset(&entry[0].other, 0xFF, sizeof(entry[0].other));
-    VgprSet mixed = {};
+    VgprSet mixed = {}, candidate = {};
+    for (u32 c = 0; c < count; c++)
+        vgpr_set_put(candidate, candidates[c], true);
     for (bool changed = true; changed;) {
         changed = false;
         for (u32 b = 0; b < p.block_count; b++) {
             SpillReach s = entry[b];
             for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-                spill_reach_transfer(t, p.insts[i], candidates, count, s, mixed);
+                spill_reach_transfer(t, p.insts[i], i, candidates, count, candidate, s, mixed,
+                                     t.lane_read_value);
             for (u32 k = 0; k < 2; k++) {
                 s32 n = p.blocks[b].next[k];
                 if (n < 0)
@@ -1941,6 +2113,8 @@ static void find_spill_vgprs(Translator& t) {
     memset(t.spill_slot, 0xFF, sizeof(t.spill_slot));
     memset(t.spill_lanes, 0, sizeof(t.spill_lanes));
     t.spill_vgpr_count = 0;
+    free(t.lane_read_value);
+    t.lane_read_value = nullptr;
     bool written[256] = {}, other[256] = {};
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
@@ -1978,8 +2152,11 @@ static void find_spill_vgprs(Translator& t) {
         if (written[r] && other[r])
             candidates[count++] = r;
     bool apart[256] = {};
-    if (count)
-        find_spills_apart(t, candidates, count, apart); // out of memory: none apart
+    if (count) {
+        t.lane_read_value = (u8*)calloc(p.count + 1, 1);
+        if (t.lane_read_value)
+            find_spills_apart(t, candidates, count, apart); // out of memory: none apart
+    }
     // Registers only lane accesses touch take the slots first: a register shared with other uses must
     // not push one of them out (which would lose the tags parked in it).
     for (u32 pass = 0; pass < 2; pass++) {
@@ -1993,12 +2170,9 @@ static void find_spill_vgprs(Translator& t) {
     }
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
-        if (in.op != OP_V_WRITELANE_B32 && in.op != OP_V_READLANE_B32)
-            continue;
-        const RdnaOperand& v = in.op == OP_V_WRITELANE_B32 ? in.dst[0] : in.src[0];
-        u32 lane;
-        if (v.kind == OPND_VGPR && t.spill_slot[v.reg & 255] != 0xFF && constant_lane(t, in.src[1], &lane))
-            t.spill_lanes[t.spill_slot[v.reg & 255]] |= 1ull << lane;
+        u32 slot, lane;
+        if (spill_access(t, in, i, &slot, &lane))
+            t.spill_lanes[slot] |= 1ull << lane;
     }
 }
 
@@ -2331,6 +2505,7 @@ void translate_release(Translator& t) {
     free(t.xor_swap_role);
     free(t.live_in);
     free(t.lane_write);
+    free(t.lane_read_value);
     t.body.release();
 }
 
@@ -2410,7 +2585,8 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.code_size = size;
     t.keep_exec_guards = keep_exec_guards;
     bool ok = decode_program(code, size, t.program, out->error, sizeof(out->error)) &&
-              build_blocks(t.program, out->error, sizeof(out->error));
+              build_blocks(t.program, out->error, sizeof(out->error)) &&
+              end_endless_paths(t.program, info.stage == SHADER_COMPUTE, out->error, sizeof(out->error));
     // Ray tracing programs walk the acceleration structure's console memory themselves (see TAG_BVH), which
     // no desktop structure has the layout of. Until they are lifted onto desktop ray queries, they run
     // against an empty structure: whatever node they ask about holds nothing, and every ray misses.

@@ -15,7 +15,10 @@
 // it leaves passes it on. Conditions are evaluated where the blocks end, as with the dispatcher, so the
 // lanes of a wave all go the same way. Graphs that are not reducible (a loop entered at more than one
 // block), which compilers don't produce, fall back to the dispatcher: a loop over a switch on the block
-// number. So do graphs with a loop that nothing leaves, which the desktop compiler rejects.
+// number. So do graphs with a loop that nothing leaves, which the desktop compiler rejects (compute
+// programs' endless paths that nothing outside the wave sees were already ended where they are entered,
+// see end_endless_paths in translate.cpp; what is left are endless paths that write memory, and those of
+// graphics and mesh programs).
 
 #include <stdlib.h>
 #include <string.h>
@@ -300,7 +303,8 @@ static bool flow_loops(Flow& f) {
 
 // Whether every loop has a way out: an edge leaving it, or the program's end. The desktop compiler
 // rejects a loop without one (a console program that got there would never end, but may never get
-// there), while the dispatcher's loop always has one.
+// there), while the dispatcher's loop always has one. Compute programs only have such loops where what
+// they do is seen outside the wave (end_endless_paths ended the others at their entry).
 static bool flow_loops_leave(Flow& f, const Program& p) {
     for (u32 i = 0; i < f.reached; i++) {
         u32 b = f.rpo[i];

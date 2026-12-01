@@ -8,7 +8,7 @@
 // The shader object, after decompression. Version 0x101 lays out:
 //   +0x00 "FSSM", +0x04 version, +0x08 size
 //   +0xC0 code offset (from +0x10), +0xC8 code size
-//   vertex shaders: +0x2A8 SPI_SHADER_PGM_RSRC2 of the hardware vertex stage
+//   vertex shaders: +0x2A8 SPI_SHADER_PGM_RSRC2 of the hardware vertex stage, +0x2B4 PA_CL_VS_OUT_CNTL
 //   pixel shaders:  +0x23C SPI_SHADER_PGM_RSRC2, +0x248 SPI_PS_INPUT_ADDR, +0x250 CB_SHADER_MASK,
 //                   +0x25C export patch size (dwords), +0x260 the export patches: per exported
 //                   render target, the patch's code offset (dwords), then one variant per export
@@ -19,6 +19,7 @@
 #define OBJECT_CODE_SIZE      0xC8
 #define OBJECT_CODE_BASE      0x10
 #define VS_RSRC2              0x2A8
+#define VS_OUT_CNTL           0x2B4
 #define PS_RSRC2              0x23C
 #define PS_INPUT_ADDR         0x248
 #define PS_TARGET_MASK        0x250
@@ -153,6 +154,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
 
     if (stage == SHADER_VERTEX) {
         out->user_sgprs = (u8)((read_u32(object + VS_RSRC2) >> 1) & 31);
+        out->vs_out_cntl = read_u32(object + VS_OUT_CNTL);
         u32 isg_size = 0;
         const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
         if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count)) {

@@ -298,6 +298,10 @@ struct Translator {
     u8 spill_vgpr_count;
     u8 spill_slot[256];
     u64 spill_lanes[SHADER_MAX_SPILL_VGPRS];
+    // Per instruction (see find_spills_apart): 1 for a v_readlane_b32 at a constant lane of a spill VGPR
+    // that reads what ordinary instructions left in the register (a wave reduction's result, say), not a
+    // parked SGPR. Null: none.
+    u8* lane_read_value;
     // Descriptors at known places that the program writes or samples through (find_slot_uses); with
     // more than fit, the rest count as unknown.
     SlotUse slot_uses[SHADER_MAX_SLOT_USES];
@@ -393,6 +397,9 @@ inline bool in_xor_swap(const Translator& t) {
 // A v_readlane/v_writelane lane operand known at translation time (a literal or inline integer), in the
 // wave's lane range.
 bool constant_lane(const Translator& t, const RdnaOperand& o, u32* lane);
+// The spill slot and lane the v_writelane_b32/v_readlane_b32 at instruction `index` (~0u: unknown) parks
+// an SGPR in or reloads one from (see find_spill_vgprs); false for any other lane access.
+bool spill_access(const Translator& t, const RdnaInst& in, u32 index, u32* slot, u32* lane);
 // Wave64 programs: whether the v_readlane_b32 at instruction `index` reads an upper lane holding the result
 // of a whole-wave reduction as compilers emit it; `*combine` is the VALU operation it combines lanes with.
 // translate.cpp
@@ -502,7 +509,7 @@ u32 program_lds_bytes(const Translator& t);
 // Clip and cull distances, by PA_CL_VS_OUT_CNTL: position exports after pos0 hold, in this order and
 // each only if enabled, the misc vector (point size, edge flag, layer, viewport), distances 0-3 and
 // distances 4-7. A distance clips if its clip bit is set, else culls if its cull bit is, else nothing
-// uses it.
+// uses it. An export after pos0 that no enabled vector lands on is not read at all (dropped).
 #define VS_OUT_MISC_VECTOR (1u << 21)
 #define VS_OUT_DISTANCES_0 (1u << 22)
 #define VS_OUT_DISTANCES_4 (1u << 23)
@@ -565,6 +572,16 @@ struct FormatLayout {
 };
 
 bool vertex_format_layout(u32 format, FormatLayout* out);
+
+// Where the bytes a vertex fetch through `slot` reads at `offset` in the vertex come from: the layout
+// element, its layout, and the component (formatted fetches) or dword (raw ones) they start at. A formatted
+// fetch converts components of the element holding its bytes. A raw fetch reads bytes as they are, which a
+// raw element (raw_element_format) read from the same start reads too, whichever element or padding they
+// belong to: a raw fetch's dword is placed in the element its previous dword went to (`previous`, ~0u for
+// the first) while within that element's first four dwords, and else in the element holding it. False if
+// the bytes can't be placed (with the reason if `report`).
+bool vertex_fetch_place(Translator& t, const RdnaInst& in, u32 slot, u32 offset, u32 previous, bool report,
+                        u32* element, FormatLayout* layout, u32* first);
 
 // --- memory decisions shared by the front ends (translate_memory.cpp) ---------------------------------
 //
@@ -691,6 +708,9 @@ static const u8 k_dim_grads[8] = {1, 2, 3, 2, 1, 2, 2, 2};
 // Whether an instruction writes its data registers to memory (stores and atomics), and the check that
 // none of them holds a loaded descriptor dword (translated code would store its heap address).
 bool stores_data(const RdnaInst& in);
+// A buffer access through a vertex buffer descriptor (TAG_VB_DESC): false (and fails) if its registers
+// hold dwords of different slots' descriptors. translate_memory.cpp
+bool vertex_descriptor_whole(Translator& t, const RdnaInst& in);
 bool check_stored_registers(Translator& t, const RdnaInst& in, const RdnaOperand& o);
 // Whether an image instruction's translation takes derivatives across the quad (an implicit LOD): it
 // reads its address registers in the neighbouring lanes too. translate_memory.cpp

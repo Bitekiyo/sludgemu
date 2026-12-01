@@ -330,11 +330,11 @@ static bool prepare_pixel(IrTranslator& x) {
 
 // --- vertex shader inputs ----------------------------------------------------------------------------
 
-// The layout element a vertex fetch reads (emit_vertex_fetch's decisions) and where in it: `first` is the
-// component (formatted fetches) or dword (raw ones) it starts at. False where emit_vertex_fetch fails, with
-// its message if `report`.
-static bool vertex_fetch_element(Translator& t, const RdnaInst& in, u32 slot, bool report, u32* element,
-                                 FormatLayout* layout, u32* first) {
+// The layout element the bytes a vertex fetch reads at `offset` in the vertex belong to and where in it
+// (emit_vertex_fetch's decisions, vertex_fetch_place): `previous` is the element the fetch's previous dword
+// went to, ~0u for its first. False where emit_vertex_fetch fails, with its message if `report`.
+static bool vertex_fetch_element(Translator& t, const RdnaInst& in, u32 slot, u32 offset, u32 previous,
+                                 bool report, u32* element, FormatLayout* layout, u32* first) {
     if (t.info->stage != SHADER_VERTEX || is_store(in.op) || in.mem.offen || is_d16_format(in.op)) {
         if (report)
             translator_fail(t, "unexpected access through a vertex buffer descriptor at 0x%x", in.offset);
@@ -346,36 +346,7 @@ static bool vertex_fetch_element(Translator& t, const RdnaInst& in, u32 slot, bo
             translator_fail(t, "vertex fetch with a register offset at 0x%x", in.offset);
         return false;
     }
-    *element = ~0u;
-    u32 offset = (u32)in.mem.offset;
-    for (u32 i = 0; i < t.info->element_count; i++) {
-        const VertexElement& e = t.info->elements[i];
-        FormatLayout l;
-        if (e.slot != slot || !vertex_format_layout(e.format, &l))
-            continue;
-        if (offset >= e.offset && offset < e.offset + (u32)l.components * l.component_bytes) {
-            *element = i;
-            *layout = l;
-        }
-    }
-    if (*element == ~0u) {
-        if (report)
-            translator_fail(t, "vertex fetch of slot %u offset %d matches no input element", slot,
-                            in.mem.offset);
-        return false;
-    }
-    u32 at = offset - t.info->elements[*element].offset; // bytes into the element
-    if (is_format_access(in.op)) {
-        at = layout->component_bytes ? at / layout->component_bytes : 0;
-    } else if (at % 4) {
-        if (report)
-            translator_fail(t, "raw vertex fetch inside a dword at 0x%x", in.offset);
-        return false;
-    } else {
-        at /= 4;
-    }
-    *first = at;
-    return true;
+    return vertex_fetch_place(t, in, slot, offset, previous, report, element, layout, first);
 }
 
 // What emit_vertex_fetch records about the element (before its own checks after that).
@@ -432,12 +403,15 @@ static bool prepare_vertex(IrTranslator& x) {
             const RdnaInst& in = p.insts[i];
             if ((in.enc == ENC_MUBUF || in.enc == ENC_MTBUF) && in.op != OP_BUFFER_GL0_INV &&
                 in.op != OP_BUFFER_GL1_INV && tag_kind(tags->sgpr[in.src[1].reg & 127]) == TAG_VB_DESC) {
-                u32 element, first;
+                u32 element = ~0u, first;
                 FormatLayout layout;
                 u32 slot = tag_payload(tags->sgpr[in.src[1].reg & 127]);
-                if (vertex_fetch_element(t, in, slot, false, &element, &layout, &first)) {
-                    bool typed = is_format_access(in.op);
-                    note_fetch(t, element, typed, layout, typed ? 4 : first + buffer_dwords(in));
+                bool typed = is_format_access(in.op);
+                for (u32 d = 0; d < (typed ? 1 : buffer_dwords(in)); d++) {
+                    u32 offset = (u32)in.mem.offset + 4 * d;
+                    if (!vertex_fetch_element(t, in, slot, offset, element, false, &element, &layout, &first))
+                        break;
+                    note_fetch(t, element, typed, layout, typed ? 4 : first + 1);
                 }
             } else if (in.op == OP_S_SWAPPC_B64 && has_fetch_subroutine(t)) {
                 note_fetch_subroutine(t, false);
@@ -644,9 +618,13 @@ static bool export_distances(IrTranslator& x, u32 pos, const IrVal c[4]) {
         translator_fail(t, "per-vertex misc vector (layer/viewport/point size)");
         return false;
     }
+    // No enabled vector lands on this export: the primitive assembler reads only pos0 and the vectors
+    // PA_CL_VS_OUT_CNTL enables, so the values go nowhere (neither clip, cull nor reach the pixel shader).
+    // The console compiler makes the exports and the register from one output signature, so the caller
+    // logs such a drop (TranslatedShader::dropped_position_exports).
     if (slot == POSITION_SLOT_NONE) {
-        translator_fail(t, "export to pos%u, where PA_CL_VS_OUT_CNTL 0x%08x places nothing", pos, cntl);
-        return false;
+        t.out->dropped_position_exports |= (u8)(1u << pos);
+        return true;
     }
     u32 base = slot == POSITION_SLOT_DISTANCES_0 ? 0 : 4;
     DistanceArray clip = distance_array(clip_distance_mask(cntl));
@@ -759,29 +737,36 @@ static IrVal element_component(IrTranslator& x, u32 element, u32 component) {
 
 bool ti_emit_vertex_fetch(IrTranslator& x, const RdnaInst& in, u32 slot) {
     Translator& t = x.t;
-    u32 element, first;
-    FormatLayout layout;
-    if (!vertex_fetch_element(t, in, slot, true, &element, &layout, &first))
-        return false;
     bool typed = is_format_access(in.op);
     u32 dwords = buffer_dwords(in);
-    if ((t.out->vertex_element_mask & (1u << element)) && t.fetch_typed[element] != typed) {
-        translator_fail(t, "vertex element %u fetched both raw and formatted", element);
-        return false;
-    }
-    note_fetch(t, element, typed, layout, typed ? 4 : first + dwords);
-    if (first + dwords > 4) {
-        translator_fail(t, "vertex fetch past its element at 0x%x", in.offset);
-        return false;
-    }
-    if (x.input_id[element] == NO_ELEMENT || t.vs_fetch_components[element] > 4) {
-        translator_fail(t, "IR: vertex element %u fetched at 0x%x without its declaration", element,
-                        in.offset);
-        return false;
-    }
-    for (u32 i = 0; i < dwords; i++) {
-        u32 c = typed ? (first + i < layout.components ? layout.order[first + i] : first + i) : first + i;
-        ti_write_vgpr(x, in, in.dst[0].reg + i, element_component(x, element, c & 3));
+    // A formatted fetch converts components of one element; a raw one is placed a dword at a time
+    // (vertex_fetch_place).
+    u32 element = ~0u;
+    for (u32 d = 0; d < (typed ? 1 : dwords); d++) {
+        u32 first;
+        FormatLayout layout;
+        if (!vertex_fetch_element(t, in, slot, (u32)in.mem.offset + 4 * d, element, true, &element, &layout,
+                                  &first))
+            return false;
+        if ((t.out->vertex_element_mask & (1u << element)) && t.fetch_typed[element] != typed) {
+            translator_fail(t, "vertex element %u fetched both raw and formatted", element);
+            return false;
+        }
+        u32 count = typed ? dwords : 1;
+        note_fetch(t, element, typed, layout, typed ? 4 : first + 1);
+        if (first + count > 4) {
+            translator_fail(t, "vertex fetch past its element at 0x%x", in.offset);
+            return false;
+        }
+        if (x.input_id[element] == NO_ELEMENT || t.vs_fetch_components[element] > 4) {
+            translator_fail(t, "IR: vertex element %u fetched at 0x%x without its declaration", element,
+                            in.offset);
+            return false;
+        }
+        for (u32 i = 0; i < count; i++) {
+            u32 c = typed ? (first + i < layout.components ? layout.order[first + i] : first + i) : first;
+            ti_write_vgpr(x, in, in.dst[0].reg + d + i, element_component(x, element, c & 3));
+        }
     }
     return true;
 }

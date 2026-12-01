@@ -728,6 +728,7 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
     info.stage = SHADER_VERTEX;
     console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = vs.user_sgprs;
+    info.vs_out_cntl = vs.vs_out_cntl;
     info.element_count = pso->fixed.element_count;
     memcpy(info.elements, pso->fixed.elements, sizeof(info.elements));
     fetch_layout(sp.layout, vs, &info);

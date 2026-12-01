@@ -1204,6 +1204,10 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             if (!r.lowered)
                 break;
         }
+        // The emulator warns about these (the pipeline's register doesn't match the program).
+        if (r.translated && out.dropped_position_exports && o.verbose)
+            printf("%s: position exports 0x%x dropped: PA_CL_VS_OUT_CNTL 0x%08x places nothing on them\n",
+                   r.key, out.dropped_position_exports, info.vs_out_cntl);
         if (!r.translated) {
             snprintf(error, sizeof(error), "%s", out.error);
             r.front_ms = r.lower_ms = 0;
