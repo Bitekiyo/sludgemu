@@ -160,6 +160,18 @@ static void add_indirect_check_reads(D3D12_BARRIER_SYNC* sync, D3D12_BARRIER_ACC
         *access = (D3D12_BARRIER_ACCESS)(a | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
 }
 
+// Translated programs read buffers through unordered access views, whatever view the title made (see
+// BufferViewPlan in descriptor_shadow.h): barriers handing buffer memory to shader reads or constant
+// buffer reads, or taking it from them, name unordered access as well. Buffers have no layouts, so this only
+// adds the caches those reads use. Global barriers cover buffers too.
+static D3D12_BARRIER_ACCESS with_buffer_view_reads(D3D12_BARRIER_ACCESS access) {
+    u32 a = (u32)access;
+    if ((a & (D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER)) &&
+        !(a & D3D12_BARRIER_ACCESS_NO_ACCESS))
+        a |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    return (D3D12_BARRIER_ACCESS)a;
+}
+
 // --- legacy barriers ---------------------------------------------------------------------------------
 
 struct BarrierBatch {
@@ -212,9 +224,10 @@ static void add_transition(ID3D12GraphicsCommandList7* list, BarrierBatch* b,
         D3D12_BUFFER_BARRIER& o = b->buffers[b->buffer_count++];
         o.SyncBefore = D3D12_BARRIER_SYNC_ALL;
         o.SyncAfter = D3D12_BARRIER_SYNC_ALL;
-        o.AccessBefore = narrowed_access(t.StateBefore, k_buffer_access);
+        o.AccessBefore = with_buffer_view_reads(narrowed_access(t.StateBefore, k_buffer_access));
         o.AccessAfter = narrowed_access(t.StateAfter, k_buffer_access);
         add_indirect_check_reads(&o.SyncAfter, &o.AccessAfter);
+        o.AccessAfter = with_buffer_view_reads(o.AccessAfter);
         o.pResource = desktop;
         o.Offset = 0; // buffer barriers always cover the whole buffer
         o.Size = UINT64_MAX;
@@ -271,6 +284,8 @@ static void record_global_group(ID3D12GraphicsCommandList7* list, const D3D12_BA
         for (u32 i = 0; i < n; i++) {
             out[i] = g.pGlobalBarriers[first + i];
             add_indirect_check_reads(&out[i].SyncAfter, &out[i].AccessAfter);
+            out[i].AccessBefore = with_buffer_view_reads(out[i].AccessBefore);
+            out[i].AccessAfter = with_buffer_view_reads(out[i].AccessAfter);
         }
         D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, n};
         group.pGlobalBarriers = out;
@@ -296,6 +311,8 @@ static void record_buffer_group(ID3D12GraphicsCommandList7* list, const D3D12_BA
             b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
         }
         add_indirect_check_reads(&b.SyncAfter, &b.AccessAfter);
+        b.AccessBefore = with_buffer_view_reads(b.AccessBefore);
+        b.AccessAfter = with_buffer_view_reads(b.AccessAfter);
         u64 offset;
         b.pResource = b.pResource ? console_resource_desktop((ConsoleResource*)b.pResource, &offset, GPU_READ)
                                   : nullptr;

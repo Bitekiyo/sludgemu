@@ -31,6 +31,31 @@
 // that way (a structured view with a counter, a format past 8 bits) and copies take the slot's own.
 #define DESCRIPTOR_MARKER_BY_REFERENCE 0x20000u
 #define DESCRIPTOR_MARKER_FORMAT_SHIFT 24
+// A buffer view the title made to read (a shader resource or constant buffer view), whatever kind of
+// desktop view it is (see BufferViewPlan): GPU work doesn't write its memory through it.
+#define DESCRIPTOR_MARKER_READ_ONLY 0x40000u
+
+// Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the
+// title made (shader resource, constant buffer or unordered access): programs may read through any of them.
+// So every buffer view is an unordered access view of the same memory on desktop, and translated programs
+// read buffers through read-write handles without testing what a slot holds. The one exception is a typed
+// view of a format the device can't load through unordered access views: it stays a shader resource view,
+// and translated programs test the kind of the slots they make formatted loads from (see ShadowViewKind).
+// The kind of view the title made still says whether GPU work may write the memory, which decides how the
+// page tables keep it (GpuAccess): views made to read leave its pages read-only to the GPU.
+struct BufferViewPlan {
+    ShadowViewKind kind; // SHADOW_VIEW_UAV, or SHADOW_VIEW_SRV for the exception
+    bool gpu_writes;     // the title made an unordered access view
+};
+
+// `made`: the kind of view the title made (SHADOW_VIEW_SRV for constant buffer views too); `typed`: a typed
+// view (raw, structured and constant buffer views aren't); `typed_uav_load`: the device loads the typed
+// view's format through unordered access views.
+BufferViewPlan buffer_view_plan(ShadowViewKind made, bool typed, bool typed_uav_load);
+// The plan in a buffer view slot's marker type word (the kind in bits 8-15, DESCRIPTOR_MARKER_READ_ONLY),
+// and back.
+u32 buffer_marker_plan_bits(const BufferViewPlan& plan);
+BufferViewPlan buffer_marker_plan(u32 type_word);
 
 // A console buffer descriptor's dwords 0-3 in the hardware layout: the base address (48 bits) with the
 // stride in the high half of dword 1, the record count, then the format word. Untyped buffers carry
@@ -49,8 +74,8 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
                         const D3D12_UNORDERED_ACCESS_VIEW_DESC& view, u32 out[8]);
 
 // The shadow record of the descriptor in a console resource slot (SHADER_SHADOW_RECORD_BYTES): a
-// title-written constant buffer view is a hardware descriptor already, our views carry dwords 0-3 after
-// the marker, image views their dwords 4-7 in `image_words` (the slot the view was made in keeps them;
-// nullptr reads zeros), and anything else (memory never written as a descriptor) has a record of zeros,
-// a null view's.
+// title-written constant buffer view is a hardware descriptor already (an unordered access view on desktop,
+// as every buffer view is), our views carry dwords 0-3 after the marker, image views their dwords 4-7 in
+// `image_words` (the slot the view was made in keeps them; nullptr reads zeros), and anything else (memory
+// never written as a descriptor) has a record of zeros, a null view's.
 void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]);

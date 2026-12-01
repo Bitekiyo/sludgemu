@@ -14,6 +14,7 @@ static IDXGIFactory6* g_factory = nullptr;
 static IDXGIAdapter3* g_adapter = nullptr; // for memory budgets
 static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 static bool g_int64_image_atomics = false;
+static bool g_typed_uav_load[256]; // by DXGI format
 
 void gpu_set_options(const GpuOptions& options) {
     g_options = options;
@@ -56,11 +57,26 @@ static bool check_features(ID3D12Device* device) {
     g_int64_image_atomics = typed && heap;
     LOG_I("gpu", "64-bit atomics on typed views: %s, on descriptor heap views: %s", typed ? "yes" : "no",
           heap ? "yes" : "no");
+    // Typed buffer views are unordered access views where the device loads their format through one.
+    u32 loads = 0;
+    for (u32 f = 1; f < ARRAY_COUNT(g_typed_uav_load); f++) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT s = {(DXGI_FORMAT)f};
+        g_typed_uav_load[f] =
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s))) &&
+            (s.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) &&
+            (s.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
+        loads += g_typed_uav_load[f];
+    }
+    LOG_I("gpu", "%u formats load through typed unordered access views", loads);
     return true;
 }
 
 bool gpu_int64_image_atomics() {
     return g_int64_image_atomics;
+}
+
+bool gpu_typed_uav_load(DXGI_FORMAT format) {
+    return (u32)format < ARRAY_COUNT(g_typed_uav_load) && g_typed_uav_load[format];
 }
 
 // The wave sizes the device runs, for shader translation: compute programs run console waves lane for

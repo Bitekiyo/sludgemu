@@ -151,6 +151,7 @@ static ID3D12Resource* place_window(ID3D12Heap* heap, u64 offset, u64 size) {
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    // Every view of title memory is an unordered access view (see GpuAddress).
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ID3D12Resource* buffer = nullptr;
     HRESULT hr = gpu_device()->CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED,
