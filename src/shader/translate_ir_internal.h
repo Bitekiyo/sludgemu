@@ -27,10 +27,12 @@
 //   samplers (s<i> space103) and the descriptor heaps (createHandleFromHeap). Handles are made where they
 //   are used (ir_optimize merges them along the dominator tree); the helpers record which root-bound
 //   resources the program declares.
-// - Memory accesses (translate_ir_memory.cpp) are one dx.op call each, its components extracted. Reads
-//   through a descriptor whose desktop view the shadow's kind decides branch on the kind; the block driver
-//   puts a run of them through one descriptor under one branch (ti_emit_view_region), each arm emitting
-//   the run with its view forced (view_forced), the registers they write meeting at the join.
+// - Memory accesses (translate_ir_memory.cpp) are one dx.op call each, its components extracted. Buffer
+//   accesses go through read-write handles (every buffer view is an unordered access view on desktop).
+//   Reads through a descriptor whose desktop view the shadow's kind decides (formatted buffer loads, image
+//   reads) branch on the kind; the block driver puts a run of them through one descriptor under one branch
+//   (ti_emit_view_region), each arm emitting the run with its view forced (view_forced), the registers they
+//   write meeting at the join.
 //
 // Adding an instruction family: write `bool ti_emit_<family>(IrTranslator& x, const RdnaInst& in)` in a
 // translate_ir_<family>.cpp mirroring the HLSL emitter, using the operand readers, ti_write_vgpr /

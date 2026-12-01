@@ -107,6 +107,7 @@ enum : u32 {
     SMEM_LOAD_DWORDX4 = 2,
     SMEM_LOAD_DWORDX8 = 3,
     SMEM_LOAD_DWORDX16 = 4,
+    SMEM_BUFFER_LOAD_DWORD = 8,
     MIMG_SAMPLE_LZ = 39,
     MIMG_SAMPLE_C_LZ = 47,
     VOPC_CMP_EQ_U32 = 0xC2,
@@ -136,6 +137,7 @@ enum : u32 {
     MIMG_GATHER4_LZ = 71,
     MIMG_GATHER4_C_L = 76,
     MIMG_GATHER4_L_O = 84,
+    MUBUF_LOAD_FORMAT_X = 0,
     MUBUF_LOAD_DWORD = 12,
     MUBUF_STORE_DWORD = 28,
     MUBUF_ATOMIC_ADD = 50,
@@ -674,7 +676,9 @@ static void load_buffer_descriptor(Asm& a, u32 slot) {
 static const char k_shadow_kind_branch[] = "if (g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) == 2u) {";
 
 // Root signature ranges don't decide what a slot holds: what the program does through it does, and a
-// slot it only reads takes the kind the descriptor shadow records.
+// slot it only reads takes the kind the descriptor shadow records. Every buffer view is an unordered access
+// view on desktop, so buffer accesses go through read-write views but for formatted loads, whose typed
+// views may be shader resource views.
 static void test_view_kinds() {
     ShaderInfo info = compute_info();
     info.parameters[0].ranges[0] = {RANGE_CBV, 0, ~0u}; // labels that don't fit the use
@@ -706,15 +710,27 @@ static void test_view_kinds() {
         CHECK(!hlsl_has(k_shadow_kind_branch));
     }
     {
-        // Only read: either view, by the slot's kind in the shadow.
+        // Only read: through a read-write view all the same, constant buffer reads too.
         Asm a = {};
         load_buffer_descriptor(a, 0);
         a.mubuf_offen(MUBUF_LOAD_DWORD, 4, 0, 8);
+        a.smem(SMEM_BUFFER_LOAD_DWORD, 20, 8, 16);
+        a.end();
+        CHECK(translate(a, info));
+        CHECK(!hlsl_has(k_shadow_kind_branch));
+        CHECK(hlsl_has("RWByteAddressBuffer b_"));
+        CHECK(!hlsl_has("    ByteAddressBuffer b_"));
+    }
+    {
+        // A formatted load from a slot only read: either typed view, by the slot's kind in the shadow.
+        Asm a = {};
+        load_buffer_descriptor(a, 0);
+        a.mubuf_idxen(MUBUF_LOAD_FORMAT_X, 4, 0, 8);
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has(k_shadow_kind_branch));
-        CHECK(hlsl_has("RWByteAddressBuffer b_"));
-        CHECK(hlsl_has("    ByteAddressBuffer b_"));
+        CHECK(hlsl_has("RWBuffer<float4> b_"));
+        CHECK(hlsl_has("    Buffer<float4> b_"));
     }
     {
         // Another slot written doesn't decide this one.
@@ -724,7 +740,7 @@ static void test_view_kinds() {
         a.sop1(SOP1_MOV_B32, 5, ZERO);
         a.smem(SMEM_LOAD_DWORDX4, 12, 4, 32);
         a.mubuf_offen(MUBUF_STORE_DWORD, 4, 0, 12);
-        a.mubuf_offen(MUBUF_LOAD_DWORD, 4, 0, 8);
+        a.mubuf_idxen(MUBUF_LOAD_FORMAT_X, 4, 0, 8);
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has(k_shadow_kind_branch));
@@ -912,10 +928,10 @@ static void test_descriptor_values() {
         a.smem(SMEM_LOAD_DWORDX8, 8, 2, 0);
         a.mubuf_offen(MUBUF_STORE_DWORD, 6, 0, 8);
         a.smem(SMEM_LOAD_DWORDX4, 16, 2, 0);
-        a.mubuf_offen(MUBUF_LOAD_DWORD, 7, 0, 16);
+        a.mubuf_idxen(MUBUF_LOAD_FORMAT_X, 7, 0, 16);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has("RWByteAddressBuffer b_ = ResourceDescriptorHeap[(s16 >> 5)];"));
+        CHECK(hlsl_has("RWBuffer<float4> b_ = ResourceDescriptorHeap[(s16 >> 5)];"));
         CHECK(!hlsl_has("if (g_descriptor_info.Load(shadow_at(s16 & ~31u) + 32u) == 2u) {"));
     }
 }

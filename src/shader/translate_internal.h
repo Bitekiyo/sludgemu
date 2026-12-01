@@ -591,9 +591,9 @@ const char* origin_text(DescriptorOrigin origin);
 // Buffer descriptor dwords an access through a desktop view of the slot's buffer ignores (may_change).
 u32 buffer_fields_unused(bool typed, bool indexed);
 
-// How an access views a descriptor from the heap on desktop: read-only (shader resource views and
-// constant buffers), read-write (unordered access views), or by the kind the shadow records for the
-// slot, which translated code branches on (uniformly: descriptors are in scalar registers).
+// How an access views a descriptor from the heap on desktop: read-only (shader resource views), read-write
+// (unordered access views), or by the kind the shadow records for the slot, which translated code branches
+// on (uniformly: descriptors are in scalar registers).
 enum ViewAccess {
     VIEW_READ_ONLY,
     VIEW_READ_WRITE,
@@ -603,9 +603,15 @@ enum ViewAccess {
 // What the program does through the descriptor in `reg` elsewhere (SLOT_* flags), if it is at a known
 // place.
 u8 slot_flags(const Translator& t, const TagState& s, u32 reg);
-// The view for an access through the descriptor in `reg` that writes, samples or only reads; fails
+// The view for an image access through the descriptor in `reg` that writes, samples or only reads; fails
 // translation for a slot the program both writes and samples through.
 bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool samples, ViewAccess* out);
+// The view for a buffer access through the descriptor in `reg` (scalar and vector buffer instructions):
+// read-write, as every buffer view is an unordered access view on desktop (see ShadowViewKind), but for
+// formatted loads (`typed_load`, through a typed view) from a slot the program doesn't write through, which
+// take the kind the shadow records (typed views of formats the device can't load through unordered access
+// views are shader resource views).
+ViewAccess buffer_view_access(const Translator& t, u32 reg, bool typed_load);
 
 // A scalar load of descriptors from a table (its address in src[0]): how far into the table the program
 // reads (TranslatedShader::table_reach). Console tables are plain memory, and programs may read past the

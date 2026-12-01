@@ -8,8 +8,9 @@
 // - Side effects (stores, atomics) and reads that may fault (root descriptors aren't bounds-checked) run
 //   under a guard on EXEC; bounds-checked reads (heap views, the descriptor shadow, LDS) and sampling run
 //   in every lane, their results written under EXEC, as the HLSL does.
-// - Reads through a descriptor whose view the shadow's kind decides branch on the kind, as the HLSL does;
-//   ti_emit_view_region puts a run of them through one descriptor under one branch.
+// - Reads through a descriptor whose view the shadow's kind decides (formatted buffer loads, image reads)
+//   branch on the kind, as the HLSL does; ti_emit_view_region puts a run of them through one descriptor
+//   under one branch.
 
 #include <string.h>
 
@@ -221,24 +222,19 @@ static bool view_next(IrTranslator& x, ViewPass& v) {
 
 // Whether `in`, with t.tags the state before it, reads through a heap descriptor of `*dwords` dwords from
 // `*reg` whose view the shadow's kind decides: the emitters below take VIEW_BY_SHADOW for it (or fail).
+// Buffer reads take read-write views (see buffer_view_access), but for formatted loads.
 static bool reads_by_shadow(const Translator& t, const RdnaInst& in, u32* reg, u32* dwords) {
     u32 r = 0, n = 4, may_change = 0;
+    u8 decided_by = SLOT_WRITTEN | SLOT_SAMPLED; // what the program does elsewhere that picks the view
     switch (in.enc) {
-    case ENC_SMEM:
-        if (in.op < OP_S_BUFFER_LOAD_DWORD || in.op > OP_S_BUFFER_LOAD_DWORDX16)
-            return false;
-        r = in.src[0].reg;
-        may_change = buffer_fields_unused(false, false);
-        break;
     case ENC_MUBUF:
-    case ENC_MTBUF:
-        if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV || is_store(in.op) ||
-            is_buffer_atomic(in.op) || in.mem.lds || in.mem.tfe)
+        if (!is_format_access(in.op) || is_store(in.op) || in.mem.lds || in.mem.tfe)
             return false;
         r = in.src[1].reg;
         if (tag_kind(sgpr_tag(t, r)) == TAG_VB_DESC || tag_kind(sgpr_tag(t, r + 1)) == TAG_ROOT_HI)
             return false;
-        may_change = buffer_fields_unused(is_format_access(in.op) && in.enc != ENC_MTBUF, in.mem.idxen);
+        may_change = buffer_fields_unused(true, in.mem.idxen);
+        decided_by = SLOT_WRITTEN;
         break;
     case ENC_MIMG: {
         // Loads and size queries; multisampled images have only read-only views, and cube loads only
@@ -258,7 +254,7 @@ static bool reads_by_shadow(const Translator& t, const RdnaInst& in, u32* reg, u
     Tag tag = sgpr_tag(t, r);
     if (tag_kind(tag) != TAG_HEAP || (tag_payload(tag) & 1) != HEAP_RESOURCES ||
         descriptor_origin(t, r, n, HEAP_RESOURCES, may_change) != ORIGIN_HEAP ||
-        (slot_flags(t, t.tags, r) & (SLOT_WRITTEN | SLOT_SAMPLED)))
+        (slot_flags(t, t.tags, r) & decided_by))
         return false;
     *reg = r;
     *dwords = n;
@@ -762,22 +758,17 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        ViewAccess access;
-        if (!view_access(t, in, base, false, false, &access))
-            return false;
         IrVal a = x.add(x.k((u32)in.mem.offset), soffset(x, in, 1));
-        // Constant buffers too are raw buffer views on desktop. All loads before any write: the
-        // destination may be the descriptor.
-        for (ViewPass v = view_begin(x, access, base); view_next(x, v);) {
-            IrVal handle = heap_view(x, base, raw_shape(v.read_write));
-            IrVal ret[4];
-            for (u32 i = 0; i < dwords; i += 4)
-                ret[i / 4] =
-                    ti_raw_load(x, handle, x.add(a, x.k(4 * i)), dword_mask(dwords - i < 4 ? dwords - i : 4));
-            for (u32 i = 0; i < dwords; i++)
-                ti_write_sgpr(x, in.dst[0], i, ir_extract(x.m, ret[i / 4], i % 4));
-        }
-        return !t.failed;
+        // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
+        // All loads before any write: the destination may be the descriptor.
+        IrVal handle = heap_view(x, base, raw_shape(true));
+        IrVal ret[4];
+        for (u32 i = 0; i < dwords; i += 4)
+            ret[i / 4] =
+                ti_raw_load(x, handle, x.add(a, x.k(4 * i)), dword_mask(dwords - i < 4 ? dwords - i : 4));
+        for (u32 i = 0; i < dwords; i++)
+            ti_write_sgpr(x, in.dst[0], i, ir_extract(x.m, ret[i / 4], i % 4));
+        return true;
     }
     if (buffer && tag_kind(lo) == TAG_PC) {
         s32 pool = register_pc_pool(t, base);
@@ -1164,9 +1155,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        ViewAccess access;
-        if (!view_access(t, in, rsrc, store || atomic, false, &access))
-            return false;
+        ViewAccess access = buffer_view_access(t, rsrc, typed && !store && !atomic);
         u32 comps = 0;
         IrVal address = IR_NONE;
         if (typed) {

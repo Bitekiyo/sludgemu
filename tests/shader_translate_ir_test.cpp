@@ -86,8 +86,8 @@ static const u32 k_live_scc[] = {
     STORE_V4,   END,
 };
 
-// Two scalar reads through a buffer descriptor from the table that nothing writes or samples through: the
-// shadow's kind for the slot decides the view, one branch on it for both reads.
+// Two scalar reads through a buffer descriptor from the table that nothing writes or samples through: read
+// through its read-write view, as every buffer view is an unordered access view on desktop.
 static const u32 k_scalar_run[] = {
     0xbe8c0302,             // s_mov_b32 s12, s2
     0xbe8d0380,             // s_mov_b32 s13, 0
@@ -103,7 +103,7 @@ static const u32 k_scalar_run[] = {
     END,
 };
 
-// Reads through one descriptor with a store between them: two branches on the kind, which is read once.
+// Reads through one descriptor with a store between them: no branch either.
 static const u32 k_scalar_split[] = {
     0xbe8c0302,             // s_mov_b32 s12, s2
     0xbe8d0380,             // s_mov_b32 s13, 0
@@ -177,8 +177,9 @@ static const u32 k_atomic_inc[] = {
     END,
 };
 
-// Two lanes per thread: a vector read through a descriptor the shadow decides, both halves under one branch.
-static const u32 k_halves_by_kind[] = {
+// Two lanes per thread: a vector read through a heap buffer descriptor, both halves through its read-write
+// view.
+static const u32 k_halves[] = {
     0xbe8c0302,             // s_mov_b32 s12, s2
     0xbe8d0380,             // s_mov_b32 s13, 0
     0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
@@ -187,6 +188,24 @@ static const u32 k_halves_by_kind[] = {
     0xe0301000, 0x80040102, // buffer_load_dword v1, v2, s[16:19], 0 offen
     0xbf8c3f70,             // s_waitcnt vmcnt(0)
     0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
+// Two lanes per thread: formatted loads through a descriptor the shadow decides (its typed view may be a
+// shader resource view), both halves of both loads under one branch.
+static const u32 k_halves_by_kind[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x7e040300,             // v_mov_b32_e32 v2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe00c2000, 0x80040402, // buffer_load_format_xyzw v[4:7], v2, s[16:19], 0 idxen
+    0xe0002000, 0x80040802, // buffer_load_format_x v8, v2, s[16:19], 0 idxen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x34020082,             // v_lshlrev_b32_e32 v1, 2, v0
+    0x4a080904,             // v_add_nc_u32_e32 v4, v4, v4
+    0xe0701000, 0x80000401, // buffer_store_dword v4, v1, s[0:3], 0 offen
+    0xe0701100, 0x80000801, // buffer_store_dword v8, v1, s[0:3], 0 offen offset:256
     END,
 };
 
@@ -366,20 +385,20 @@ static bool declares(const IrShaderDesc& desc, DxilResourceClass resource_class,
 static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
     ShaderInfo wave32 = memory_info(32);
 
-    // One branch on the kind for the run; both arms annotate one heap handle; the kind is read once and each
-    // arm reads each access once.
+    // No branch on the kind: one read-write heap handle, each access read once, the shadow not read at all.
     CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "br i1") == 1);
+    CHECK(count(dump, "br i1") == 0);
     CHECK(count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 5);
-    // Raw read-write views: the root UAV and the read-write arm.
+    CHECK(count(dump, "rawBufferLoad") == 2);
+    // Raw read-write views: the root UAV and the heap view.
     CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 2);
+    CHECK(count(dump, "ResourceProperties { i32 11, i32 0 }") == 0);
     CHECK((desc.desc.flags & DXIL_FLAG_RESOURCE_HEAP) != 0);
-    CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE) &&
+    CHECK(!declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE) &&
           declares(desc, DXIL_CLASS_UAV, 100));
     CHECK(out.table_reach[1] == 1);
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "br i1") == 2 && count(dump, "rawBufferLoad") == 5);
+    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 2);
 
     // A root read of four dwords: one load with all four components, no guard under the full EXEC.
     CHECK(translate_with(ir, k_root_load, sizeof(k_root_load), wave32, false, &desc, &out, &dump));
@@ -401,11 +420,18 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_atomic_inc, sizeof(k_atomic_inc), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "atomicCompareExchange") == 1 && count(dump, "phi") >= 1);
 
-    // Both halves of a wave64 read under one branch on the descriptor's kind.
+    // Both halves of a wave64 read through the read-write view, no branch.
+    CHECK(translate_with(ir, k_halves, sizeof(k_halves), memory_info(64), false, &desc, &out, &dump));
+    CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
+    CHECK(count(dump, "rawBufferLoad") == 2);
+
+    // Both halves of both formatted loads under one branch on the descriptor's kind (read once): each arm
+    // loads each half's element once through its typed view (the two loads read the same element).
     CHECK(translate_with(ir, k_halves_by_kind, sizeof(k_halves_by_kind), memory_info(64), false, &desc, &out,
                          &dump));
     CHECK(count(dump, "br i1") == 1 && count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 5);
+    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "dx.op.bufferLoad") == 4);
+    CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE));
 
     CHECK(translate_with(ir, k_guarded_root_load, sizeof(k_guarded_root_load), wave32, false, &desc, &out,
                          &dump));

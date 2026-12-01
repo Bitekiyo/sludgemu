@@ -1173,7 +1173,10 @@ static bool module_flags(const IrModule* m, bool raw_buffers, u64* out, bool* re
                 break;
             case DXOP_RawBufferLoad:
             case DXOP_RawBufferStore:
-                flags |= DXIL_FLAG_RAW_STRUCTURED_BUFFERS;
+                // Raw views from the heap count as the validator counts them: shader resource views do,
+                // unordered access views don't (declared ones count through `raw_buffers`).
+                if (!(kinds[in.args[1]] & HANDLE_UAV))
+                    flags |= DXIL_FLAG_RAW_STRUCTURED_BUFFERS;
                 break;
             case DXOP_CreateHandleFromHeap: {
                 u64 sampler = 0;
