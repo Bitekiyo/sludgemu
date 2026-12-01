@@ -64,6 +64,7 @@ static bool check_features(ID3D12Device* device) {
         g_typed_uav_load[f] =
             SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s))) &&
             (s.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) &&
+            (s.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
             (s.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
         loads += g_typed_uav_load[f];
     }
