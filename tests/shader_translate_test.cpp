@@ -673,7 +673,8 @@ static void load_buffer_descriptor(Asm& a, u32 slot) {
     a.smem(SMEM_LOAD_DWORDX4, 8, 2, slot * 32);
 }
 
-static const char k_shadow_kind_branch[] = "if (g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) == 2u) {";
+static const char k_shadow_kind_branch[] =
+    "if ((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) & 0xffu) == 2u) {";
 
 // Root signature ranges don't decide what a slot holds: what the program does through it does, and a
 // slot it only reads takes the kind the descriptor shadow records. Every buffer view is an unordered access
@@ -691,7 +692,7 @@ static void test_view_kinds() {
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has("RWByteAddressBuffer b_ = ResourceDescriptorHeap[(s8 >> 5)];"));
-        CHECK(hlsl_has("uint a_ = v5 * ((g_descriptor_info.Load(shadow_at(s9)) >> 16) & 0x3fffu)"));
+        CHECK(hlsl_has("uint a_ = min(v5 * ((g_descriptor_info.Load(shadow_at(s9)) >> 16) & 0x3fffu)"));
         CHECK(hlsl_has("InterlockedAdd(a_, v6, o_)"));
         CHECK(hlsl_has("ByteAddressBuffer g_descriptor_info : register(t0, space101);"));
         CHECK(hlsl_has("uint shadow_at(uint a) { return a + a / 32u * 4u; }"));
@@ -932,7 +933,7 @@ static void test_descriptor_values() {
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has("RWBuffer<float4> b_ = ResourceDescriptorHeap[(s16 >> 5)];"));
-        CHECK(!hlsl_has("if (g_descriptor_info.Load(shadow_at(s16 & ~31u) + 32u) == 2u) {"));
+        CHECK(!hlsl_has("if ((g_descriptor_info.Load(shadow_at(s16 & ~31u) + 32u) & 0xffu) == 2u) {"));
     }
 }
 
@@ -1304,7 +1305,7 @@ static void test_descriptors_on_paths() {
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has("Texture2D<float4> tex_ = ResourceDescriptorHeap[s8 >> 5];"));
-        CHECK(hlsl_has("if (g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) == 2u) {"));
+        CHECK(hlsl_has("if ((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) & 0xffu) == 2u) {"));
     }
     {
         // A table address and a sampler table's are of different heaps: nothing to place.
@@ -1420,7 +1421,9 @@ static void test_descriptor_shadow_records() {
         // A raw view of 0x1234 bytes at 0x2_8000_0100: no stride, records count bytes.
         u32 bits[4];
         shadow_buffer_descriptor(0x280000100ull, 0, 0x1234, bits);
-        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(2 | SHADOW_VIEW_UAV << 8) << 32, 0x1000};
+        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC |
+                             (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW) << 32,
+                         0x1000};
         memcpy(slot, marker, 16);
         memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
         u32 stale[4] = {1, 2, 3, 4}; // what an image view left in the slot before: not an image now
@@ -1477,6 +1480,71 @@ static void test_descriptor_shadow_records() {
         shadow_record(slot, nullptr, record);
         CHECK(record[3] == 0x13 && record[4] == 0 && record[7] == 0);
     }
+}
+
+// Desktop raw views start at the console descriptor's base rounded down to 16 bytes: a view covers the
+// base's low bits first, and translated code adds them, which the shadow records next to the view's kind, to
+// every offset into a heap buffer (SHADER_SHADOW_BIAS_SHIFT). Typed views start at their first element: no
+// bias.
+static void test_raw_view_bias() {
+    u64 first = 0;
+    u32 count = 0;
+    // 100 bytes at a window offset 8 bytes past a 16-byte boundary: the view starts at the boundary and
+    // ends where the bytes do.
+    CHECK(raw_view_range(0x0E9AEE88ull, 100, &first, &count) == RAW_VIEW_FITS);
+    CHECK(first == 0x0E9AEE80ull / 4 && count == (8 + 100) / 4);
+    // Aligned: the bytes themselves.
+    CHECK(raw_view_range(0x1000, 64, &first, &count) == RAW_VIEW_FITS && first == 0x400 && count == 16);
+    // A tail short of a dword is a dword.
+    CHECK(raw_view_range(0x1004, 6, &first, &count) == RAW_VIEW_FITS && first == 0x400 && count == 3);
+    // Desktop views are of whole dwords.
+    CHECK(raw_view_range(0x1002, 4, &first, &count) == RAW_VIEW_UNALIGNED);
+    // The most dwords a view holds, and a range that needs more once its bias is added: cut there.
+    CHECK(raw_view_range(0x10, 1ull << 29, &first, &count) == RAW_VIEW_FITS && count == 1u << 27);
+    CHECK(raw_view_range(0x1C, (1ull << 29) - 8, &first, &count) == RAW_VIEW_CUT && first == 4 &&
+          count == 1u << 27);
+
+    // The record's bias: the base's low bits for raw views, ours and the constant buffer views the title
+    // writes; none for typed views; the kind unchanged below it.
+    u32 bits[4];
+    u8 slot[32];
+    u32 record[RECORD_DWORDS];
+    shadow_buffer_descriptor(0x8B1EF384ull, 0, 64, bits);
+    u64 raw_marker[2] = {
+        DESCRIPTOR_MARKER_MAGIC | (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW) << 32, 0x1000};
+    memcpy(slot, raw_marker, 16);
+    memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
+    shadow_record(slot, nullptr, record);
+    CHECK(record[0] == 0x8B1EF384u);
+    CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | 4u << SHADER_SHADOW_BIAS_SHIFT));
+    // A typed view (R32_UINT, 4-byte elements) at the same base: it starts there.
+    shadow_buffer_descriptor(0x8B1EF384ull, 4, 16, bits);
+    u64 typed_marker[2] = {DESCRIPTOR_MARKER_MAGIC |
+                               (u64)(2 | SHADOW_VIEW_UAV << 8 | 42u << DESCRIPTOR_MARKER_FORMAT_SHIFT) << 32,
+                           0x1000};
+    memcpy(slot, typed_marker, 16);
+    memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
+    shadow_record(slot, nullptr, record);
+    CHECK(record[0] == 0x8B1EF384u && record[KIND_DWORD] == SHADOW_VIEW_UAV);
+    u64 native[2] = {0x80B3FF28ull | NATIVE_CBV_STRIDE_BITS << 48, 4 | NATIVE_CBV_FORMAT_BITS << 32};
+    memcpy(slot, native, 16);
+    memset(slot + 16, 0, 16);
+    shadow_record(slot, nullptr, record);
+    CHECK(record[0] == 0x80B3FF28u);
+    CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | 8u << SHADER_SHADOW_BIAS_SHIFT));
+
+    // Both front ends' heap buffer accesses (vector and scalar): the console offset clamped, the bias added.
+    ShaderInfo info = compute_info();
+    Asm a = {};
+    load_buffer_descriptor(a, 0);
+    a.mubuf_offen(MUBUF_LOAD_DWORD, 4, 0, 8);
+    a.smem(SMEM_BUFFER_LOAD_DWORD, 20, 8, 16);
+    a.end();
+    CHECK(translate(a, info));
+    CHECK(hlsl_has("uint a_ = min(0u * 0u + (v0 + 0x0u + 0x00000000u), 0x80000000u) + "
+                   "((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) >> 8u) & 0xfu);"));
+    CHECK(hlsl_has("{ uint a_ = min(0x10u + 0u, 0x80000000u) + "
+                   "((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) >> 8u) & 0xfu);"));
 }
 
 // Every kind of buffer view the title makes is an unordered access view on desktop, but typed views of
@@ -1828,8 +1896,9 @@ static void test_half_interpolation() {
         CHECK(hlsl_has("    nointerpolation float4 p3 : P3;"));
         CHECK(hlsl_has("    float4 p4 : P4;"));
         CHECK(hlsl_has("    float3 barycentrics : SV_Barycentrics;"));
-        CHECK(hlsl_has("#define attr3_center_half(c, s) ("
-                       "f16tof32(asuint(GetAttributeAtVertex(input.p3, 0).c) >> s) * input.barycentrics.x + "));
+        CHECK(
+            hlsl_has("#define attr3_center_half(c, s) ("
+                     "f16tof32(asuint(GetAttributeAtVertex(input.p3, 0).c) >> s) * input.barycentrics.x + "));
         CHECK(hlsl_has("#define attr4_center input.p4"));
         // The low half written, the high half kept; the clamp saturates.
         CHECK(hlsl_has("((v2 & 0xffff0000u) | f32tof16(attr3_center_half(y, 0)))"));
@@ -2049,9 +2118,10 @@ static void test_spills_apart() {
 // Console groups may allocate up to 64 KiB of LDS, desktop ones 32 KiB.
 static void test_lds_size() {
     static const u32 k_program[] = {
-        0x7e020280,             // v_mov_b32 v1, 0
-        0xd8340000, 0x00000001, // ds_write_b32 v1, v0
-        0xbf810000,             // s_endpgm
+        0x7e020280, // v_mov_b32 v1, 0
+        0xd8340000,
+        0x00000001, // ds_write_b32 v1, v0
+        0xbf810000, // s_endpgm
     };
     ShaderInfo info = compute_info();
     Asm a = {};
@@ -2301,6 +2371,7 @@ void test_shader_translate() {
     test_descriptors_on_paths();
     test_descriptor_shadow_records();
     test_buffer_view_plans();
+    test_raw_view_bias();
     test_image_descriptors();
     test_wave64_emission();
     test_half_interpolation();

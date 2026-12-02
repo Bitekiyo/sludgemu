@@ -28,12 +28,16 @@
 #define DESCRIPTOR_MARKER_IMAGE 0x10000u    // in the type word
 // Title copies of a buffer view's slot are made again from the console descriptor they carry (see
 // console_descriptor_mirror): the type word adds a typed view's format, or says the view can't be made
-// that way (a structured view with a counter, a format past 8 bits) and copies take the slot's own.
+// that way (a format past 8 bits) and copies take the slot's own.
 #define DESCRIPTOR_MARKER_BY_REFERENCE 0x20000u
 #define DESCRIPTOR_MARKER_FORMAT_SHIFT 24
 // A buffer view the title made to read (a shader resource or constant buffer view), whatever kind of
 // desktop view it is (see BufferViewPlan): GPU work doesn't write its memory through it.
 #define DESCRIPTOR_MARKER_READ_ONLY 0x40000u
+// A buffer view whose desktop view is a raw view (raw, structured and constant buffer views; not typed
+// ones): it starts at the base rounded down to 16 bytes, so the shadow record gives it the base's low bits
+// as its bias (see SHADER_SHADOW_BIAS_SHIFT). Copies of the slot carry it with the view.
+#define DESCRIPTOR_MARKER_RAW_VIEW 0x80000u
 
 // Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the
 // title made (shader resource, constant buffer or unordered access): programs may read through any of them.
@@ -62,6 +66,18 @@ BufferViewPlan buffer_marker_plan(u32 type_word);
 // the word console constant buffers do.
 void shadow_buffer_descriptor(u64 base, u32 stride, u32 records, u32 out[4]);
 
+// The dwords of a desktop raw view of `bytes` bytes at byte `offset` of a buffer: desktop raw views start
+// 16-byte aligned, so the view starts at the offset rounded down to 16 and covers the offset's low bits
+// first (the bias translated programs add, see SHADER_RAW_VIEW_BIAS_MASK); it ends where the bytes do,
+// rounded up to a dword. A view can't hold more dwords than a buffer view may have (an invalid view
+// description removes the device): a longer one is cut there, its bytes past the cut read as zeros.
+enum RawViewFit : u8 {
+    RAW_VIEW_FITS,
+    RAW_VIEW_CUT,       // the range is longer than a view can be
+    RAW_VIEW_UNALIGNED, // the offset isn't a whole dword: no view (the range is left alone)
+};
+RawViewFit raw_view_range(u64 offset, u64 bytes, u64* first_dword, u32* dword_count);
+
 // A console image descriptor (8 dwords, the hardware layout) of a view of a texture, as the console
 // runtime makes it from the texture's console description, its address and the view's description (in
 // console format numbering): format, size, mip and slice range, type, component selects, swizzle mode.
@@ -74,8 +90,9 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
                         const D3D12_UNORDERED_ACCESS_VIEW_DESC& view, u32 out[8]);
 
 // The shadow record of the descriptor in a console resource slot (SHADER_SHADOW_RECORD_BYTES): a
-// title-written constant buffer view is a hardware descriptor already (an unordered access view on desktop,
-// as every buffer view is), our views carry dwords 0-3 after the marker, image views their dwords 4-7 in
-// `image_words` (the slot the view was made in keeps them; nullptr reads zeros), and anything else (memory
-// never written as a descriptor) has a record of zeros, a null view's.
+// title-written constant buffer view is a hardware descriptor already (a raw unordered access view on
+// desktop, as every untyped buffer view is), our views carry dwords 0-3 after the marker, image views their
+// dwords 4-7 in `image_words` (the slot the view was made in keeps them; nullptr reads zeros), and anything
+// else (memory never written as a descriptor) has a record of zeros, a null view's. Raw views get their
+// bias next to the kind (DESCRIPTOR_MARKER_RAW_VIEW).
 void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]);

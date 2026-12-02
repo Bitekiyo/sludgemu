@@ -123,6 +123,31 @@ static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
     return ti_heap_handle(x, x.lshri(ti_sgpr(x, reg), 5), shape, false);
 }
 
+// The shadow's kind dword of the slot of the loaded descriptor in `reg`: the desktop view's kind and bias. A
+// uniform read, invariant (one per descriptor where its uses are dominated). Found from the slot's index,
+// which the descriptor's handle takes too (the same value, numbered once).
+static IrVal shadow_kind_dword(IrTranslator& x, u32 reg) {
+    IrVal slot = x.lshri(ti_sgpr(x, reg), 5);
+    return ti_shadow_raw(x,
+                         x.add(x.mul(slot, x.k(SHADER_SHADOW_RECORD_BYTES)), x.k(SHADER_SHADOW_KIND_OFFSET)));
+}
+
+// A byte offset into the console range of the heap buffer descriptor in `reg` as an offset into its desktop
+// view: a raw view starts at the descriptor's base rounded down to 16 bytes, so the view's bias, which the
+// shadow records with its kind (SHADER_SHADOW_BIAS_SHIFT; 0 for typed views), is added. Offsets clamp first
+// (SHADER_RAW_VIEW_OFFSET_LIMIT), so that negative ones stay out of bounds instead of reaching the bias
+// bytes.
+static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset) {
+    IrVal bias =
+        x.band(x.lshri(shadow_kind_dword(x, reg), SHADER_SHADOW_BIAS_SHIFT), x.k(SHADER_RAW_VIEW_BIAS_MASK));
+    // Constant offsets (most scalar loads) clamp here: nothing folds the min of constants later.
+    u64 k = 0;
+    IrVal clamped = ir_const_value(x.m, offset, &k)
+                        ? x.k(k < SHADER_RAW_VIEW_OFFSET_LIMIT ? (u32)k : SHADER_RAW_VIEW_OFFSET_LIMIT)
+                        : x.umin(offset, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT));
+    return x.add(clamped, bias);
+}
+
 // Every cube view is a cube array on desktop (see k_texture_types in translate_memory.cpp); read-write views
 // by dimension: a cube's is an array of its faces, multisampled images have none.
 static const DxilResourceKind k_texture_kinds[8] = {
@@ -141,8 +166,7 @@ static bool has_rw_view(u32 dim) {
 // The condition (uniform) that the slot of the loaded descriptor in `reg` holds an unordered access view,
 // from the kind the shadow records after the slot's descriptor.
 static IrVal shadow_kind_is_uav(IrTranslator& x, u32 reg) {
-    IrVal record = x.band(ti_sgpr(x, reg), x.k(~(SHADER_SHADOW_DESCRIPTOR_BYTES - 1)));
-    IrVal kind = ti_shadow_raw(x, x.add(ti_shadow_at(x, record), x.k(SHADER_SHADOW_KIND_OFFSET)));
+    IrVal kind = x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_KIND_MASK));
     return x.eq(kind, x.k(SHADOW_VIEW_UAV));
 }
 
@@ -758,9 +782,9 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        IrVal a = x.add(x.k((u32)in.mem.offset), soffset(x, in, 1));
         // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
-        // All loads before any write: the destination may be the descriptor.
+        // All loads (and the shadow read) before any write: the destination may be the descriptor.
+        IrVal a = view_offset(x, base, x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)));
         IrVal handle = heap_view(x, base, raw_shape(true));
         IrVal ret[4];
         for (u32 i = 0; i < dwords; i += 4)
@@ -1183,7 +1207,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
             IrVal stride =
                 in.mem.idxen ? x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu)) : x.k(0);
-            address = x.add(x.mul(index, stride), offset);
+            address = view_offset(x, rsrc, x.add(x.mul(index, stride), offset));
         }
         for (ViewPass v = view_begin(x, access, rsrc); view_next(x, v);)
             if (!emit_heap_buffer_access(x, in, v.read_write, rsrc, index, address, dwords, comps))

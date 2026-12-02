@@ -27,6 +27,7 @@
 #include <dxcapi.h>
 
 #include "dxil_test_gpu.h"
+#include "hle/d3d12/descriptor_shadow.h"
 #include "shader/dxil/dxil_from_ir.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
@@ -1001,6 +1002,60 @@ static const u32 k_loop_descriptor_program[] = {
     0xbf810000,             // 0x114: s_endpgm
 };
 
+// Program V: one console wave of 64 lanes; the heap's base in s2. Reads and writes through a heap buffer
+// descriptor (slot BIAS_VIEW_SLOT) whose base is 8 bytes past a 16-byte boundary: its desktop raw view
+// starts at the boundary, and the program reaches the base through the bias it reads from the shadow (see
+// SHADER_SHADOW_BIAS_SHIFT). The view covers region 15 of the output, which starts with BIAS_PATTERN + n
+// in dword n; the descriptor has 16 bytes of records and a stride of 4. Loads, each stored in a region of
+// its own: offsets 0, 4, 12, 16 (past the end), -4 (before the base), a dwordx2 at 4, index 1, and scalar
+// loads at 0, 16 and -4 (a negative soffset). Then 0x77 is stored at offsets 0, 16 and -4: only the first
+// lands.
+static const u32 k_raw_view_bias_program[] = {
+    0xbe880400,             // s_mov_b64 s[8:9], s[0:1]
+    0xbe8a03c1,             // s_mov_b32 s10, -1
+    0xbe8b0380,             // s_mov_b32 s11, 0
+    0xbe830380,             // s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // v_lshlrev_b32_e32 v2, 2, v1
+    0xf4080301, 0xfa0000c0, // s_load_dwordx4 s[12:15], s[2:3], 0xc0
+    0x7e060280,             // v_mov_b32_e32 v3, 0
+    0x7e1002c4,             // v_mov_b32_e32 v8, -4
+    0x7e180281,             // v_mov_b32_e32 v12, 1
+    0xbe9203c4,             // s_mov_b32 s18, -4
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0301000, 0x80030403, // buffer_load_dword v4, v3, s[12:15], 0 offen
+    0xe0301004, 0x80030503, // buffer_load_dword v5, v3, s[12:15], 0 offen offset:4
+    0xe030100c, 0x80030603, // buffer_load_dword v6, v3, s[12:15], 0 offen offset:12
+    0xe0301010, 0x80030703, // buffer_load_dword v7, v3, s[12:15], 0 offen offset:16
+    0xe0301000, 0x80030908, // buffer_load_dword v9, v8, s[12:15], 0 offen
+    0xe0341004, 0x80030a03, // buffer_load_dwordx2 v[10:11], v3, s[12:15], 0 offen offset:4
+    0xe0302000, 0x80030d0c, // buffer_load_dword v13, v12, s[12:15], 0 idxen
+    0xf4200406, 0xfa000000, // s_buffer_load_dword s16, s[12:15], 0x0
+    0xf4200446, 0xfa000010, // s_buffer_load_dword s17, s[12:15], 0x10
+    0xf42004c6, 0x24000000, // s_buffer_load_dword s19, s[12:15], s18
+    0xbf8c0070,             // s_waitcnt vmcnt(0) lgkmcnt(0)
+    0xe0701000, 0x80020402, // buffer_store_dword v4, v2, s[8:11], 0 offen
+    0xe0701100, 0x80020502, // buffer_store_dword v5, v2, s[8:11], 0 offen offset:256
+    0xe0701200, 0x80020602, // buffer_store_dword v6, v2, s[8:11], 0 offen offset:512
+    0xe0701300, 0x80020702, // buffer_store_dword v7, v2, s[8:11], 0 offen offset:768
+    0xe0701400, 0x80020902, // buffer_store_dword v9, v2, s[8:11], 0 offen offset:1024
+    0xe0701500, 0x80020a02, // buffer_store_dword v10, v2, s[8:11], 0 offen offset:1280
+    0xe0701600, 0x80020b02, // buffer_store_dword v11, v2, s[8:11], 0 offen offset:1536
+    0xe0701700, 0x80020d02, // buffer_store_dword v13, v2, s[8:11], 0 offen offset:1792
+    0x7e1c0210,             // v_mov_b32_e32 v14, s16
+    0xe0701800, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:2048
+    0x7e1c0211,             // v_mov_b32_e32 v14, s17
+    0xe0701900, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:2304
+    0x7e1c0213,             // v_mov_b32_e32 v14, s19
+    0xe0701a00, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:2560
+    0x7e1e02ff, 0x00000077, // v_mov_b32_e32 v15, 0x77
+    0xe0701000, 0x80030f03, // buffer_store_dword v15, v3, s[12:15], 0 offen
+    0xe0701010, 0x80030f03, // buffer_store_dword v15, v3, s[12:15], 0 offen offset:16
+    0xe0701000, 0x80030f08, // buffer_store_dword v15, v8, s[12:15], 0 offen
+    0xbf810000,             // s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -1010,6 +1065,14 @@ static const u32 k_loop_descriptor_program[] = {
 #define DIRECTORY_MEMORY_BYTES 0x20000u
 #define DIRECTORY_VIEW_BASE    4u
 #define DIRECTORY_FIRST_PAGE   0x180010000ull
+
+// Program V's heap buffer descriptor: slot BIAS_VIEW_SLOT, a raw view of the output from region 15 (16-byte
+// aligned), its base BIAS_VIEW_BIAS bytes further, BIAS_VIEW_RECORDS bytes of records.
+#define BIAS_VIEW_SLOT    (DIRECTORY_VIEW_BASE + 2)
+#define BIAS_VIEW_REGION  15u
+#define BIAS_VIEW_BIAS    8u
+#define BIAS_VIEW_RECORDS 16u
+#define BIAS_PATTERN      0x5A000000u
 
 static u32 directory_memory(u64 m) {
     return 0x40000000u + (u32)(m / 4);
@@ -1340,11 +1403,25 @@ static u32 mask_swaps_expected(u32 r, u32 i) {
     }
 }
 
-// What program U stores in region `r`: the descriptor dword (as the descriptor shadow holds it: the bench's
-// shadow is the output's initial contents), then what the loops last wrote, each + 7.
+// What program U stores in region `r`: the descriptor dword (as the descriptor shadow holds it: UNWRITTEN
+// in the bench's, see make_shadow), then what the loops last wrote, each + 7.
 static u32 loop_descriptor_expected(u32 r) {
     static const u32 k_copied[3] = {UNWRITTEN, 100 + 2, 100 + 1};
     return r < 3 ? k_copied[r] + 7 : UNWRITTEN;
+}
+
+// What program V stores in region `r` for lane `i`: the dword at console offset o of its view is region
+// 15's dword (BIAS_VIEW_BIAS + o) / 4; accesses past the records or before the base read 0 and write
+// nothing.
+static u32 raw_view_bias_expected(u32 r, u32 i) {
+    // The base's dword in region 15, and per region the dword after it read (-1: none, a zero).
+    const u32 at = BIAS_VIEW_BIAS / 4;
+    static const s8 k_dword[11] = {0, 1, 3, -1, -1, 1, 2, 1, 0, -1, -1};
+    if (r < 11)
+        return k_dword[r] < 0 ? 0 : BIAS_PATTERN + at + (u32)k_dword[r];
+    if (r == BIAS_VIEW_REGION)
+        return i == at ? 0x77u : BIAS_PATTERN + i;
+    return UNWRITTEN;
 }
 
 // What program O stores in region `r` for lane `i`: what an empty acceleration structure gives.
@@ -1392,6 +1469,7 @@ struct GpuBench {
     ID3D12Resource* output;   // UAV
     ID3D12Resource* upload;   // the initial contents
     ID3D12Resource* readback; // what the program stored
+    ID3D12Resource* shadow;   // the descriptor shadow (see make_shadow)
     // The address directory (see program P): the directory, its miss record, the memory it maps and the
     // heap holding the views.
     ID3D12Resource* directory;
@@ -1437,7 +1515,7 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, 256);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, DIRECTORY_VIEW_BASE + 2,
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, BIAS_VIEW_SLOT + 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -1470,6 +1548,52 @@ static bool make_directory(GpuBench& b) {
     v.Buffer.NumElements = DIRECTORY_MEMORY_BYTES / 4;
     at.ptr += stride;
     b.device->CreateShaderResourceView(b.memory, &v, at);
+    // Program V's view, as the runtime makes it: from its base rounded down to 16 bytes to the end of its
+    // records.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u = {};
+    u.Format = DXGI_FORMAT_R32_TYPELESS;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    if (raw_view_range(BIAS_VIEW_REGION * 256 + BIAS_VIEW_BIAS, BIAS_VIEW_RECORDS, &u.Buffer.FirstElement,
+                       &u.Buffer.NumElements) != RAW_VIEW_FITS)
+        return false;
+    at.ptr += stride;
+    b.device->CreateUnorderedAccessView(b.output, nullptr, &u, at);
+    return true;
+}
+
+// The descriptor shadow: UNWRITTEN (what programs reading descriptor dwords as values see), but program
+// V's record, as the runtime writes it for a raw unordered access view: its base BIAS_VIEW_BIAS bytes past a
+// 16-byte boundary, a stride of 4, its records, and the view's bias next to its kind.
+static bool make_shadow(GpuBench& b) {
+    b.shadow = make_buffer(b.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                           D3D12_RESOURCE_STATE_GENERIC_READ);
+    u32* p = nullptr;
+    if (!b.shadow || FAILED(b.shadow->Map(0, nullptr, (void**)&p)))
+        return false;
+    for (u32 i = 0; i < OUTPUT_BYTES / 4; i++)
+        p[i] = UNWRITTEN;
+    u8 slot[32] = {};
+    u64 marker = DESCRIPTOR_MARKER_MAGIC | (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW) << 32;
+    memcpy(slot, &marker, sizeof(marker));
+    u32 bits[4];
+    shadow_buffer_descriptor(0x123F00u | BIAS_VIEW_BIAS, 4, BIAS_VIEW_RECORDS, bits);
+    memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, sizeof(bits));
+    u32 record[SHADER_SHADOW_RECORD_BYTES / 4];
+    shadow_record(slot, nullptr, record);
+    memcpy(p + BIAS_VIEW_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
+    b.shadow->Unmap(0, nullptr);
+    return true;
+}
+
+// Region `region` of the output's initial contents: BIAS_PATTERN + n in dword n, or UNWRITTEN again.
+static bool set_initial_pattern(GpuBench& b, u32 region, bool pattern) {
+    u32* p = nullptr;
+    if (FAILED(b.upload->Map(0, nullptr, (void**)&p)))
+        return false;
+    for (u32 i = 0; i < 64; i++)
+        p[region * 64 + i] = pattern ? BIAS_PATTERN + i : UNWRITTEN;
+    b.upload->Unmap(0, nullptr);
     return true;
 }
 
@@ -1502,8 +1626,8 @@ static bool bench_init(GpuBench& b, const char** why) {
         return false;
     }
     // The translated programs' root signature: user data (root constants b0) and the root UAV u0, both
-    // in space 100, the descriptor shadow t0 space 101 (see shader/translate.h), over the upload buffer
-    // (its contents don't matter to the programs that read it), and the address directory with its miss
+    // in space 100, the descriptor shadow t0 space 101 (see shader/translate.h and make_shadow), and the
+    // address directory with its miss
     // record (t0 and u0 of their space); the resource heap is indexed directly.
     D3D12_ROOT_PARAMETER1 params[5] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -1563,14 +1687,15 @@ static bool bench_init(GpuBench& b, const char** why) {
     for (u32 i = 0; i < OUTPUT_BYTES / 4; i++)
         p[i] = UNWRITTEN;
     b.upload->Unmap(0, nullptr);
-    if (!make_directory(b)) {
-        *why = "cannot create the address directory";
+    if (!make_directory(b) || !make_shadow(b)) {
+        *why = "cannot create the address directory or the descriptor shadow";
         return false;
     }
     return true;
 }
 
 static void bench_release(GpuBench& b) {
+    release(b.shadow);
     release(b.heap);
     release(b.memory);
     release(b.misses);
@@ -1676,7 +1801,7 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     u32 user[4] = {}; // s[0:1]: the root UAV, at offset 0 without a stride; s2: the heap's base
     b.list->SetComputeRoot32BitConstants(0, 4, user, 0);
     b.list->SetComputeRootUnorderedAccessView(1, b.output->GetGPUVirtualAddress());
-    b.list->SetComputeRootShaderResourceView(2, b.upload->GetGPUVirtualAddress());
+    b.list->SetComputeRootShaderResourceView(2, b.shadow->GetGPUVirtualAddress());
     b.list->SetComputeRootShaderResourceView(3, b.directory->GetGPUVirtualAddress());
     b.list->SetComputeRootUnorderedAccessView(4, b.misses->GetGPUVirtualAddress());
     b.list->Dispatch(1, 1, 1);
@@ -1987,6 +2112,9 @@ static u32 mask_swaps_at(const void*, u32 n) {
 }
 static u32 loop_descriptor_at(const void*, u32 n) {
     return loop_descriptor_expected(n / 64);
+}
+static u32 raw_view_bias_at(const void*, u32 n) {
+    return raw_view_bias_expected(n / 64, n % 64);
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -3095,6 +3223,13 @@ void test_shader_lanes() {
             g_failures++;
     }
     if (!check_directory_misses(b))
+        g_failures++;
+    // Program V reads region 15 as it starts: a pattern there for it alone.
+    bool patterned = set_initial_pattern(b, BIAS_VIEW_REGION, true);
+    if (!patterned || !run_program(b, "program V", k_raw_view_bias_program, sizeof(k_raw_view_bias_program),
+                                   traced, raw_view_bias_at, nullptr))
+        g_failures++;
+    if (!set_initial_pattern(b, BIAS_VIEW_REGION, false))
         g_failures++;
 
     // Programs F: the first GRAPH_PROGRAMS random graphs that end.

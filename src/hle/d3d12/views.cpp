@@ -173,12 +173,11 @@ static void buffer_descriptor_bits(u64 buffer_address, u64 first_element, u32 nu
 }
 
 // What a buffer view's slot marker adds for remaking the view from copies of the slot: a typed view's
-// format (raw and structured views need none), or that copies must take the slot's own view.
-static u32 buffer_marker_bits(DXGI_FORMAT format, u32 structure_stride, bool raw, bool counter) {
-    if (counter)
-        return DESCRIPTOR_MARKER_BY_REFERENCE;
+// format, or that copies must take the slot's own view; that raw and structured views are raw views on
+// desktop (whose bias the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW).
+static u32 buffer_marker_bits(DXGI_FORMAT format, u32 structure_stride, bool raw) {
     if (raw || structure_stride)
-        return 0;
+        return DESCRIPTOR_MARKER_RAW_VIEW;
     return (u32)format <= 0xFF ? (u32)format << DESCRIPTOR_MARKER_FORMAT_SHIFT
                                : DESCRIPTOR_MARKER_BY_REFERENCE;
 }
@@ -187,10 +186,12 @@ static D3D12_SHADER_RESOURCE_VIEW_DESC null_srv(D3D12_SRV_DIMENSION dimension);
 static D3D12_UNORDERED_ACCESS_VIEW_DESC null_uav(D3D12_UAV_DIMENSION dimension);
 
 // A buffer view on desktop: where its bytes live (the window holding them) and how the view reads
-// them. Typed views keep their format. Structured and raw views become raw views: translated
-// shaders address all of them in bytes, with the console's own strides. Every buffer a translation gives
-// allows unordered access (page table segments and windows, see gpu/page_tables.h), so any view of title
-// memory can be an unordered access view (see BufferViewPlan).
+// them. Typed views keep their format and start at their first element. Structured and raw views become
+// raw views: translated shaders address all of them in bytes, with the console's own strides. A raw view
+// starts at the base rounded down to 16 bytes (desktop raw views start 16-byte aligned), up to 12 bytes
+// before it, and shaders add that bias to their offsets from the base (see SHADER_RAW_VIEW_BIAS_MASK).
+// Every buffer a translation gives allows unordered access (page table segments and windows, see
+// gpu/page_tables.h), so any view of title memory can be an unordered access view (see BufferViewPlan).
 struct BufferView {
     ID3D12Resource* buffer; // nullptr (logged) if desktop can't show the view
     DXGI_FORMAT format;
@@ -209,27 +210,37 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         return v;
     u32 element_bytes = buffer_element_bytes(format, structure_stride, raw);
     if (element_bytes == 0) {
-        LOG_E("d3d12", "buffer view of 0x%llx with an unsupported format", buffer_address);
+        LOG_E_ONCE("d3d12", "buffer view of 0x%llx with an unsupported format", buffer_address);
         return v;
     }
+    u64 base = buffer_address + first_element * element_bytes;
     u64 bytes = (u64)num_elements * element_bytes;
+    // A raw view reaches no further than the most bytes a buffer view holds (raw_view_range cuts it there):
+    // the rest isn't translated, so that a longer range (an unbounded one) still gets the part it can show.
+    const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
     GpuAddress a;
-    if (!gpu_translate(buffer_address + first_element * element_bytes, bytes, access, &a))
+    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a))
         return v;
     if (v.raw) {
-        if (a.offset % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT != 0) {
-            LOG_E("d3d12",
-                  "buffer view of 0x%llx: its window starts at a byte offset raw views cannot (%llu)",
-                  buffer_address, (unsigned long long)a.offset);
+        // The view starts at the base rounded down to 16 bytes (raw_view_range): programs add the bias they
+        // read from the base in the descriptor shadow. Translations keep addresses modulo a page (windows and
+        // page table segments are page-granular), so the view's bias is the base's.
+        RawViewFit fit = ((a.offset ^ base) & SHADER_RAW_VIEW_BIAS_MASK) != 0
+                             ? RAW_VIEW_UNALIGNED
+                             : raw_view_range(a.offset, bytes, &v.first_element, &v.element_count);
+        if (fit == RAW_VIEW_UNALIGNED) {
+            LOG_E_ONCE("d3d12", "buffer view of 0x%llx: no raw view at byte offset %llu of its window", base,
+                       (unsigned long long)a.offset);
             return v;
         }
+        if (fit == RAW_VIEW_CUT)
+            LOG_E_ONCE("d3d12", "buffer view of 0x%llx: %llu bytes are more than a raw view holds", base,
+                       (unsigned long long)bytes);
         v.format = DXGI_FORMAT_R32_TYPELESS;
-        v.first_element = a.offset / 4;
-        v.element_count = (u32)(ALIGN_UP(bytes, 4) / 4);
     } else {
         if (a.offset % element_bytes != 0) {
-            LOG_E("d3d12", "buffer view of 0x%llx: its window starts mid-element (%u-byte elements)",
-                  buffer_address, element_bytes);
+            LOG_E_ONCE("d3d12", "buffer view of 0x%llx: its window starts mid-element (%u-byte elements)",
+                       base, element_bytes);
             return v;
         }
         v.format = format;
@@ -240,11 +251,12 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     return v;
 }
 
-// Writes the desktop view of a title buffer view at `dest`, of the kind its plan says (see BufferViewPlan),
-// with the counter of an unordered access view (translated; nullptr: none). A view desktop can't show is a
-// null view of the same kind and shape (raw or typed), whose description must still be valid. Returns the
-// buffer viewed, nullptr for a null view.
-static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kind, const GpuAddress* counter,
+// Writes the desktop view of a title buffer view at `dest`, of the kind its plan says (see BufferViewPlan).
+// A view desktop can't show is a null view of the same kind and shape (raw or typed), whose description
+// must still be valid. Returns the buffer viewed, nullptr for a null view. No view has a desktop counter:
+// desktop counters belong to structured views only, which are raw views here, and translated programs
+// keep append and consume counters themselves.
+static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kind,
                                          D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     DXGI_FORMAT format = v.buffer ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
     u64 first = v.buffer ? v.first_element : 0;
@@ -266,10 +278,7 @@ static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kin
     d.Buffer.FirstElement = first;
     d.Buffer.NumElements = count;
     d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-    ID3D12Resource* counter_buffer = v.buffer && counter ? counter->buffer : nullptr;
-    if (counter_buffer)
-        d.Buffer.CounterOffsetInBytes = counter->offset;
-    gpu_device()->CreateUnorderedAccessView(v.buffer, counter_buffer, &d, dest);
+    gpu_device()->CreateUnorderedAccessView(v.buffer, nullptr, &d, dest);
     return v.buffer;
 }
 
@@ -525,32 +534,31 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_SRV, d.Format, stride, raw);
     BufferView v =
         buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_READ);
-    ID3D12Resource* desktop = write_buffer_view(v, plan.kind, nullptr, slot.cpu);
+    ID3D12Resource* desktop = write_buffer_view(v, plan.kind, slot.cpu);
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(d.Format, stride, raw, false));
+    finish_buffer_write(slot, plan, bits, buffer_marker_bits(d.Format, stride, raw));
 }
 
 // An unordered access view the title made of buffer memory at `address`, with its counter at
-// `counter_address` (0: none).
+// `counter_address` (0: none), which gets no desktop counter (see write_buffer_view).
 static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
                                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& d, u64 counter_address) {
+    if (counter_address)
+        LOG_W_ONCE("d3d12",
+                   "buffer view counter at 0x%llx: desktop views get none (structured views are raw)",
+                   counter_address);
     bool raw = (d.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
     u32 stride = d.Buffer.StructureByteStride;
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_UAV, d.Format, stride, raw);
     BufferView v =
         buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_WRITE);
-    // Raw views have no counters: translated shaders reach the counter memory themselves.
-    bool counter = counter_address && !raw;
-    GpuAddress c = {};
-    if (v.buffer && counter && !gpu_translate(counter_address, 4, GPU_WRITE, &c))
-        v.buffer = nullptr;
-    ID3D12Resource* desktop = write_buffer_view(v, plan.kind, counter ? &c : nullptr, slot.cpu);
+    ID3D12Resource* desktop = write_buffer_view(v, plan.kind, slot.cpu);
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(d.Format, stride, raw, counter));
+    finish_buffer_write(slot, plan, bits, buffer_marker_bits(d.Format, stride, raw));
 }
 
 static bool is_buffer(void* resource) {
@@ -565,7 +573,7 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
     v.raw = true;
     if (address && size && size / 4 <= 0xFFFFFFFFu)
         v = buffer_view(address, 0, (u32)(size / 4), DXGI_FORMAT_UNKNOWN, 0, true, GPU_READ);
-    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, nullptr, dest);
+    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest);
 }
 
 // The console descriptor holds the view: the first element's address, the stride of structured and typed
@@ -582,9 +590,9 @@ void write_buffer_view_from_descriptor(const BufferViewPlan& plan, const u32 des
     BufferView v = {};
     v.raw = raw || structure_stride != 0;
     if (records)
-        v = buffer_view(base, 0, raw ? records / 4 : records, format, structure_stride, raw,
-                        plan.gpu_writes ? GPU_WRITE : GPU_READ);
-    write_buffer_view(v, plan.kind, nullptr, dest);
+        v = buffer_view(base, 0, raw ? (u32)(ALIGN_UP((u64)records, 4) / 4) : records, format,
+                        structure_stride, raw, plan.gpu_writes ? GPU_WRITE : GPU_READ);
+    write_buffer_view(v, plan.kind, dest);
 }
 
 // Titles copy descriptor memory to build tables, and a copy must keep the view as it was then, even
@@ -854,7 +862,7 @@ static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_
     if (!console_descriptor_slots(dest, count, &d) || !console_descriptor_slots(src, count, &s))
         return;
     if (d.type != s.type) {
-        LOG_E("d3d12", "descriptor copy between heap types %d and %d", s.type, d.type);
+        LOG_E_ONCE("d3d12", "descriptor copy between heap types %d and %d", s.type, d.type);
         return;
     }
     self->desktop->CopyDescriptorsSimple(count, d.cpu, s.cpu, d.type);

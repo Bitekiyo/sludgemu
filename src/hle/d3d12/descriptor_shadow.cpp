@@ -16,6 +16,19 @@ void shadow_buffer_descriptor(u64 base, u32 stride, u32 records, u32 out[4]) {
     out[3] = (u32)NATIVE_CBV_FORMAT_BITS;
 }
 
+RawViewFit raw_view_range(u64 offset, u64 bytes, u64* first_dword, u32* dword_count) {
+    static_assert(SHADER_RAW_VIEW_BIAS_MASK + 1 == D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT,
+                  "translated programs add the bias of the alignment desktop raw views need");
+    if (offset & 3)
+        return RAW_VIEW_UNALIGNED;
+    u64 start = offset & ~(u64)SHADER_RAW_VIEW_BIAS_MASK;
+    u64 dwords = (ALIGN_UP(offset + bytes, 4) - start) / 4;
+    const u64 most = 1ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+    *first_dword = start / 4;
+    *dword_count = (u32)(dwords < most ? dwords : most);
+    return dwords <= most ? RAW_VIEW_FITS : RAW_VIEW_CUT;
+}
+
 BufferViewPlan buffer_view_plan(ShadowViewKind made, bool typed, bool typed_uav_load) {
     BufferViewPlan plan;
     plan.gpu_writes = made == SHADOW_VIEW_UAV;
@@ -326,14 +339,18 @@ void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHA
     u64 q0, q1;
     memcpy(&q0, slot, 8);
     memcpy(&q1, slot + 8, 8);
+    // A raw view's bias: the base's low bits (dword 0), where the view starts rounded down.
     if ((q0 >> 48) == NATIVE_CBV_STRIDE_BITS && (q1 >> 32) == NATIVE_CBV_FORMAT_BITS) {
+        // A raw unordered access view, as every untyped buffer view (see BufferViewPlan).
         memcpy(record, slot, 16);
-        record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV; // see BufferViewPlan
+        u32 bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+        record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | bias << SHADER_SHADOW_BIAS_SHIFT;
     } else if ((u32)q0 == DESCRIPTOR_MARKER_MAGIC) {
         u32 type_word = (u32)(q0 >> 32);
         memcpy(record, slot + DESCRIPTOR_MARKER_BITS, 16);
         if ((type_word & DESCRIPTOR_MARKER_IMAGE) && image_words)
             memcpy(record + 4, image_words, 16);
-        record[SHADER_SHADOW_KIND_OFFSET / 4] = (type_word >> 8) & 0xFF;
+        u32 bias = type_word & DESCRIPTOR_MARKER_RAW_VIEW ? record[0] & SHADER_RAW_VIEW_BIAS_MASK : 0;
+        record[SHADER_SHADOW_KIND_OFFSET / 4] = ((type_word >> 8) & 0xFF) | bias << SHADER_SHADOW_BIAS_SHIFT;
     }
 }
