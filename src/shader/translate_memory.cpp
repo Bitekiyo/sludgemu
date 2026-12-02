@@ -133,11 +133,24 @@ ViewAccess buffer_view_access(const Translator& t, u32 reg, bool typed_load) {
     return VIEW_BY_SHADOW;
 }
 
-// The kind the shadow records for the slot of the loaded descriptor in `reg`: a uniform value.
-static const char* shadow_kind(Translator& t, u32 reg) {
+// The shadow's kind dword for the slot of the loaded descriptor in `reg` (the desktop view's kind and bias):
+// a uniform value.
+static const char* shadow_kind_dword(Translator& t, u32 reg) {
     t.needs_descriptor_info = true;
     return fmt(t, "g_descriptor_info.Load(shadow_at(%s & ~%uu) + %uu)", sgpr(t, reg),
                SHADER_SHADOW_DESCRIPTOR_BYTES - 1, SHADER_SHADOW_KIND_OFFSET);
+}
+
+// The kind the shadow records for the slot of the loaded descriptor in `reg`.
+static const char* shadow_kind(Translator& t, u32 reg) {
+    return fmt(t, "(%s & 0x%xu)", shadow_kind_dword(t, reg), SHADER_SHADOW_KIND_MASK);
+}
+
+// The bias of the desktop view in the slot of the loaded descriptor in `reg` (see view_offset in
+// translate_ir_memory.cpp).
+static const char* view_bias(Translator& t, u32 reg) {
+    return fmt(t, "((%s >> %uu) & 0x%xu)", shadow_kind_dword(t, reg), SHADER_SHADOW_BIAS_SHIFT,
+               SHADER_RAW_VIEW_BIAS_MASK);
 }
 
 // Emitting an access for each view it may take: once for a known one; for VIEW_BY_SHADOW a branch on
@@ -554,7 +567,10 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        emit(t, "{ uint a_ = %s;", fmt(t, "(0x%xu + %s)", (u32)in.mem.offset, soffset(t, in, 1)));
+        // The offset into the desktop raw view: clamped, then the view's bias added (see view_offset in
+        // translate_ir_memory.cpp). Read before any write: the destination may be the descriptor.
+        emit(t, "{ uint a_ = min(0x%xu + %s, 0x%xu) + %s;", (u32)in.mem.offset, soffset(t, in, 1),
+             SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, base));
         t.depth++;
         // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
         emit(t, "RWByteAddressBuffer b_ = ResourceDescriptorHeap[%s >> 5];", sgpr(t, base));
@@ -1391,7 +1407,7 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
         }
         ViewAccess access = buffer_view_access(t, rsrc, typed && !store && !atomic);
         // Kept out of the scratch ring: a branch on the view kind emits the access twice.
-        char heap_index[64], element[160], address[320] = {};
+        char heap_index[64], element[160], address[448] = {};
         snprintf(heap_index, sizeof(heap_index), "(%s >> 5)", sgpr(t, rsrc));
         snprintf(element, sizeof(element), "%s", index);
         u32 comps = 0;
@@ -1418,8 +1434,10 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
             const char* stride = "0u";
             if (in.mem.idxen)
                 stride = fmt(t, "((%s >> 16) & 0x3fffu)", sgpr_data(t, rsrc + 1));
-            if (snprintf(address, sizeof(address), "uint a_ = %s * %s + %s;", index, stride, offset) >=
-                (int)sizeof(address))
+            // The offset into the desktop raw view: clamped, then the view's bias added (see view_offset in
+            // translate_ir_memory.cpp).
+            if (snprintf(address, sizeof(address), "uint a_ = min(%s * %s + %s, 0x%xu) + %s;", index, stride,
+                         offset, SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, rsrc)) >= (int)sizeof(address))
                 translator_fail(t, "expression too long");
         }
         emit(t, "{");
@@ -2550,11 +2568,12 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         // succeeds).
         bool rtn = in.op == OP_DS_MIN_RTN_I32 || in.op == OP_DS_MAX_RTN_I32;
         const char* fn = in.op == OP_DS_MIN_I32 || in.op == OP_DS_MIN_RTN_I32 ? "min" : "max";
-        emit(t,
-             "{ uint o_ = 0u; if (%s) { uint a_ = (%s + %uu) >> 2; o_ = g_lds[a_]; [loop] for (;;) { uint r_; "
-             "InterlockedCompareExchange(g_lds[a_], o_, (uint)%s((int)o_, (int)%s), r_); if (r_ == o_) break; "
-             "o_ = r_; } }",
-             exec_cond(t), addr, offset, fn, d0);
+        emit(
+            t,
+            "{ uint o_ = 0u; if (%s) { uint a_ = (%s + %uu) >> 2; o_ = g_lds[a_]; [loop] for (;;) { uint r_; "
+            "InterlockedCompareExchange(g_lds[a_], o_, (uint)%s((int)o_, (int)%s), r_); if (r_ == o_) break; "
+            "o_ = r_; } }",
+            exec_cond(t), addr, offset, fn, d0);
         if (rtn) {
             t.depth++;
             write_vgpr(t, in, in.dst[0].reg, "o_");

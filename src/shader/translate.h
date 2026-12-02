@@ -38,10 +38,14 @@
 //   heap memory would (image descriptors' eight dwords, buffer descriptors' four), followed by the kind
 //   of the desktop view in the slot. Console buffer descriptors are the same whatever view the title made,
 //   so every buffer view is an unordered access view on desktop and buffer accesses read and write through
-//   read-write views (but formatted loads, see ShadowViewKind). For images, root signature ranges don't
-//   say reliably what a slot holds (titles label them loosely, and console hardware never looks), so a
-//   program's own accesses decide: a slot written through is an unordered access view, one sampled
-//   through a shader resource view, and one only read takes the kind the shadow records.
+//   read-write views (but formatted loads, see ShadowViewKind). A desktop raw view of a console buffer
+//   descriptor starts at the descriptor's base address rounded down to 16 bytes (desktop raw views start
+//   16-byte aligned, console buffers 4-byte aligned), so translated code adds the view's bias, which the
+//   shadow records with the kind, to every byte offset into a heap buffer (SHADER_SHADOW_BIAS_SHIFT). For
+//   images, root signature ranges don't say reliably what a slot holds (titles label them loosely, and
+//   console hardware never looks), so a program's own accesses decide: a slot written through is an
+//   unordered access view, one sampled through a shader resource view, and one only read takes the kind
+//   the shadow records.
 // - Root descriptors (buffer addresses in user data) become desktop root SRVs/UAVs read as raw
 //   buffers; registers holding their high address dword are tracked statically.
 // - Memory at a 64-bit address a program computes, or through a buffer descriptor whose dwords it only has
@@ -205,12 +209,27 @@ struct InlineSampler {
 
 // The descriptor shadow (see the model above): a raw buffer at register t0 of this space, a record per
 // desktop resource heap slot. Dwords 0-7: the console descriptor (an image descriptor whole; a buffer
-// descriptor in dwords 0-3, zeros after); dword 8: the desktop view's kind. The dword at console heap
-// byte address A (a slot's 32 bytes, then the next slot's) is at A + A / 32 * 4 in the shadow.
+// descriptor in dwords 0-3, zeros after); dword 8: the desktop view's kind (ShadowViewKind, bits 0-7) and
+// its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT). The dword at console heap byte address A (a slot's 32
+// bytes, then the next slot's) is at A + A / 32 * 4 in the shadow.
 #define SHADER_DESCRIPTOR_SHADOW_SPACE 101
 #define SHADER_SHADOW_DESCRIPTOR_BYTES 32
 #define SHADER_SHADOW_RECORD_BYTES     36
 #define SHADER_SHADOW_KIND_OFFSET      32
+#define SHADER_SHADOW_KIND_MASK        0xFFu
+// A desktop raw view of a console buffer descriptor starts at the descriptor's base address rounded down to
+// 16 bytes, the alignment desktop raw views need: the byte at console offset o is at view offset o + bias,
+// bias = base & SHADER_RAW_VIEW_BIAS_MASK. Its end is the console's, so bounds stay the console's. The
+// shadow records the bias of the view the slot holds next to its kind (in the kind dword's bits from
+// SHADER_SHADOW_BIAS_SHIFT) rather than leaving programs to take it from the base: a typed view starts at
+// its first element, unrounded, and programs reach it with unformatted accesses too (atomics on typed
+// buffers), so its bias is 0, as are image views' and null views'.
+#define SHADER_RAW_VIEW_BIAS_MASK 15u
+#define SHADER_SHADOW_BIAS_SHIFT  8
+// Console byte offsets into heap buffers clamp to this before the bias is added: an offset this large is
+// out of bounds on both sides (desktop buffer views hold at most 2^29 bytes), and clamping keeps a negative
+// offset from wrapping into the bias bytes before the base.
+#define SHADER_RAW_VIEW_OFFSET_LIMIT 0x80000000u
 
 // Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views), but
 // for typed views of formats the device can't load through one: translated programs read buffers through

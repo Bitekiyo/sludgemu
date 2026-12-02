@@ -191,6 +191,41 @@ static const u32 k_halves[] = {
     END,
 };
 
+// Two reads through one heap buffer descriptor, the second in a block the first dominates: both add the
+// view's bias (from the shadow's kind dword of the descriptor's slot), read once.
+static const u32 k_bias_dominated[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0301000, 0x80040102, // buffer_load_dword v1, v2, s[16:19], 0 offen
+    0xbf068003,             // s_cmp_eq_u32 s3, 0
+    0xbf850004,             // s_cbranch_scc1 skip
+    0xe0301004, 0x80040302, // buffer_load_dword v3, v2, s[16:19], 0 offen offset:4
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x4a020701,             // v_add_nc_u32_e32 v1, v1, v3
+    0xbf8c3f70,             // skip: s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
+// Indexed reads through one heap buffer descriptor: the stride (dword 1) and the bias (the kind dword) from
+// the shadow, each read once.
+static const u32 k_bias_indexed[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0302000, 0x80040100, // buffer_load_dword v1, v0, s[16:19], 0 idxen
+    0xe0302004, 0x80040300, // buffer_load_dword v3, v0, s[16:19], 0 idxen offset:4
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x4a020701,             // v_add_nc_u32_e32 v1, v1, v3
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
 // Two lanes per thread: formatted loads through a descriptor the shadow decides (its typed view may be a
 // shader resource view), both halves of both loads under one branch.
 static const u32 k_halves_by_kind[] = {
@@ -274,8 +309,7 @@ static const u32 k_spill_reuse_image[] = {
     0xbf8c3f70,             // s_waitcnt vmcnt(0)
     0x4a080818,             // v_add_nc_u32_e32 v4, s24, v4
     0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
-    STORE_V4,
-    END,
+    STORE_V4,   END,
 };
 
 // A 16-bit LDS store (a compare-exchange loop) and read, a global load through the root descriptor.
@@ -417,20 +451,32 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     ShaderInfo wave32 = memory_info(32);
     TranslatedShader hlsl = {};
 
-    // No branch on the kind: one read-write heap handle, each access read once, the shadow not read at all.
+    // No branch on the kind: one read-write heap handle, each access read once, the shadow read once for the
+    // view's bias (the slot's kind dword).
     CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0);
     CHECK(count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 2);
-    // Raw read-write views: the root UAV and the heap view.
+    CHECK(count(dump, "rawBufferLoad") == 3);
+    CHECK(count(dump, "and i32") == 1);
+    // Raw read-write views: the root UAV and the heap view; the shadow, a raw read-only one.
     CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 2);
-    CHECK(count(dump, "ResourceProperties { i32 11, i32 0 }") == 0);
+    CHECK(count(dump, "ResourceProperties { i32 11, i32 0 }") == 1);
     CHECK((desc.desc.flags & DXIL_FLAG_RESOURCE_HEAP) != 0);
-    CHECK(!declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE) &&
+    CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE) &&
           declares(desc, DXIL_CLASS_UAV, 100));
     CHECK(out.table_reach[1] == 1);
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 2);
+    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3);
+
+    // The bias is read once per descriptor where its uses are dominated: a shadow read and an AND for both
+    // reads, no branch but the program's.
+    CHECK(translate_with(ir, k_bias_dominated, sizeof(k_bias_dominated), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "rawBufferLoad") == 3 && count(dump, "and i32") == 1);
+    CHECK(count(dump, "i32 0x80000000)") == 2); // each offset clamped before the bias is added
+    CHECK(count(dump, "br i1") == 1);
+    // Indexed: the stride and the bias, two shadow reads for both accesses.
+    CHECK(translate_with(ir, k_bias_indexed, sizeof(k_bias_indexed), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "rawBufferLoad") == 4 && count(dump, "br i1") == 0);
 
     // A root read of four dwords: one load with all four components, no guard under the full EXEC.
     CHECK(translate_with(ir, k_root_load, sizeof(k_root_load), wave32, false, &desc, &out, &dump));
@@ -455,7 +501,7 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     // Both halves of a wave64 read through the read-write view, no branch.
     CHECK(translate_with(ir, k_halves, sizeof(k_halves), memory_info(64), false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 2);
+    CHECK(count(dump, "rawBufferLoad") == 3); // both halves, and the bias once
 
     // Both halves of both formatted loads under one branch on the descriptor's kind (read once): each arm
     // loads each half's element once through its typed view (the two loads read the same element).
