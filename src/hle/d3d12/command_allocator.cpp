@@ -40,6 +40,8 @@ static void allocator_destroy(void* object) {
     for (u32 i = 0; i < self->scratch_count; i++)
         gpu_retire(self->scratch[i].buffer);
     free(self->scratch);
+    console_allocator_release_relocations(self);
+    free(self->relocation_runs);
 }
 
 void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 alignment) {
@@ -152,6 +154,7 @@ static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->chunk_used = 0;
     self->scratch_current = 0;
     self->scratch_used = 0;
+    console_allocator_release_relocations(self); // the GPU is done with the tables placed there too
     return self->desktop->Reset();
 }
 
