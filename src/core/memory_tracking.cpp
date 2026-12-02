@@ -384,16 +384,21 @@ static void count_span(const Span& sp, int delta) {
 
 // Takes a span's pages from the CPU or gives them back; pages whose level changes to `level` are
 // collected as runs (giving back collects those going to `level` only: watched pages go back to read
-// only, others to writable). A span lies in one range. Range lock held, tracking lock held exclusively.
-static void take_span(const Span& sp, bool take, u32 level) {
+// only, others to writable). A span lies in one range. Pages taking finds taken already are counted in
+// `*unchanged`. Range lock held, tracking lock held exclusively.
+static void take_span(const Span& sp, bool take, u32 level, u64* unchanged) {
     u16* counts = page_count(sp.start, true);
-    if (!counts)
+    if (!counts) {
+        *unchanged += (sp.end - sp.start) / HOST_PAGE;
         return;
+    }
     u64 run_start = 0, run_end = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
         u16* c = &counts[(key - sp.start) / HOST_PAGE];
-        if (((*c & TAKEN) != 0) == take)
+        if (((*c & TAKEN) != 0) == take) {
+            *unchanged += 1;
             continue;
+        }
         if (!take && level_of(*c & COUNT_MASK) != level)
             continue; // the other pass gives it back
         *c = (u16)(take ? *c | TAKEN : *c & ~TAKEN);
@@ -724,40 +729,45 @@ void mem_untrap_stores(const void* base, u64 size) {
     end_armed(base, size, true, 0);
 }
 
-static void take_or_give(const void* base, u64 size, bool take) {
+// True if every page changed (taking: none was taken already).
+static bool take_or_give(const void* base, u64 size, bool take) {
     u64 start = (u64)base, end = start + size;
     if (!size)
-        return;
+        return true;
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked(base);
     if (!s || (const u8*)end > s->info.base + s->info.size) {
         ReleaseSRWLockShared(&g_mem.range_lock);
         LOG_W("memory", "pages at %p (+0x%llx) to %s are outside title memory", base, size,
               take ? "take" : "give back");
-        return;
+        return false;
     }
+    u64 unchanged = 0;
     Span* spans = nullptr;
     u32 count = 0, capacity = 0;
     canonical_spans(s, start, end, &spans, &count, &capacity);
     AcquireSRWLockExclusive(&g_track.lock);
     if (take) {
         for (u32 i = 0; i < count; i++)
-            take_span(spans[i], true, LEVEL_NONE);
+            take_span(spans[i], true, LEVEL_NONE, &unchanged);
         apply_runs(LEVEL_NONE);
     } else {
+        // Each pass skips the pages of the other level, so what giving finds unchanged isn't counted.
         for (u32 level = LEVEL_WRITE; level <= LEVEL_READ; level++) {
+            u64 skipped = 0;
             for (u32 i = 0; i < count; i++)
-                take_span(spans[i], false, level);
+                take_span(spans[i], false, level, &skipped);
             apply_runs(level);
         }
     }
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
     free(spans);
+    return unchanged == 0;
 }
 
-void mem_take_pages(const void* base, u64 size) {
-    take_or_give(base, size, true);
+bool mem_take_pages(const void* base, u64 size) {
+    return take_or_give(base, size, true);
 }
 
 void mem_give_pages(const void* base, u64 size) {

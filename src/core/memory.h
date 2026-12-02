@@ -244,7 +244,8 @@ void mem_untrap_stores(const void* base, u64 size);
 // taken. Write watches covering taken pages stay armed: given back, such pages are read-only again.
 typedef void (*MemTakenListener)(const void* addr);
 void mem_set_taken_listener(MemTakenListener listener);
-void mem_take_pages(const void* base, u64 size);
+// True if this call took every page of the range (none was taken already).
+bool mem_take_pages(const void* base, u64 size);
 void mem_give_pages(const void* base, u64 size);
 
 // Changes the host protection used for future mappings in the range containing `addr`. A range given
