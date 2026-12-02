@@ -556,26 +556,128 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
     }
 }
 
-u32 console_descriptor_place(ConsoleDescriptorHeap* heap, u32 first, u32 count) {
+// --- relocation ring ---------------------------------------------------------------------------------
+//
+// A relocated table is copied into the ring when bound, and again each time its list is submitted (see
+// command_queue.cpp), so its slots must stay its own while any GPU work of the recording may run. The
+// recording's command allocator gives that lifetime: titles reset an allocator only once the GPU is done
+// with everything recorded through it. So allocators own ring space in whole blocks until they are reset,
+// and a block goes to another allocator only then: work in flight never sees its tables overwritten.
+
+// Small blocks: an allocator owns ring space until it is reset, however long it sits unused before that.
+#define RELOCATION_BLOCK 256 // slots
+
+static bool relocation_block_owned(const ConsoleDescriptorHeap* heap, u32 block) {
+    return (heap->relocation_owned[block / 64] >> (block % 64)) & 1;
+}
+
+static void relocation_blocks_mark(ConsoleDescriptorHeap* heap, u32 first, u32 count, bool owned) {
+    for (u32 b = first; b < first + count; b++) {
+        u64 bit = 1ull << (b % 64);
+        if (owned)
+            heap->relocation_owned[b / 64] |= bit;
+        else
+            heap->relocation_owned[b / 64] &= ~bit;
+    }
+}
+
+// Takes `count` consecutive free blocks: the first. Searches go round the ring from where the last run
+// ended, so blocks given back are taken again last. ~0u if there aren't.
+static u32 relocation_take_blocks(ConsoleDescriptorHeap* heap, u32 count) {
+    u32 n = heap->relocation_blocks;
+    if (!count || count > n)
+        return ~0u;
+    u32 found = ~0u;
+    AcquireSRWLockExclusive(&heap->relocation_lock);
+    for (u32 i = 0; i < n && found == ~0u; i++) {
+        u32 start = (heap->relocation_next + i) % n;
+        if (start + count > n)
+            continue;
+        u32 k = 0;
+        while (k < count && !relocation_block_owned(heap, start + k))
+            k++;
+        if (k == count)
+            found = start;
+        else
+            i += k; // no run starting before the owned block reaches past it
+    }
+    u32 owned = heap->relocation_owned_count;
+    bool high = false;
+    if (found != ~0u) {
+        relocation_blocks_mark(heap, found, count, true);
+        heap->relocation_next = (found + count) % n;
+        owned = heap->relocation_owned_count += count;
+        // Logged at each new tenth of the ring: how close allocators come to owning all of it.
+        high = owned * 10 / n > heap->relocation_high * 10 / n;
+        if (owned > heap->relocation_high)
+            heap->relocation_high = owned;
+    }
+    ReleaseSRWLockExclusive(&heap->relocation_lock);
+    if (high)
+        LOG_I("d3d12", "descriptor relocation ring: %u of %u blocks owned by allocators not reset yet (new high)",
+              owned, n);
+    return found;
+}
+
+static void relocation_give_blocks(ConsoleDescriptorHeap* heap, u32 first, u32 count) {
+    AcquireSRWLockExclusive(&heap->relocation_lock);
+    relocation_blocks_mark(heap, first, count, false);
+    heap->relocation_owned_count -= count;
+    ReleaseSRWLockExclusive(&heap->relocation_lock);
+}
+
+u32 console_descriptor_place(ConsoleDescriptorHeap* heap, ConsoleCommandAllocator* allocator, u32 first,
+                             u32 count) {
     if (!heap->visible || first >= heap->desc.NumDescriptors)
         return ~0u;
     if (count > heap->desc.NumDescriptors - first)
         count = heap->desc.NumDescriptors - first;
     if (first + count <= heap->identity_count)
         return first;
-    if (count == 0 || count > heap->relocation_count)
+    if (count == 0 || !allocator || !heap->relocation_owned)
         return ~0u;
-    // Ring space is handed out in order and reused when the cursor comes round again: by then the
-    // GPU is long done with the tables copied there (the ring holds many frames of them).
-    for (;;) {
-        u32 end = (u32)InterlockedAdd(&heap->relocation_cursor, (long)count);
-        u32 start = end - count;
-        if (end <= heap->relocation_count)
-            return heap->relocation_first + start;
-        // The range would run past the end: it is skipped, and whoever crossed the end rewinds.
-        if (start <= heap->relocation_count)
-            InterlockedExchange(&heap->relocation_cursor, 0);
+    // Room in a run the allocator owns in this heap (one recording at a time uses an allocator).
+    for (u32 i = allocator->relocation_run_count; i-- > 0;) {
+        ConsoleCommandAllocator::RelocationRun& r = allocator->relocation_runs[i];
+        if (r.heap == heap && r.count - r.used >= count) {
+            r.used += count;
+            return r.first + r.used - count;
+        }
     }
+    if (allocator->relocation_run_count == allocator->relocation_run_capacity) {
+        u32 capacity = allocator->relocation_run_capacity ? allocator->relocation_run_capacity * 2 : 8;
+        void* grown = realloc(allocator->relocation_runs, capacity * sizeof(*allocator->relocation_runs));
+        if (!grown)
+            return ~0u;
+        allocator->relocation_runs = (ConsoleCommandAllocator::RelocationRun*)grown;
+        allocator->relocation_run_capacity = capacity;
+    }
+    u32 blocks = (count + RELOCATION_BLOCK - 1) / RELOCATION_BLOCK;
+    u32 block = relocation_take_blocks(heap, blocks);
+    if (block == ~0u) {
+        LOG_W_ONCE("d3d12",
+                   "the relocation ring of a descriptor heap is full (%u slots, all owned by allocators "
+                   "not reset yet): a table of %u slots gets no shader-visible place",
+                   heap->relocation_count, count);
+        return ~0u;
+    }
+    if (!console_try_add_ref(heap)) { // the heap is going: nothing records with it any more
+        relocation_give_blocks(heap, block, blocks);
+        return ~0u;
+    }
+    ConsoleCommandAllocator::RelocationRun& r = allocator->relocation_runs[allocator->relocation_run_count++];
+    r = {heap, heap->relocation_first + block * RELOCATION_BLOCK, blocks * RELOCATION_BLOCK, count};
+    return r.first;
+}
+
+void console_allocator_release_relocations(ConsoleCommandAllocator* allocator) {
+    for (u32 i = 0; i < allocator->relocation_run_count; i++) {
+        ConsoleCommandAllocator::RelocationRun& r = allocator->relocation_runs[i];
+        relocation_give_blocks(r.heap, (r.first - r.heap->relocation_first) / RELOCATION_BLOCK,
+                               r.count / RELOCATION_BLOCK);
+        console_release(r.heap);
+    }
+    allocator->relocation_run_count = 0;
 }
 
 // --- object ------------------------------------------------------------------------------------------
@@ -589,6 +691,7 @@ static void descriptor_heap_destroy(void* object) {
     gpu_retire(heap->visible);
     gpu_retire(heap->shadow); // unmapped with its release
     free(heap->native);
+    free(heap->relocation_owned);
     if (heap->records) {
         // Copies of the slots elsewhere keep finding the records while they are used (see view_records.h).
         ViewRecords* records = &record_table(heap->desktop_type)->records;
@@ -753,6 +856,15 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     heap->identity_count = visible ? identity_count : 0;
     heap->relocation_first = heap->identity_count;
     heap->relocation_count = heap->visible_count - heap->identity_count;
+    InitializeSRWLock(&heap->relocation_lock);
+    heap->relocation_blocks = heap->relocation_count / RELOCATION_BLOCK;
+    if (heap->relocation_blocks) {
+        heap->relocation_owned = (u64*)calloc((heap->relocation_blocks + 63) / 64, sizeof(u64));
+        if (!heap->relocation_owned)
+            LOG_E("d3d12", "out of memory for a descriptor heap's relocation ring: tables past slot %u get "
+                           "no shader-visible place",
+                  heap->identity_count);
+    }
     heap->desktop_type = d.Type;
     heap->desktop_stride = g_desktop_stride[d.Type];
     heap->cpu = cpu;

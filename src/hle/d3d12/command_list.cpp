@@ -184,7 +184,8 @@ static void list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
                             u32 desktop_first) {
     if (self->table_count) {
         const ConsoleCommandList::TableUse& last = self->tables[self->table_count - 1];
-        if (last.heap == heap && last.first == first && last.desktop_first == desktop_first)
+        if (last.heap == heap && last.first == first && last.count == count &&
+            last.desktop_first == desktop_first)
             return;
     }
     if (self->table_count == self->table_capacity) {
@@ -198,15 +199,16 @@ static void list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
     self->tables[self->table_count++] = {heap, first, count, desktop_first};
 }
 
-// Where shaders find a table: its own index, or a relocation, which the list reuses while it binds
-// the same table again (draws often rebind tables between other root changes).
+// Where shaders find a table: its own index, or a relocation in ring space the recording's allocator
+// owns, which the list reuses while it binds the same table again (draws often rebind tables between
+// other root changes).
 static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* heap, u32 first, u32 count) {
     if (first + count <= heap->identity_count)
         return first;
     ConsoleCommandList::Relocation& r = self->relocations[first % ARRAY_COUNT(self->relocations)];
     if (r.heap == heap && r.first == first && r.count == count)
         return r.desktop_first;
-    u32 desktop_first = console_descriptor_place(heap, first, count);
+    u32 desktop_first = console_descriptor_place(heap, self->allocator, first, count);
     if (desktop_first != ~0u)
         r = {heap, first, count, desktop_first};
     return desktop_first;

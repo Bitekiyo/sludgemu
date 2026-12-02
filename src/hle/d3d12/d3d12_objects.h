@@ -106,6 +106,8 @@ struct AllocatorScratch {
     u32 size;
 };
 
+struct ConsoleDescriptorHeap;
+
 struct ConsoleCommandAllocator {
     ConsoleObjectHeader header;
 
@@ -121,6 +123,17 @@ struct ConsoleCommandAllocator {
     u32 scratch_count;
     u32 scratch_current; // as current_chunk / chunk_used, for `scratch`
     u32 scratch_used;
+    // Relocation ring space the allocator's recordings place descriptor tables in (see
+    // console_descriptor_place), owned until the allocator is reset: runs of whole ring blocks, each
+    // filled front to back. A run holds a reference to its heap.
+    struct RelocationRun {
+        ConsoleDescriptorHeap* heap;
+        u32 first; // shader-visible desktop slot
+        u32 count;
+        u32 used;
+    }* relocation_runs;
+    u32 relocation_run_count;
+    u32 relocation_run_capacity;
 };
 
 // `size` bytes at `alignment` (a power of two, at most 64 KiB) from the allocator's memory, valid until
@@ -302,13 +315,14 @@ struct ConsoleCommandList {
     }* tables;
     u32 table_count;
     u32 table_capacity;
-    // Recent relocated tables of this recording, by console slot (see console_descriptor_place).
+    // Relocated tables of this recording, by console slot (see console_descriptor_place): a table bound
+    // again takes the same place (the newest of the tables sharing an entry).
     struct Relocation {
         ConsoleDescriptorHeap* heap;
         u32 first;
         u32 count;
         u32 desktop_first;
-    } relocations[16];
+    } relocations[256];
 };
 
 struct ConsoleCommandListDesc {
@@ -487,7 +501,14 @@ struct ConsoleDescriptorHeap {
     u32 identity_count;
     u32 relocation_first; // the ring: [relocation_first, relocation_first + relocation_count)
     u32 relocation_count;
-    volatile long relocation_cursor;
+    // The ring goes to command allocators in blocks of RELOCATION_BLOCK slots, which they own until they
+    // are reset (see console_descriptor_place): a bit per block, set while owned.
+    SRWLOCK relocation_lock;
+    u64* relocation_owned;
+    u32 relocation_blocks;
+    u32 relocation_next; // where searches for free blocks start (they go round the ring)
+    u32 relocation_owned_count;
+    u32 relocation_high; // the most blocks owned at once
     D3D12_DESCRIPTOR_HEAP_TYPE desktop_type;
     ID3D12DescriptorHeap* cpu;     // CPU-only descriptors (every heap)
     ID3D12DescriptorHeap* visible; // shader-visible descriptors, or nullptr
@@ -534,8 +555,12 @@ void console_descriptor_heap_init();
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first);
 
 // Where a table of `count` console slots from `first` is visible to shaders: the same index if the
-// heap shows it there, else room in the relocation ring (to be mirrored into). ~0u if neither.
-u32 console_descriptor_place(ConsoleDescriptorHeap* heap, u32 first, u32 count);
+// heap shows it there, else room in the relocation ring (to be mirrored into) that `allocator`, the
+// recording's, owns until it is reset. ~0u if neither.
+u32 console_descriptor_place(ConsoleDescriptorHeap* heap, ConsoleCommandAllocator* allocator, u32 first,
+                             u32 count);
+// Gives back the relocation ring space an allocator owns (it is being reset or destroyed).
+void console_allocator_release_relocations(ConsoleCommandAllocator* allocator);
 
 HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
                                        REFIID iid, void** out);
