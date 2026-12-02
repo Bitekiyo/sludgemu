@@ -109,6 +109,12 @@ u32 console_suggest_layout(const ConsoleTextureDesc& desc);
 // the description's own, linear for row-major layouts, else the console runtime's pick.
 u32 console_swizzle_mode(const ConsoleTextureDesc& desc);
 
+// The layout value of the swizzle mode a texture is laid out in (CONSOLE_LAYOUT_SWIZZLE | mode, with the
+// description's bank rotation): what the console runtime reports as a resource's placement layout, so
+// that a description made from it lays the texture out the same whatever its flags. Row-major layouts
+// stay row-major; descriptions without a swizzle mode for them keep their layout.
+u32 console_placement_layout(const ConsoleTextureDesc& desc);
+
 // Computes the layout of a texture. Fails for descriptions the console can't create.
 bool console_texture_layout(const ConsoleTextureDesc& desc, ConsoleTextureLayout* out);
 
