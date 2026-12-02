@@ -7,6 +7,7 @@
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_args.h"
 #include "hle/d3d12/command_list.h"
+#include "hle/d3d12/deferred_dispatch.h"
 
 static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     if (!gpu_translate(address, size ? size : 1, access, out)) {
@@ -21,6 +22,26 @@ static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess acce
 // Rows of SHADER_MESH_GROUP_ROW groups a split mesh dispatch launches at a time: desktop dispatches take
 // at most 2^22 groups.
 #define MESH_SPLIT_ROWS 64
+
+// Sets a desktop pipeline and its signature on the list for a draw or dispatch, then the user data.
+static void bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12PipelineState* desktop,
+                          ID3D12RootSignature* signature) {
+    ListState& s = self->state;
+    // Pipelines with inline samplers have a signature of their own; changing signatures drops the
+    // root arguments, which then go again.
+    u32 g = graphics ? 0 : 1;
+    if (signature != s.bound_signature[g]) {
+        graphics ? self->desktop->SetGraphicsRootSignature(signature)
+                 : self->desktop->SetComputeRootSignature(signature);
+        s.bound_signature[g] = signature;
+        s.user_data_dirty[g] = true;
+    }
+    if (desktop != s.bound) {
+        self->desktop->SetPipelineState(desktop);
+        s.bound = desktop;
+    }
+    list_flush_user_data(self, graphics);
+}
 
 // The desktop pipeline and user data for a draw or dispatch, waiting for the pipeline to be made if
 // it is not yet. Draws are skipped when it can't be made, or isn't made within the wait budget, and
@@ -58,21 +79,45 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
         self->skipped_draws++;
         return false;
     }
-    // Pipelines with inline samplers have a signature of their own; changing signatures drops the
-    // root arguments, which then go again.
-    u32 g = graphics ? 0 : 1;
-    if (signature != s.bound_signature[g]) {
-        graphics ? self->desktop->SetGraphicsRootSignature(signature)
-                 : self->desktop->SetComputeRootSignature(signature);
-        s.bound_signature[g] = signature;
-        s.user_data_dirty[g] = true;
-    }
-    if (desktop != s.bound) {
-        self->desktop->SetPipelineState(desktop);
-        s.bound = desktop;
-    }
-    list_flush_user_data(self, graphics);
+    bind_pipeline(self, graphics, desktop, signature);
     return true;
+}
+
+// Whether a dispatch recorded now can be deferred (hle/d3d12/deferred_dispatch.h): the list is split
+// around it, which bundles can't be, nor desktop lists inside a query.
+static bool can_defer(const ConsoleCommandList* self) {
+    return self->recording && !self->open_queries &&
+           (self->type == D3D12_COMMAND_LIST_TYPE_DIRECT || self->type == D3D12_COMMAND_LIST_TYPE_COMPUTE);
+}
+
+enum DispatchPrepared {
+    DISPATCH_SKIPPED,  // its pipeline can't be made (logged)
+    DISPATCH_NOW,      // pipeline and user data are set: record it
+    DISPATCH_DEFERRED, // its pipeline is being made: the caller sets its work and splits the list there
+};
+
+// What prepare() does for a dispatch, without waiting for the driver where the queue can hold the
+// dispatch instead: when its pipeline isn't made yet, `*deferred` gets the dispatch's state.
+static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispatch** deferred) {
+    *deferred = nullptr;
+    if (!can_defer(self))
+        return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
+    PipelineRequest r;
+    PipelineAvailability a = console_pipeline_request(self->state.pipeline, &r);
+    if (a == PIPELINE_MADE) {
+        bind_pipeline(self, false, r.desktop, r.signature);
+        return DISPATCH_NOW;
+    }
+    if (a == PIPELINE_BUILDING) {
+        *deferred = deferred_dispatch_capture(self, r);
+        if (*deferred)
+            return DISPATCH_DEFERRED;
+        // Out of memory: waited for, as where the queue can't hold it.
+        return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
+    }
+    console_pipeline_report_skip(self->state.pipeline, false);
+    self->skipped_draws++;
+    return DISPATCH_SKIPPED;
 }
 
 static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, UINT instances,
@@ -108,8 +153,18 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
 }
 
 static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT z) {
-    if (prepare(self, false))
+    DeferredDispatch* deferred;
+    switch (prepare_dispatch(self, &deferred)) {
+    case DISPATCH_NOW:
         self->desktop->Dispatch(x, y, z);
+        break;
+    case DISPATCH_DEFERRED:
+        deferred_dispatch_groups(deferred, x, y, z);
+        list_split_deferred(self, deferred);
+        break;
+    case DISPATCH_SKIPPED:
+        break;
+    }
 }
 
 // The flags tune console wave launch.
@@ -226,16 +281,33 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     // The check set a compute pipeline and signature of its own, which dropped the compute root
     // arguments: prepare() sets the title's pipeline, signature and arguments again. The check goes first
-    // so that they are set once (when prepare() skips the work, the check was for nothing).
+    // so that they are set once (when prepare() skips the work, the check was for nothing). A deferred
+    // dispatch reads the checked records later, from the allocator's memory: the title resets the
+    // allocator only once its work is done, which waits for the deferred dispatch.
     ListState& s = self->state;
     s.bound = nullptr;
     s.bound_signature[1] = nullptr;
     s.user_data_dirty[1] = true;
-    if (!prepare(self, graphics, mesh))
-        return;
     u64 count_at = c.offset + (u64)max_count * gpu_indirect_check_record_bytes(c.kind);
-    self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset,
-                                   count ? c.destination : nullptr, count ? count_at : 0);
+    ID3D12Resource* checked_count = count ? c.destination : nullptr;
+    if (graphics) {
+        if (!prepare(self, true, mesh))
+            return;
+    } else {
+        DeferredDispatch* deferred;
+        DispatchPrepared prepared = prepare_dispatch(self, &deferred);
+        if (prepared == DISPATCH_SKIPPED)
+            return;
+        if (prepared == DISPATCH_DEFERRED) {
+            deferred_dispatch_indirect(deferred, sig->desktop, max_count, c.destination, c.offset,
+                                       checked_count, count ? count_at : 0);
+            list_split_deferred(self, deferred);
+            gpu_indirect_check_report(self->desktop, false);
+            return;
+        }
+    }
+    self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset, checked_count,
+                                   count ? count_at : 0);
     gpu_indirect_check_report(self->desktop, false);
 }
 
@@ -595,16 +667,23 @@ static void WINAPI list_fill_128bit_x(ConsoleCommandList* self, UINT64 dst, UINT
 
 // --- queries and predication -------------------------------------------------------------------------
 
+// Queries begun are counted until they end (timestamps only end): the list isn't split meanwhile for
+// deferred dispatches.
 static void WINAPI list_begin_query(ConsoleCommandList* self, ConsoleQueryHeap* heap, D3D12_QUERY_TYPE type,
                                     UINT index) {
-    if (heap)
-        self->desktop->BeginQuery(heap->desktop, type, index);
+    if (!heap)
+        return;
+    self->desktop->BeginQuery(heap->desktop, type, index);
+    self->open_queries++;
 }
 
 static void WINAPI list_end_query(ConsoleCommandList* self, ConsoleQueryHeap* heap, D3D12_QUERY_TYPE type,
                                   UINT index) {
-    if (heap)
-        self->desktop->EndQuery(heap->desktop, type, index);
+    if (!heap)
+        return;
+    self->desktop->EndQuery(heap->desktop, type, index);
+    if (type != D3D12_QUERY_TYPE_TIMESTAMP && self->open_queries)
+        self->open_queries--;
 }
 
 static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQueryHeap* heap,

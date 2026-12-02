@@ -14,6 +14,27 @@ bool list_gpu_descriptor(const ConsoleCommandList* list, u64 handle, D3D12_GPU_D
 // The desktop CPU-only handle for `count` console descriptors starting at `handle`.
 // A console shader-visible descriptor's index in the bound heaps (desktop and console heaps match).
 bool list_descriptor_index(const ConsoleCommandList* list, u64 handle, u32* out);
+// Root arguments as the desktop list gets them before a draw or dispatch: the user data image translated
+// shaders read (root constants: root arguments where the console puts them in user SGPRs, descriptor
+// tables as byte offsets into the desktop heaps) and root views (root descriptors, the descriptor
+// shadow, the address directory and its miss record).
+struct UserData {
+    bool valid; // the root signature has a desktop one; nothing is set otherwise
+    u8 image_dwords;
+    u8 view_count;
+    u32 image[64];
+    struct View {
+        u8 parameter; // desktop root parameter
+        bool unordered;
+        u64 address;
+    } views[ROOT_MAX_PARAMETERS + 3];
+};
+
+// The list's root arguments for draws (`graphics`) or dispatches, as they are now. Places and mirrors the
+// tables they name, and notes them for mirroring again at submission.
+void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out);
+// Sets `u` on `list`, for draws or dispatches.
+void list_emit_user_data(ID3D12GraphicsCommandList8* list, bool graphics, const UserData& u);
 // Root arguments to the desktop list as user data, if they changed.
 void list_flush_user_data(ConsoleCommandList* self, bool graphics);
 bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out);
@@ -25,6 +46,11 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
 // between the two on the queue. False (and the sync is lost) if the list can't be split.
 // `counter`: for waits on a title counter (see console_sync_fence), its address; otherwise 0.
 bool list_split(ConsoleCommandList* list, ListSyncKind sync, ID3D12Fence* fence, u64 value, u64 counter);
+
+// The same around a dispatch whose pipeline is still being made: the queue runs `work` between the two
+// parts once it is (hle/d3d12/deferred_dispatch.h). Takes over the caller's reference to `work`, released
+// if the list can't be split (false: the dispatch is lost, as a sync of list_split would be).
+bool list_split_deferred(ConsoleCommandList* list, DeferredDispatch* work);
 
 // State of command_list_x.cpp (shading rates, sample positions, view instancing, stream output) on a
 // fresh desktop list.

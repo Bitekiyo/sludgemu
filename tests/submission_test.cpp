@@ -1,6 +1,6 @@
 // The bookkeeping that keeps submissions from waiting for the GPU: list pools that grow instead of
 // waiting (gpu/reuse_order.h), rings that grow instead of waiting (gpu/ring_space.h) and the console
-// queue backlog's order (hle/d3d12/queue_backlog.h).
+// queue backlog's order, deferred dispatches holding what follows them (hle/d3d12/queue_backlog.h).
 
 #include "test.h"
 
@@ -191,9 +191,9 @@ static void test_ring_shrink() {
 
 static void test_backlog_order() {
     QueueBacklog b = {};
-    CHECK(!backlog_front(&b));
+    CHECK(!backlog_front(&b) && !backlog_back(&b));
 
-    // Ops come out in the order they went in, across wrap-arounds and growth.
+    // Ops come out in the order they went in, across wrap-arounds and growth; the back is the last in.
     u64 pushed = 0, popped = 0;
     for (u32 round = 0; round < 6; round++) {
         u32 push = 5 + round * 9; // grows past 16 and 32 ops while some are held
@@ -202,6 +202,7 @@ static void test_backlog_order() {
             CHECK(op && op->kind == BACKLOG_EXECUTE && op->count == 0 && !op->fence); // zeroed
             if (op)
                 op->number = ++pushed;
+            CHECK(backlog_back(&b) == op);
         }
         u32 pop = push - 2;
         for (u32 i = 0; i < pop; i++) {
@@ -222,9 +223,82 @@ static void test_backlog_order() {
     CHECK(!b.ops && !b.capacity);
 }
 
+// The backlog's run with a deferred dispatch whose pipeline is being made: it holds everything after it,
+// signals and presents included, ready or not, until its pipeline is made; then all goes in order.
+struct FakeQueue {
+    bool pipeline_made; // the deferred dispatches' pipeline
+    bool fence_reached; // what the waits wait for
+    u64 ran[16];        // the ops' numbers, in the order run
+    u32 ran_count;
+};
+
+static bool fake_ready(const BacklogOp& op, void* context) {
+    const FakeQueue* q = (const FakeQueue*)context;
+    if (op.kind == BACKLOG_DEFERRED)
+        return q->pipeline_made;
+    if (op.kind == BACKLOG_WAIT)
+        return q->fence_reached;
+    return true;
+}
+
+static void fake_run(BacklogOp& op, void* context) {
+    FakeQueue* q = (FakeQueue*)context;
+    if (q->ran_count < ARRAY_COUNT(q->ran))
+        q->ran[q->ran_count++] = op.number;
+}
+
+static void test_backlog_holds_deferred() {
+    QueueBacklog b = {};
+    FakeQueue q = {};
+    CHECK(!backlog_run_ready(&b, fake_ready, fake_run, &q)); // nothing held: nothing runs
+    const BacklogKind kinds[] = {BACKLOG_EXECUTE, BACKLOG_DEFERRED, BACKLOG_EXECUTE, BACKLOG_SIGNAL,
+                                 BACKLOG_PRESENT, BACKLOG_DEFERRED, BACKLOG_WAIT,    BACKLOG_EXECUTE};
+    for (u32 i = 0; i < ARRAY_COUNT(kinds); i++) {
+        BacklogOp* op = backlog_push(&b);
+        CHECK(op);
+        if (!op)
+            return;
+        op->kind = kinds[i];
+        op->number = i + 1;
+    }
+    // The first op goes; the deferred dispatch stops the rest, though they are ready themselves.
+    BacklogOp* stopped = backlog_run_ready(&b, fake_ready, fake_run, &q);
+    CHECK(stopped && stopped->kind == BACKLOG_DEFERRED && stopped->number == 2);
+    CHECK(q.ran_count == 1 && q.ran[0] == 1 && b.count == 7);
+    // Looking again changes nothing while the pipeline is being made.
+    CHECK(backlog_run_ready(&b, fake_ready, fake_run, &q) == stopped);
+    CHECK(q.ran_count == 1);
+    // Made: everything up to the wait goes in order (the second deferred dispatch's pipeline is made too).
+    q.pipeline_made = true;
+    stopped = backlog_run_ready(&b, fake_ready, fake_run, &q);
+    CHECK(stopped && stopped->kind == BACKLOG_WAIT && stopped->number == 7);
+    CHECK(q.ran_count == 6);
+    for (u32 i = 0; i < q.ran_count; i++)
+        CHECK(q.ran[i] == i + 1);
+    // Ops held back meanwhile queue behind the wait; once it is covered, all go.
+    BacklogOp* late = backlog_push(&b);
+    CHECK(late);
+    if (late) {
+        late->kind = BACKLOG_DEFERRED;
+        late->number = 9;
+    }
+    q.pipeline_made = false;
+    CHECK(backlog_run_ready(&b, fake_ready, fake_run, &q) == stopped);
+    q.fence_reached = true;
+    stopped = backlog_run_ready(&b, fake_ready, fake_run, &q);
+    CHECK(stopped && stopped->number == 9 && q.ran_count == 8);
+    q.pipeline_made = true;
+    CHECK(!backlog_run_ready(&b, fake_ready, fake_run, &q));
+    CHECK(q.ran_count == 9 && b.count == 0);
+    for (u32 i = 0; i < q.ran_count; i++)
+        CHECK(q.ran[i] == i + 1);
+    backlog_free(&b);
+}
+
 void test_submission() {
     test_reuse_order();
     test_ring_space();
     test_ring_shrink();
     test_backlog_order();
+    test_backlog_holds_deferred();
 }

@@ -167,7 +167,6 @@ static ShaderQueueState idle_queues() {
     ShaderQueueState s;
     memset(&s, 0, sizeof(s));
     s.background_slots = 2;
-    s.workers = 4;
     s.compile_budget = GiB(1);
     s.commit_room = ROOM;
     return s;
@@ -210,42 +209,44 @@ static void test_pick() {
     // No slot: still nothing, even for a compile that fits.
     s.background_running = 2;
     CHECK(shader_pick(s) == PICK_NOTHING);
-    // A title thread waiting: background work on every worker but one, urgent work first.
+    // The title stalled on a build (a thread blocked, or GPU work held for a pipeline): background work
+    // stays on its slots (no more, no fewer), urgent work first.
+    s.background_running = 0;
     s.title_waiting = true;
     CHECK(shader_pick(s) == PICK_COMPILE);
-    s.background_running = 3;
+    s.compile_waiting = false;
+    CHECK(shader_pick(s) == PICK_BACKGROUND);
+    s.background_running = 2;
     CHECK(shader_pick(s) == PICK_NOTHING);
+    s.urgent_queued = 3;
+    CHECK(shader_pick(s) == PICK_URGENT);
+    s.urgent_queued = 0;
+    s.background_running = 0;
+    s.title_waiting = false;
+    CHECK(shader_pick(s) == PICK_BACKGROUND);
+    s.compile_waiting = true;
+    CHECK(shader_pick(s) == PICK_COMPILE);
+    // Urgent work never queues behind background work: it is picked first whatever runs, and the slots
+    // keep workers free of background work.
+    s.background_running = 2;
     s.urgent_queued = 1;
     CHECK(shader_pick(s) == PICK_URGENT);
     s.urgent_queued = 0;
-    // Two workers: one stays free of background work all the same.
-    s.workers = 2;
-    s.background_slots = 1;
-    s.background_running = 1;
     CHECK(shader_pick(s) == PICK_NOTHING);
-    s.workers = 4;
-    s.background_slots = 2;
-    s.background_running = 0;
-    s.title_waiting = false;
-    CHECK(shader_pick(s) == PICK_COMPILE);
-    // Burst workers: urgent jobs, and background compute work only while a title thread waits; never
-    // compiles that waited for memory or graphics work.
+    // Burst workers: urgent jobs only, whether or not the title is stalled, never background work or
+    // compiles that waited for memory, whatever the slots.
     s.burst_worker = true;
+    s.background_running = 0;
     s.background_queued = 1;
     CHECK(shader_pick(s) == PICK_NOTHING);
     s.title_waiting = true;
     CHECK(shader_pick(s) == PICK_NOTHING);
-    s.background_compute = true;
-    CHECK(shader_pick(s) == PICK_BACKGROUND);
-    s.background_running = 3; // the workers' slots don't hold them back
-    CHECK(shader_pick(s) == PICK_BACKGROUND);
     s.urgent_queued = 1;
     CHECK(shader_pick(s) == PICK_URGENT);
-    s.urgent_queued = 0;
     s.title_waiting = false;
-    CHECK(shader_pick(s) == PICK_NOTHING);
+    CHECK(shader_pick(s) == PICK_URGENT);
+    s.urgent_queued = 0;
     s.burst_worker = false;
-    s.background_compute = false;
     s.background_running = 0;
 }
 

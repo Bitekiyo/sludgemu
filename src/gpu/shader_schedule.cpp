@@ -152,14 +152,10 @@ ShaderLane shader_background_lane(u64 normal_top, u64 slow_top, u32 slow_running
 ShaderPick shader_pick(const ShaderQueueState& s) {
     if (s.urgent_queued)
         return PICK_URGENT;
-    if (s.burst_worker)
-        return s.title_waiting && s.background_compute ? PICK_BACKGROUND : PICK_NOTHING;
-    // While a title thread waits, the title is stalled whatever the workers do: background work (mostly
-    // pipelines it created, built ahead of their first use) runs on every worker but one, which stays
-    // free for what the next wait asks for. Held back, each pipeline of a loading screen waited for the
-    // one before it to be compiled.
-    u32 slots = s.title_waiting && s.workers > s.background_slots + 1 ? s.workers - 1 : s.background_slots;
-    if (s.background_running >= slots)
+    // Background work on its slots only, whether or not the title is stalled: it builds ahead what the
+    // title created (and notes the pipeline book), while urgent work, which always goes first, has the
+    // other workers and the burst workers to itself.
+    if (s.burst_worker || s.background_running >= s.background_slots)
         return PICK_NOTHING;
     if (s.compile_waiting &&
         shader_compile_admitted(s.compile_in_flight, s.compile_cost, s.compile_budget, s.commit_room, false))

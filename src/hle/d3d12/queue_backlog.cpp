@@ -30,6 +30,17 @@ void backlog_pop(QueueBacklog* b) {
     b->count--;
 }
 
+BacklogOp* backlog_run_ready(QueueBacklog* b, bool (*ready)(const BacklogOp& op, void* context),
+                             void (*run)(BacklogOp& op, void* context), void* context) {
+    while (BacklogOp* op = backlog_front(b)) {
+        if (!ready(*op, context))
+            return op;
+        run(*op, context);
+        backlog_pop(b);
+    }
+    return nullptr;
+}
+
 void backlog_free(QueueBacklog* b) {
     free(b->ops);
     b->ops = nullptr;

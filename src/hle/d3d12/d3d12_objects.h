@@ -50,9 +50,11 @@ struct ConsoleCommandQueue {
     // several threads, and held-back work reaches the desktop queue from a thread pool thread.
     SRWLOCK lock;
     // Our own lists: fence value writes run when the queue signals a fence, texture uploads
-    // (texture_sync.h) before a submission. Taken from pools that grow rather than wait for the GPU.
+    // (texture_sync.h) before a submission, deferred dispatches (deferred_dispatch.h) once their pipeline
+    // is made. Taken from pools that grow rather than wait for the GPU.
     GpuListPool writers;
     GpuListPool uploaders;
+    GpuListPool deferred_lists;
     GpuRing scratch; // detiled texture data on its way into textures
     GpuRing staging; // an upload ring
     QueueBacklog backlog;
@@ -239,17 +241,22 @@ struct ListState {
 
 // What happens on the queue between two parts of a split list.
 enum ListSyncKind : u8 {
-    LIST_SYNC_SIGNAL, // after the part before: signal the fence
-    LIST_SYNC_WAIT,   // before the part after: wait for the fence
+    LIST_SYNC_SIGNAL,   // after the part before: signal the fence
+    LIST_SYNC_WAIT,     // before the part after: wait for the fence
+    LIST_SYNC_DEFERRED, // a dispatch whose pipeline is being made, held by the queue until it is
 };
+
+struct DeferredDispatch;
 
 struct ListSegment {
     ID3D12GraphicsCommandList8* list;
     ListSyncKind sync;  // between this part and the next (none after the last)
     ID3D12Fence* fence; // referenced
     u64 value;
-    u64 counter; // waits: the title counter the fence follows, or 0
-    bool closed; // closed successfully: executing a list whose Close failed removes the device
+    u64 counter;                // waits: the title counter the fence follows, or 0
+    DeferredDispatch* deferred; // LIST_SYNC_DEFERRED: the dispatch (referenced)
+    // Closed successfully: executing a list whose Close failed removes the device.
+    bool closed;
 };
 
 struct ConsoleCommandList {
@@ -279,6 +286,9 @@ struct ConsoleCommandList {
     ID3D12Device13* device;
     bool recording;
     u32 skipped_draws; // draws and dispatches skipped: their pipeline can't be made, or wasn't in time
+    // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
+    // dispatches wait for their pipeline there rather than be deferred.
+    u32 open_queries;
     ListState state;
 
     // Descriptor tables the recording uses, mirrored again when the list is submitted: titles may
@@ -718,6 +728,9 @@ struct PipelineVariant {
     ID3D12RootSignature* signature; // the desktop signature it was made with (owned by the signature)
     // A wait for it reached its deadline: draws skip it until it's made.
     volatile bool wait_ran_out;
+    // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
+    volatile long held;
+    u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
 };
 
 // A pipeline state: the console's packet for it (public; title code copies it into command lists)
@@ -784,6 +797,34 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
                                               ID3D12RootSignature** signature, bool* building);
 // Logs, once per pipeline, why draws with it are skipped.
 void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics);
+
+// For compute dispatches a queue can hold back until their pipeline is made (deferred_dispatch.h): the
+// desktop pipeline if it is made, else the variant being made, urgently, without waiting for the driver
+// (the programs are waited for: their translation is short, and what the dispatch's user data covers
+// depends on them). The workers count the variant as a stall of the title until it is made, and its end
+// wakes the queues (console_queues_wake).
+enum PipelineAvailability : u32 {
+    PIPELINE_MADE,        // `desktop` and `signature` are set
+    PIPELINE_BUILDING,    // `variant` is being made
+    PIPELINE_UNAVAILABLE, // it can't be made (console_pipeline_report_skip says why)
+};
+struct PipelineRequest {
+    ConsolePipelineState* pso; // the pipeline `variant` belongs to: the one asked for, or its twin
+    PipelineVariant* variant;
+    ID3D12PipelineState* desktop;
+    ID3D12RootSignature* signature;
+};
+PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, PipelineRequest* out);
+// A dispatch held back for `variant` of `pso` was recorded with it: remembered for later runs like a
+// dispatch that found it made.
+void console_pipeline_dispatched(ConsolePipelineState* pso, const PipelineVariant* variant);
+// A queue held work back for `pso`'s pipeline to be made from `since_us` until `until_us`
+// (shader_wait_now_us): logged if that is worth knowing.
+void console_pipeline_report_hold(const ConsolePipelineState* pso, u64 since_us, u64 until_us);
+
+// Queues holding work back look again at what it waits for (command_queue.cpp): a pipeline it waits for
+// is made.
+void console_queues_wake();
 
 // Page pools (page_pool.cpp): title memory registered as a source of GPU page mapping copies.
 HRESULT console_register_page_pool(u64 address, u32 page_count, u32 flags, HANDLE* handle);

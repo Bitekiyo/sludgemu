@@ -79,6 +79,12 @@ u64 shader_wait_now_us();
 // background work starts meanwhile.
 void shader_wait_begin(ShaderWait* wait, bool dispatch);
 void shader_wait_end(ShaderWait* wait);
+
+// A pipeline that GPU work is held back for (a queue holds a deferred dispatch until the pipeline is
+// made, hle/d3d12/deferred_dispatch.h) stalls the title as a waiting thread does, a frame or two later:
+// until shader_hold_end, the workers schedule as if a title thread waited. Once per pipeline held for.
+void shader_hold_begin();
+void shader_hold_end();
 // Milliseconds until `deadline_us`, rounded up; 0 once it passed (or when it is 0).
 u32 shader_wait_ms_left(u64 deadline_us);
 
@@ -106,12 +112,14 @@ bool shader_program_then(ShaderProgram* program, void (*run)(void* context), voi
 // kept; nullptr (logged) if it can't be.
 const D3D12_SHADER_BYTECODE* shader_rect_list_gs(u32 param_mask);
 
-// Runs `job(context)` on a worker thread: urgent jobs (something waits for them) first, at full speed;
+// Runs `job(context)` on a worker thread: urgent jobs (something waits for them) first, at full speed,
+// compute work ahead of `graphics` work (draws skip what isn't built, dispatches never do);
 // background jobs in the order of `cost` (as programs are: their code size, plus
 // SHADER_GRAPHICS_COST_CLASS for jobs only draws need; 0 for quick ones, which go first), with
 // SHADER_COST_SLOW for jobs known to take a second or more (gpu/shader_schedule.h). False (logged) if
 // the queue is full; the job won't run.
-bool gpu_job_queue(void (*job)(void* context), void* context);
+// `estimate`: how long an urgent compute job is expected to take (any unit; the longest start first).
+bool gpu_job_queue(void (*job)(void* context), void* context, bool graphics = false, u64 estimate = 0);
 bool gpu_job_queue_background(void (*job)(void* context), void* context, u64 cost = 0);
 
 // What the workers may use (after shader_programs_init).
