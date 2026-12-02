@@ -443,10 +443,31 @@ static HRESULT WINAPI resource_get_heap_properties(ConsoleResource* self, D3D12_
     return S_OK;
 }
 
+// The description with the alignment and layout the resource was placed with. Titles may make views of
+// the same memory from it (views of placed memory), with other flags and formats, and those must lay the
+// texture out as the resource does. A texture created without a layout reports the swizzle mode its own
+// flags picked (render targets and UAVs get another one than textures only sampled).
 // Struct returns go through a hidden pointer, received before the object.
 static D3D12_RESOURCE_DESC* WINAPI resource_get_placement_desc_x(D3D12_RESOURCE_DESC* ret,
                                                                  ConsoleResource* self) {
-    *ret = desc0_from_desc1(self->desc);
+    D3D12_RESOURCE_DESC d = desc0_from_desc1(self->desc);
+    D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(self->desc);
+    if (info.SizeInBytes != UINT64_MAX)
+        d.Alignment = info.Alignment;
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        ConsoleTextureDesc t = {};
+        t.dimension = d.Dimension;
+        t.width = d.Width;
+        t.height = d.Height;
+        t.depth_or_array_size = d.DepthOrArraySize;
+        t.mip_levels = d.MipLevels;
+        t.format = d.Format;
+        t.sample_count = d.SampleDesc.Count;
+        t.layout = d.Layout;
+        t.flags = d.Flags;
+        d.Layout = (D3D12_TEXTURE_LAYOUT)console_placement_layout(t);
+    }
+    *ret = d;
     return ret;
 }
 

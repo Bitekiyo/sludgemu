@@ -71,6 +71,56 @@ static void check_texture(const ConsoleTextureDesc& d) {
     }
 }
 
+// A placement layout names the swizzle mode the texture's own flags picked, so a description made from
+// it with other flags and a format of the same element size lays the memory out the same.
+static void test_placement_layout() {
+    ConsoleTextureDesc target = {};
+    target.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    target.width = 2560;
+    target.height = 1440;
+    target.depth_or_array_size = 1;
+    target.mip_levels = 1;
+    target.format = DXGI_FORMAT_R32_UINT;
+    target.sample_count = 1;
+    target.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    target.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    u32 placement = console_placement_layout(target);
+    CHECK(placement == (CONSOLE_LAYOUT_SWIZZLE | ADDR_SW_64KB_R_X));
+
+    ConsoleTextureDesc view = target;
+    view.format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    view.flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(console_swizzle_mode(view) == ADDR_SW_4KB_S); // without the layout: another swizzle mode
+    view.layout = placement;
+    CHECK(console_swizzle_mode(view) == console_swizzle_mode(target));
+    ConsoleTextureLayout a, b;
+    CHECK(console_texture_layout(target, &a) && console_texture_layout(view, &b));
+    // The image planes match (the render target alone has compression metadata planes after its image).
+    CHECK(a.planes[0].size == b.planes[0].size && a.planes[0].mips[0].offset == b.planes[0].mips[0].offset &&
+          a.planes[0].mips[0].swizzle_mode == b.planes[0].mips[0].swizzle_mode);
+
+    // Sampled textures get their own default; set layouts and row-major ones are kept as they are.
+    CHECK(console_placement_layout(view) == placement);
+    ConsoleTextureDesc sampled = view;
+    sampled.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    CHECK(console_placement_layout(sampled) == (CONSOLE_LAYOUT_SWIZZLE | ADDR_SW_4KB_S));
+    sampled.layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    CHECK(console_placement_layout(sampled) == D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+    sampled.layout = 0x3000u | CONSOLE_LAYOUT_SWIZZLE | ADDR_SW_64KB_S_X;
+    CHECK(console_placement_layout(sampled) == sampled.layout);
+
+    // 1D textures left to the runtime are linear; formats without a swizzle mode keep their layout.
+    ConsoleTextureDesc line = sampled;
+    line.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    line.height = 1;
+    line.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    CHECK(console_placement_layout(line) == (CONSOLE_LAYOUT_SWIZZLE | ADDR_SW_LINEAR));
+    ConsoleTextureDesc unknown = sampled;
+    unknown.format = DXGI_FORMAT_UNKNOWN;
+    unknown.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    CHECK(console_placement_layout(unknown) == D3D12_TEXTURE_LAYOUT_UNKNOWN);
+}
+
 void test_layout_addressing() {
     if (!console_layout_init(CONSOLE_SERIES_X)) {
         printf("FAIL console_layout_init\
@@ -78,6 +128,7 @@ void test_layout_addressing() {
         g_failures++;
         return;
     }
+    test_placement_layout();
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8_UNORM,           DXGI_FORMAT_R8G8_UNORM,
                                    DXGI_FORMAT_R8G8B8A8_UNORM,     DXGI_FORMAT_R16G16B16A16_FLOAT,
                                    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_BC1_UNORM,

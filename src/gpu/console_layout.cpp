@@ -180,6 +180,14 @@ u32 console_swizzle_mode(const ConsoleTextureDesc& d) {
     return layout & 0x1F;
 }
 
+u32 console_placement_layout(const ConsoleTextureDesc& d) {
+    if (d.layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR || (d.layout & ~0xF000u) >= CONSOLE_LAYOUT_SWIZZLE)
+        return d.layout;
+    if (!console_suggest_layout(d))
+        return d.layout;
+    return CONSOLE_LAYOUT_SWIZZLE | console_swizzle_mode(d) | (d.layout & 0xF000u);
+}
+
 // --- layouts -----------------------------------------------------------------------------------------
 
 // Computes one image plane (the color image, or the depth or stencil part of a depth format).

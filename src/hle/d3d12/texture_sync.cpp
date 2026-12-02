@@ -132,9 +132,12 @@ bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc) {
            desc.SampleDesc.Count <= 1;
 }
 
-// Console layouts store a swizzle mode; mode 0 is linear.
+// Console layouts store a swizzle mode; mode 0 is linear. A layout left to the runtime is the mode it picks
+// (1D textures are linear), as their placement descriptions report it.
 static bool linear_layout(const D3D12_RESOURCE_DESC1& desc) {
-    return desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR || (u32)desc.Layout == CONSOLE_LAYOUT_SWIZZLE;
+    u32 layout = console_placement_layout(layout_desc(desc));
+    return layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
+           (layout & CONSOLE_LAYOUT_SWIZZLE_MASK) == CONSOLE_LAYOUT_SWIZZLE;
 }
 
 bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc) {
