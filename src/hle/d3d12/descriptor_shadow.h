@@ -19,18 +19,22 @@
 
 // Console descriptor slots written by us start with this marker, then the slot's descriptor type
 // (the desktop heap type, with the view's ShadowViewKind in bits 8-15 and DESCRIPTOR_MARKER_IMAGE for
-// image descriptors) and its desktop CPU-only descriptor. Resource slots then hold the console
-// descriptor's dwords 0-3 for the descriptor shadow, so that title copies of descriptor memory carry
-// them along. An image descriptor's dwords 4-7 don't fit: they stay with the slot the view was made in
-// (see ConsoleDescriptorHeap::image_words), which the marker names through its desktop descriptor.
+// image descriptors) and a quadword naming the view: the slot's own desktop CPU-only descriptor, or with
+// DESCRIPTOR_MARKER_RECORD the id of a view record.
 #define DESCRIPTOR_MARKER_MAGIC 0x47444C53u // "SLDG"
-#define DESCRIPTOR_MARKER_BITS  16          // where the dwords start in a resource slot
-#define DESCRIPTOR_MARKER_IMAGE 0x10000u    // in the type word
-// Title copies of a buffer view's slot are made again from the console descriptor they carry (see
-// console_descriptor_mirror): the type word adds a typed view's format, or says the view can't be made
-// that way (a format past 8 bits) and copies take the slot's own.
-#define DESCRIPTOR_MARKER_BY_REFERENCE 0x20000u
-#define DESCRIPTOR_MARKER_FORMAT_SHIFT 24
+// The marker is all of a slot we rely on: a console buffer descriptor (and the constant buffer views titles
+// write) is the first half of a resource slot, and titles keep their own data in the second half.
+#define DESCRIPTOR_MARKER_BYTES 16
+// Where a slot image made for shadow_record holds the console descriptor's dwords 0-3, after the marker.
+#define DESCRIPTOR_MARKER_BITS 16
+// An image descriptor: its dwords 4-7 come with the view record's.
+#define DESCRIPTOR_MARKER_IMAGE 0x10000u // in the type word
+// Copies of a slot must keep its view whatever the title makes in the slot later. Views are made into a view
+// record that never changes while it lives (see hle/d3d12/view_records.h), which the marker names: copies
+// take its view. The type word keeps the view's dimension, for the null view a copy gets when its record is
+// gone.
+#define DESCRIPTOR_MARKER_RECORD          0x20000u
+#define DESCRIPTOR_MARKER_DIMENSION_SHIFT 24
 // A buffer view the title made to read (a shader resource or constant buffer view), whatever kind of
 // desktop view it is (see BufferViewPlan): GPU work doesn't write its memory through it.
 #define DESCRIPTOR_MARKER_READ_ONLY 0x40000u
@@ -91,8 +95,9 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
 
 // The shadow record of the descriptor in a console resource slot (SHADER_SHADOW_RECORD_BYTES): a
 // title-written constant buffer view is a hardware descriptor already (a raw unordered access view on
-// desktop, as every untyped buffer view is), our views carry dwords 0-3 after the marker, image views their
-// dwords 4-7 in `image_words` (the slot the view was made in keeps them; nullptr reads zeros), and anything
+// desktop, as every untyped buffer view is), a slot image of one of our views (its marker, then the dwords
+// 0-3 its view record keeps, see DESCRIPTOR_MARKER_BITS) has them, image views their dwords 4-7 in
+// `image_words` (nullptr reads zeros), and anything
 // else (memory never written as a descriptor) has a record of zeros, a null view's. Raw views get their
 // bias next to the kind (DESCRIPTOR_MARKER_RAW_VIEW).
 void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]);

@@ -26,6 +26,7 @@ add_executable(sludgemu_tests
     shader_ir_test.cpp
     shader_translate_ir_test.cpp
     indirect_check_test.cpp
+    view_records_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
@@ -42,6 +43,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/shared_tiles.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/dstorage/bcpack.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/descriptor_shadow.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d12/view_records.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_args.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp

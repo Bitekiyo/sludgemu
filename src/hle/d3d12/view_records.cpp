@@ -1,0 +1,442 @@
+// View records (see view_records.h).
+
+#include "hle/d3d12/view_records.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define FIRST_BUCKETS 1024u
+
+void view_records_init(ViewRecords* t) {
+    memset(t, 0, sizeof(*t));
+    InitializeSRWLock(&t->lock);
+    t->free_head = VIEW_RECORD_NONE;
+    t->pending = (long)VIEW_RECORD_NONE;
+    t->epoch = 1;
+}
+
+void view_records_free(ViewRecords* t) {
+    for (u32 c = 0; c < VIEW_RECORD_MAX_CHUNKS; c++)
+        free(t->chunks[c]);
+    free(t->buckets);
+    free(t->orphans);
+    free(t->dead);
+    memset(t, 0, sizeof(*t));
+}
+
+u32 view_key_hash(const ViewKey& key) {
+    u64 words[sizeof(ViewKey) / 8];
+    memcpy(words, &key, sizeof(words));
+    u64 h = 0x9E3779B97F4A7C15ull;
+    for (u32 i = 0; i < ARRAY_COUNT(words); i++) {
+        h ^= words[i];
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 31;
+    }
+    return (u32)(h ^ (h >> 32));
+}
+
+// --- keys -------------------------------------------------------------------------------------------
+
+void view_key_srv(const D3D12_SHADER_RESOURCE_VIEW_DESC& d, ViewKey* key) {
+    static_assert(sizeof(d) <= VIEW_KEY_DESC_BYTES, "view key holds the description");
+    D3D12_SHADER_RESOURCE_VIEW_DESC n;
+    memset(&n, 0, sizeof(n));
+    n.Format = d.Format;
+    n.ViewDimension = d.ViewDimension;
+    n.Shader4ComponentMapping = d.Shader4ComponentMapping;
+    usize bytes = 0; // of the union member the dimension uses, all 32-bit fields
+    switch (d.ViewDimension) {
+    case D3D12_SRV_DIMENSION_BUFFER:
+        n.Buffer.FirstElement = d.Buffer.FirstElement;
+        n.Buffer.NumElements = d.Buffer.NumElements;
+        n.Buffer.StructureByteStride = d.Buffer.StructureByteStride;
+        n.Buffer.Flags = d.Buffer.Flags;
+        break;
+    case D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE:
+        n.RaytracingAccelerationStructure.Location = d.RaytracingAccelerationStructure.Location;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE1D:
+        bytes = sizeof(d.Texture1D);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        bytes = sizeof(d.Texture1DArray);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2D:
+        bytes = sizeof(d.Texture2D);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        bytes = sizeof(d.Texture2DArray);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+        bytes = sizeof(d.Texture2DMS);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+        bytes = sizeof(d.Texture2DMSArray);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D:
+        bytes = sizeof(d.Texture3D);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:
+        bytes = sizeof(d.TextureCube);
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+        bytes = sizeof(d.TextureCubeArray);
+        break;
+    default:
+        bytes = sizeof(d.Texture2DArray); // the largest texture member
+        break;
+    }
+    memcpy(&n.Texture2DArray, &d.Texture2DArray, bytes);
+    key->view = VIEW_KEY_SRV;
+    memcpy(key->desc, &n, sizeof(n));
+}
+
+void view_key_uav(const D3D12_UNORDERED_ACCESS_VIEW_DESC& d, ViewKey* key) {
+    static_assert(sizeof(d) <= VIEW_KEY_DESC_BYTES, "view key holds the description");
+    D3D12_UNORDERED_ACCESS_VIEW_DESC n;
+    memset(&n, 0, sizeof(n));
+    n.Format = d.Format;
+    n.ViewDimension = d.ViewDimension;
+    usize bytes = 0;
+    switch (d.ViewDimension) {
+    case D3D12_UAV_DIMENSION_BUFFER:
+        n.Buffer.FirstElement = d.Buffer.FirstElement;
+        n.Buffer.NumElements = d.Buffer.NumElements;
+        n.Buffer.StructureByteStride = d.Buffer.StructureByteStride;
+        n.Buffer.CounterOffsetInBytes = d.Buffer.CounterOffsetInBytes;
+        n.Buffer.Flags = d.Buffer.Flags;
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE1D:
+        bytes = sizeof(d.Texture1D);
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+        bytes = sizeof(d.Texture1DArray);
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE2D:
+        bytes = sizeof(d.Texture2D);
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+        bytes = sizeof(d.Texture2DArray);
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DMS:
+        bytes = sizeof(d.Texture2DMS);
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY:
+        bytes = sizeof(d.Texture2DMSArray);
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE3D:
+        bytes = sizeof(d.Texture3D);
+        break;
+    default:
+        bytes = sizeof(d.Texture2DArray);
+        break;
+    }
+    memcpy(&n.Texture2DArray, &d.Texture2DArray, bytes);
+    key->view = VIEW_KEY_UAV;
+    memcpy(key->desc, &n, sizeof(n));
+}
+
+// --- table ------------------------------------------------------------------------------------------
+
+static u64 record_id(u32 index, u32 generation) {
+    return (u64)generation << 32 | index;
+}
+
+static bool same_key(const ViewKey& a, const ViewKey& b) {
+    return memcmp(&a, &b, sizeof(ViewKey)) == 0;
+}
+
+// The live record of `key`, or VIEW_RECORD_NONE. Under the lock.
+static u32 find(ViewRecords* t, const ViewKey& key, u32 hash) {
+    if (!t->buckets)
+        return VIEW_RECORD_NONE;
+    for (u32 i = t->buckets[hash & t->bucket_mask]; i != VIEW_RECORD_NONE;) {
+        ViewRecord* r = view_record_at(t, i);
+        if (r->hash == hash && same_key(r->key, key))
+            return i;
+        i = r->next;
+    }
+    return VIEW_RECORD_NONE;
+}
+
+// Under the exclusive lock. False if out of memory (the table keeps its buckets).
+static bool grow_buckets(ViewRecords* t) {
+    u32 count = t->buckets ? (t->bucket_mask + 1) * 2 : FIRST_BUCKETS;
+    u32* buckets = (u32*)malloc((usize)count * sizeof(u32));
+    if (!buckets)
+        return false;
+    memset(buckets, 0xFF, (usize)count * sizeof(u32));
+    for (u32 i = 0; i < t->count; i++) {
+        ViewRecord* r = view_record_at(t, i);
+        if (r->state != VIEW_RECORD_LIVE)
+            continue;
+        r->next = buckets[r->hash & (count - 1)];
+        buckets[r->hash & (count - 1)] = i;
+    }
+    free(t->buckets);
+    t->buckets = buckets;
+    t->bucket_mask = count - 1;
+    return true;
+}
+
+// Appends `value` to a growable index list. Under the exclusive lock. False if out of memory.
+static bool push_index(u32** list, u32* count, u32* capacity, u32 value) {
+    if (*count == *capacity) {
+        u32 grown = *capacity ? *capacity * 2 : 256;
+        u32* p = (u32*)realloc(*list, (usize)grown * sizeof(u32));
+        if (!p)
+            return false;
+        *list = p;
+        *capacity = grown;
+    }
+    (*list)[(*count)++] = value;
+    return true;
+}
+
+// A record index to make a view in, or VIEW_RECORD_NONE. Under the exclusive lock.
+static u32 reserve(ViewRecords* t) {
+    u32 index = t->free_head;
+    if (index != VIEW_RECORD_NONE) {
+        ViewRecord* r = view_record_at(t, index);
+        t->free_head = r->next;
+        r->state = VIEW_RECORD_RESERVED;
+        return index; // its generation was moved on when it died: no id handed out names it
+    }
+    index = t->count;
+    u32 chunk = index >> VIEW_RECORD_CHUNK_SHIFT;
+    if (chunk >= VIEW_RECORD_MAX_CHUNKS)
+        return VIEW_RECORD_NONE;
+    if (!t->chunks[chunk]) {
+        ViewRecord* records = (ViewRecord*)calloc(VIEW_RECORD_CHUNK, sizeof(ViewRecord));
+        if (!records)
+            return VIEW_RECORD_NONE;
+        t->chunks[chunk] = records;
+    }
+    ViewRecord* r = view_record_at(t, index);
+    r->generation = 1;
+    r->state = VIEW_RECORD_RESERVED;
+    InterlockedIncrement((volatile long*)&t->count); // after the chunk: lock-free readers check the count
+    return index;
+}
+
+// Marks the record used this epoch: written once an epoch (tables mirrored by many threads share the line).
+static void touch(ViewRecords* t, ViewRecord* r) {
+    u32 epoch = t->epoch;
+    if (r->used != epoch)
+        r->used = epoch;
+}
+
+static void unreserve_locked(ViewRecords* t, u32 index) {
+    ViewRecord* r = view_record_at(t, index);
+    r->state = VIEW_RECORD_FREE;
+    r->next = t->free_head;
+    t->free_head = index;
+}
+
+u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* reserved) {
+    *reserved = VIEW_RECORD_NONE;
+    // Found records take their reference under the shared lock: records die under the exclusive one.
+    AcquireSRWLockShared(&t->lock);
+    u32 index = find(t, key, hash);
+    u64 id = 0;
+    if (index != VIEW_RECORD_NONE) {
+        ViewRecord* r = view_record_at(t, index);
+        InterlockedIncrement(&r->refs);
+        // Taken again, it starts a fresh grace period: a title copy of the slot made just before the slot is
+        // written again isn't mirrored yet.
+        touch(t, r);
+        id = record_id(index, r->generation);
+    }
+    ReleaseSRWLockShared(&t->lock);
+    if (id)
+        return id;
+    AcquireSRWLockExclusive(&t->lock);
+    *reserved = reserve(t);
+    ReleaseSRWLockExclusive(&t->lock);
+    return 0;
+}
+
+u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash, bool* fresh) {
+    AcquireSRWLockExclusive(&t->lock);
+    u32 other = find(t, key, hash);
+    if (other != VIEW_RECORD_NONE) {
+        ViewRecord* r = view_record_at(t, other);
+        InterlockedIncrement(&r->refs);
+        touch(t, r);
+        u64 id = record_id(other, r->generation);
+        unreserve_locked(t, index);
+        ReleaseSRWLockExclusive(&t->lock);
+        *fresh = false;
+        return id;
+    }
+    if ((t->live + 1 > (t->buckets ? t->bucket_mask + 1 : 0)) && !grow_buckets(t) && !t->buckets) {
+        unreserve_locked(t, index); // no buckets at all: the record can't be found, so it can't be made
+        ReleaseSRWLockExclusive(&t->lock);
+        *fresh = false;
+        return 0;
+    }
+    ViewRecord* r = view_record_at(t, index);
+    r->key = key;
+    r->hash = hash;
+    r->refs = 1;
+    r->used = t->epoch;
+    r->listed = 0;
+    r->next = t->buckets[hash & t->bucket_mask];
+    t->buckets[hash & t->bucket_mask] = index;
+    t->live++;
+    r->state = VIEW_RECORD_LIVE;
+    u64 id = record_id(index, r->generation);
+    ReleaseSRWLockExclusive(&t->lock);
+    *fresh = true;
+    return id;
+}
+
+void view_records_unreserve(ViewRecords* t, u32 index) {
+    AcquireSRWLockExclusive(&t->lock);
+    unreserve_locked(t, index);
+    ReleaseSRWLockExclusive(&t->lock);
+}
+
+// The record `id` names if it is live; nullptr if not.
+static ViewRecord* named(ViewRecords* t, u64 id) {
+    u32 index = view_record_index(id);
+    u32 generation = (u32)(id >> 32);
+    if (!generation || index >= t->count)
+        return nullptr;
+    ViewRecord* r = view_record_at(t, index);
+    return r->generation == generation && r->state == VIEW_RECORD_LIVE ? r : nullptr;
+}
+
+bool view_records_add_ref(ViewRecords* t, u64 id) {
+    ViewRecord* r = named(t, id);
+    if (!r)
+        return false;
+    // From a count above 0 the record can't die meanwhile: lock-free.
+    for (;;) {
+        long refs = r->refs;
+        if (refs <= 0)
+            break;
+        if (InterlockedCompareExchange(&r->refs, refs + 1, refs) == refs) {
+            touch(t, r);
+            return true;
+        }
+    }
+    // From 0 under the shared lock: ticks kill unreferenced records under the exclusive one.
+    AcquireSRWLockShared(&t->lock);
+    r = named(t, id);
+    if (r) {
+        InterlockedIncrement(&r->refs);
+        touch(t, r);
+    }
+    ReleaseSRWLockShared(&t->lock);
+    return r != nullptr;
+}
+
+void view_records_release(ViewRecords* t, u64 id) {
+    if (!id)
+        return;
+    u32 index = view_record_index(id);
+    ViewRecord* r = view_record_at(t, index);
+    // The grace period starts at the last release: noted before the count can read 0 (ticks read both).
+    touch(t, r);
+    if (InterlockedDecrement(&r->refs) != 0)
+        return;
+    // Onto the pending stack, once while listed (a tick unlists records referenced again). Lock-free: titles
+    // make views in the same staging slots all the time, each dropping the slot's last view.
+    if (InterlockedCompareExchange(&r->listed, 1, 0) != 0)
+        return;
+    for (;;) {
+        long head = t->pending;
+        r->orphan_next = (u32)head;
+        if (InterlockedCompareExchange(&t->pending, (long)index, head) == head)
+            return;
+    }
+}
+
+const ViewRecord* view_records_use(ViewRecords* t, u64 id) {
+    ViewRecord* r = named(t, id);
+    if (r)
+        touch(t, r);
+    return r;
+}
+
+// Takes the record out of its hash chain and gives it a new generation. Under the exclusive lock.
+static void kill(ViewRecords* t, u32 index) {
+    ViewRecord* r = view_record_at(t, index);
+    u32* link = &t->buckets[r->hash & t->bucket_mask];
+    while (*link != index)
+        link = &view_record_at(t, *link)->next;
+    *link = r->next;
+    r->state = VIEW_RECORD_DEAD;
+    u32 generation = r->generation + 1;
+    r->generation = generation ? generation : 1;
+    r->died = t->epoch;
+    t->live--;
+}
+
+bool view_records_tick(ViewRecords* t, u64 now_ms) {
+    if (now_ms - *(volatile u64*)&t->epoch_ms < VIEW_RECORD_EPOCH_MS)
+        return false; // the common case, without the lock
+    AcquireSRWLockExclusive(&t->lock);
+    if (now_ms - t->epoch_ms < VIEW_RECORD_EPOCH_MS) {
+        ReleaseSRWLockExclusive(&t->lock);
+        return false;
+    }
+    t->epoch_ms = now_ms;
+    u32 epoch = t->epoch + 1;
+    t->epoch = epoch;
+    // Records released to 0 since the last tick join the list (taken off the stack whole: no ABA). Out of
+    // memory, one stays listed but off the list: alive for good, which is safe.
+    u32 at = (u32)InterlockedExchange(&t->pending, (long)VIEW_RECORD_NONE);
+    while (at != VIEW_RECORD_NONE) {
+        u32 next = view_record_at(t, at)->orphan_next;
+        push_index(&t->orphans, &t->orphan_count, &t->orphan_capacity, at);
+        at = next;
+    }
+    // No reference can be taken from 0 meanwhile (that needs the shared lock), so a count read 0 stays 0.
+    u32 kept = 0;
+    for (u32 i = 0; i < t->orphan_count; i++) {
+        u32 index = t->orphans[i];
+        ViewRecord* r = view_record_at(t, index);
+        if (r->refs > 0) {
+            // Taken again: unlisted, so its next last release lists it again. One released meanwhile found
+            // it still listed and left it here: it stays (relisted) unless a release since pushed it anew.
+            InterlockedExchange(&r->listed, 0);
+            if (r->refs != 0 || InterlockedCompareExchange(&r->listed, 1, 0) != 0)
+                continue;
+        }
+        if (epoch - r->used < VIEW_RECORD_GRACE_EPOCHS) {
+            t->orphans[kept++] = index;
+            continue;
+        }
+        if (!push_index(&t->dead, &t->dead_count, &t->dead_capacity, index)) {
+            t->orphans[kept++] = index; // no room to note it dead: it waits
+            continue;
+        }
+        kill(t, index);
+    }
+    t->orphan_count = kept;
+    ReleaseSRWLockExclusive(&t->lock);
+    return true;
+}
+
+u32 view_records_take_dead(ViewRecords* t, u32* out, u32 max) {
+    AcquireSRWLockExclusive(&t->lock);
+    u32 n = 0;
+    while (n < max && n < t->dead_count && view_record_at(t, t->dead[n])->died < t->epoch) {
+        out[n] = t->dead[n];
+        n++;
+    }
+    memmove(t->dead, t->dead + n, (usize)(t->dead_count - n) * sizeof(u32));
+    t->dead_count -= n;
+    ReleaseSRWLockExclusive(&t->lock);
+    return n;
+}
+
+void view_records_recycle(ViewRecords* t, const u32* indices, u32 count) {
+    AcquireSRWLockExclusive(&t->lock);
+    for (u32 i = 0; i < count; i++)
+        unreserve_locked(t, indices[i]);
+    ReleaseSRWLockExclusive(&t->lock);
+}

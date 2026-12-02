@@ -12,10 +12,14 @@ bool view_target_format(u64 console_handle, u32* format, u32* samples);
 // Writes the desktop view of a console constant buffer at a desktop CPU handle (a raw unordered access view,
 // see BufferViewPlan).
 void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest);
-// Writes the desktop view a console buffer descriptor (dwords 0-3, as our slots carry them) holds, as `plan`
-// says (the plan the view was made with); `format`: a typed view's, else unknown.
-void write_buffer_view_from_descriptor(const BufferViewPlan& plan, const u32 descriptor[4],
-                                       DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Writes the desktop view a view key describes (see view_records.h) at a desktop CPU handle.
+void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Writes a null view for a desktop heap of `type` at a desktop CPU handle: in resource heaps of `kind` (a
+// ShadowViewKind: unordered access views, else shader resource views) and `dimension` (that kind's view
+// dimension; one devices can't make null views of reads as a 2D texture's), in sampler heaps a default
+// sampler.
+void write_null_view(D3D12_DESCRIPTOR_HEAP_TYPE type, u32 kind, u32 dimension,
+                     D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
 void WINAPI device_create_constant_buffer_view(ConsoleDevice* self,
                                                const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,

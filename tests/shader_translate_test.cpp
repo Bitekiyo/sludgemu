@@ -1520,7 +1520,7 @@ static void test_raw_view_bias() {
     // A typed view (R32_UINT, 4-byte elements) at the same base: it starts there.
     shadow_buffer_descriptor(0x8B1EF384ull, 4, 16, bits);
     u64 typed_marker[2] = {DESCRIPTOR_MARKER_MAGIC |
-                               (u64)(2 | SHADOW_VIEW_UAV << 8 | 42u << DESCRIPTOR_MARKER_FORMAT_SHIFT) << 32,
+                               (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RECORD) << 32,
                            0x1000};
     memcpy(slot, typed_marker, 16);
     memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
@@ -1570,7 +1570,7 @@ static void test_buffer_view_plans() {
         BufferViewPlan plan = buffer_view_plan(c.made, c.typed, c.typed_uav_load);
         CHECK(plan.kind == c.kind && plan.gpu_writes == c.gpu_writes);
         // Through a slot marker's type word, with the other marker bits around it, and into the shadow.
-        u32 other = 2 | DESCRIPTOR_MARKER_BY_REFERENCE | 41u << DESCRIPTOR_MARKER_FORMAT_SHIFT;
+        u32 other = 2 | DESCRIPTOR_MARKER_RECORD | 1u << DESCRIPTOR_MARKER_DIMENSION_SHIFT;
         u32 type_word = other | buffer_marker_plan_bits(plan);
         BufferViewPlan back = buffer_marker_plan(type_word);
         CHECK(back.kind == plan.kind && back.gpu_writes == plan.gpu_writes);

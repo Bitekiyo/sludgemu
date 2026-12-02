@@ -145,6 +145,7 @@ struct ConsolePutBuffer {
 
 struct ConsoleDescriptorHeap;
 struct ConsoleRootSignature;
+struct ViewKey;
 struct ConsoleFence;
 struct ConsolePipelineState;
 
@@ -469,11 +470,6 @@ bool console_translate_coherent(u64 address, u64 size, u64* desktop_address);
 // desktop slot i, and every descriptor write goes to both. Desktop D3D12 cannot read descriptors
 // back from shader-visible heaps, so those also keep a CPU-only copy that writes go to first and
 // copies read from.
-// Dwords 4-7 of an image descriptor (see ConsoleDescriptorHeap::image_words).
-struct ImageWords {
-    u32 dwords[4];
-};
-
 struct ConsoleDescriptorHeap {
     ConsoleObjectHeader header;
 
@@ -495,21 +491,18 @@ struct ConsoleDescriptorHeap {
     u64 cpu_start;
     u64 visible_cpu_start;
     u64 visible_gpu_start;
-    // Shader-visible resource heaps: per shader-visible slot, the constant buffer descriptor the
-    // title wrote itself whose desktop view the slot holds (see console_descriptor_mirror).
+    // Shader-visible heaps: per shader-visible slot, what a mirror last wrote there (a constant buffer
+    // descriptor the title wrote itself, a buffer view, a view record's view), so mirroring the slot
+    // again with the same view does nothing (see console_descriptor_mirror).
     struct NativeView {
         u64 address;
         u64 records;
         u32 generation; // gpu_window_generation() when made, 0 if the slot holds something else
         u32 unused;
     }* native;
-    // Per slot, the resource without a title reference a view in it keeps (console_descriptor_keep);
-    // allocated with the first one.
-    ConsoleResource* volatile* keepers;
-    // Resource heaps: per slot, dwords 4-7 of the image descriptor of the view last made in it (the slot
-    // holds dwords 0-3 after its marker, see DESCRIPTOR_MARKER_IMAGE), which copies of the slot take
-    // into the descriptor shadow; allocated with the first image view.
-    ImageWords* volatile image_words;
+    // Per slot, the view record (see console_view_record) the slot holds a reference to: the view made
+    // in it or copied into it through the API, 0 for none. Allocated with the first one.
+    volatile u64* records;
     // Shader-visible resource heaps: the descriptor shadow translated shaders read descriptor bits
     // and view kinds from (see translate.h), a record per shader-visible slot, written with the slot.
     // In system memory (an upload heap, persistently mapped): reads are few and cached.
@@ -547,23 +540,31 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
 // they are not all inside one live heap and within what its desktop mirror holds.
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out);
 
-// After writing `count` descriptors at slot.cpu, updates the shader-visible copy. Every write
-// through the API comes here, which ends what the slots kept.
+// After writing `count` descriptors at slot.cpu (and their view records, see console_descriptor_set_record),
+// updates the shader-visible copy and the descriptor shadow.
 void console_descriptor_publish(const DescriptorSlot& slot, u32 count);
 
-// The view just written to `slot` is of `resource` (a placed texture): the slot keeps a reference to
-// it until it is written again. Titles stop using such a texture by reusing its slots.
-void console_descriptor_keep(const DescriptorSlot& slot, ConsoleResource* resource);
+// The view record (see hle/d3d12/view_records.h) of the view `key` describes, in a heap of `type`
+// (resources or samplers): made if new, with its view, and the record keeps key.keeper (a ConsoleResource)
+// and key.resource (an ID3D12Resource) alive. Returns its id with a reference for the slot the view is
+// made in (console_descriptor_set_record), and writes the view at `dest`. 0 if no record can be made: a
+// null view of the kind is written instead (logged).
+u64 console_view_record(D3D12_DESCRIPTOR_HEAP_TYPE type, const ViewKey& key,
+                        D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
-// After copying `count` descriptors from `src` to `dest`: the copies keep what the sources keep.
-void console_descriptor_copy_keepers(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
+// Before publishing a write to `slot`: the view record its marker names (0: none), whose reference the slot
+// takes over, dropping the one it held. Every write through the API sets it (views of resources: the
+// texture and its desktop view live while records do; titles stop using a texture by reusing its slots).
+void console_descriptor_set_record(const DescriptorSlot& slot, u64 id);
 
-// Before publishing an image view written to `slot` (a resource heap's): its descriptor's dwords 4-7.
-void console_descriptor_set_image_words(const DescriptorSlot& slot, const ImageWords& words);
+// Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
+// copies take references to the records their markers name, and get those records' desktop views where the
+// sources' desktop descriptors aren't them (the title copied markers into the sources itself).
+void console_descriptor_copy_records(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
 
-// Before publishing `count` descriptors copied from `src` to `dest`: the image descriptor dwords the
-// sources keep go with them.
-void console_descriptor_copy_image_words(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
+// Ages view records (frees those nothing used for a while); cheap when there is nothing to do. Called
+// with each submission, with no lock held.
+void console_descriptor_tick();
 
 struct ConsoleQueryHeap {
     ConsoleObjectHeader header;
