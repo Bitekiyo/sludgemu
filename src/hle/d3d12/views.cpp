@@ -8,11 +8,12 @@
 #include "gpu/formats.h"
 #include "gpu/gpu_window.h"
 #include "hle/d3d12/d3d12_objects.h"
-#include "hle/d3d12/views.h"
 #include "hle/d3d12/texture_sync.h"
+#include "hle/d3d12/view_records.h"
+#include "hle/d3d12/views.h"
 
-// Console slots get a marker naming the desktop descriptor they mirror, which makes a title's own
-// raw copies of descriptor memory recognizable when debugging.
+// Console slots get a marker naming the view they hold (their desktop descriptor, or a view record, see
+// DESCRIPTOR_MARKER_MAGIC), which makes a title's own raw copies of descriptor memory recognizable.
 struct SlotMarker {
     u32 magic;
     u32 type;
@@ -34,24 +35,63 @@ static_assert(sizeof(TargetMarker) <= CONSOLE_DESCRIPTOR_SIZE_RTV, "target marke
 #define NULL_VIEW_FORMAT       DXGI_FORMAT_R8G8B8A8_UNORM
 #define NULL_DEPTH_VIEW_FORMAT DXGI_FORMAT_D32_FLOAT
 
-// Resource slots also get the view's kind and the console descriptor (`bits`: a buffer descriptor's 4
-// dwords, with `image` an image descriptor's 8; nullptr: none) for the descriptor shadow, which
-// publishing the slot writes. The slot has room for dwords 0-3 after the marker; the heap keeps an
-// image descriptor's dwords 4-7.
-static void finish_write(const DescriptorSlot& slot, ShadowViewKind kind = SHADOW_VIEW_NONE,
-                         const u32* bits = nullptr, bool image = false, u32 marker_bits = 0) {
-    u32 type_word = (u32)slot.type | (u32)kind << 8 | (image ? DESCRIPTOR_MARKER_IMAGE : 0u) | marker_bits;
-    SlotMarker marker = {SLOT_MARKER_MAGIC, type_word, slot.cpu.ptr};
+// A view made through its view record (see DESCRIPTOR_MARKER_RECORD), which the marker names (key.type_word
+// is the marker's type word). The marker is all the slot holds of it: the record keeps the console
+// descriptor for the descriptor shadow, and the rest of the slot is the title's (see DESCRIPTOR_MARKER_BYTES).
+static void finish_record_write(const DescriptorSlot& slot, const ViewKey& key) {
+    u64 id = console_view_record(slot.type, key, slot.cpu);
+    SlotMarker marker = {SLOT_MARKER_MAGIC, key.type_word, id};
     memcpy(slot.console, &marker, sizeof(marker)); // every console descriptor is at least 16 bytes
-    if (slot.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        static const u32 k_none[4] = {};
-        memcpy(slot.console + DESCRIPTOR_MARKER_BITS, bits ? bits : k_none, sizeof(k_none));
-        if (image) {
-            ImageWords words = {{bits[4], bits[5], bits[6], bits[7]}};
-            console_descriptor_set_image_words(slot, words);
-        }
-    }
+    console_descriptor_set_record(slot, id);
     console_descriptor_publish(slot, 1);
+}
+
+// The key of a texture view (a resource heap's) of `texture`, whose desktop texture is `desktop` (nullptr:
+// a null view, which keeps nothing), with console descriptor `bits` (`image`: an image descriptor; zeros
+// for a view without a texture), in the slot's heap type. The description goes in separately.
+static void texture_view_key(const DescriptorSlot& slot, ShadowViewKind kind, u32 dimension,
+                             ConsoleResource* texture, ID3D12Resource* desktop, const u32 bits[8], bool image,
+                             ViewKey* key) {
+    memset(key, 0, sizeof(*key));
+    key->type_word = (u32)slot.type | (u32)kind << 8 | (image ? DESCRIPTOR_MARKER_IMAGE : 0u) |
+                     DESCRIPTOR_MARKER_RECORD | dimension << DESCRIPTOR_MARKER_DIMENSION_SHIFT;
+    key->keeper = desktop ? (u64)texture : 0;
+    key->resource = (u64)desktop;
+    memcpy(key->bits, bits, sizeof(key->bits));
+}
+
+void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ID3D12Device13* device = gpu_device();
+    ID3D12Resource* resource = (ID3D12Resource*)key.resource;
+    switch (key.view) {
+    case VIEW_KEY_SRV: {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d;
+        memcpy(&d, key.desc, sizeof(d));
+        device->CreateShaderResourceView(resource, &d, dest);
+        break;
+    }
+    case VIEW_KEY_UAV: {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d;
+        memcpy(&d, key.desc, sizeof(d));
+        device->CreateUnorderedAccessView(resource, nullptr, &d, dest);
+        break;
+    }
+    case VIEW_KEY_SAMPLER: {
+        D3D12_SAMPLER_DESC d;
+        memcpy(&d, key.desc, sizeof(d));
+        device->CreateSampler(&d, dest);
+        break;
+    }
+    case VIEW_KEY_SAMPLER2: {
+        D3D12_SAMPLER_DESC2 d;
+        memcpy(&d, key.desc, sizeof(d));
+        device->CreateSampler2(&d, dest);
+        break;
+    }
+    default:
+        LOG_E_ONCE("d3d12", "view key of unknown kind %u", key.view);
+        break;
+    }
 }
 
 static void finish_target_write(const DescriptorSlot& slot, DXGI_FORMAT format, ID3D12Resource* desktop) {
@@ -172,14 +212,10 @@ static void buffer_descriptor_bits(u64 buffer_address, u64 first_element, u32 nu
                              (u32)records, out);
 }
 
-// What a buffer view's slot marker adds for remaking the view from copies of the slot: a typed view's
-// format, or that copies must take the slot's own view; that raw and structured views are raw views on
-// desktop (whose bias the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW).
-static u32 buffer_marker_bits(DXGI_FORMAT format, u32 structure_stride, bool raw) {
-    if (raw || structure_stride)
-        return DESCRIPTOR_MARKER_RAW_VIEW;
-    return (u32)format <= 0xFF ? (u32)format << DESCRIPTOR_MARKER_FORMAT_SHIFT
-                               : DESCRIPTOR_MARKER_BY_REFERENCE;
+// What a buffer view's slot marker adds: that raw and structured views are raw views on desktop (whose bias
+// the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW).
+static u32 buffer_marker_bits(u32 structure_stride, bool raw) {
+    return raw || structure_stride ? DESCRIPTOR_MARKER_RAW_VIEW : 0u;
 }
 
 static D3D12_SHADER_RESOURCE_VIEW_DESC null_srv(D3D12_SRV_DIMENSION dimension);
@@ -251,35 +287,47 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     return v;
 }
 
-// Writes the desktop view of a title buffer view at `dest`, of the kind its plan says (see BufferViewPlan).
-// A view desktop can't show is a null view of the same kind and shape (raw or typed), whose description
-// must still be valid. Returns the buffer viewed, nullptr for a null view. No view has a desktop counter:
-// desktop counters belong to structured views only, which are raw views here, and translated programs
-// keep append and consume counters themselves.
-static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kind,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+// The desktop view of a title buffer view, of the kind its plan says (see BufferViewPlan), as a view key's
+// description and resource (see write_record_view). A view desktop can't show is a null view of the same
+// kind and shape (raw or typed), whose description must still be valid. Returns the buffer viewed, nullptr
+// for a null view. No view has a desktop counter: desktop counters belong to structured views only, which
+// are raw views here, and translated programs keep append and consume counters themselves.
+static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind, ViewKey* key) {
+    memset(key, 0, sizeof(*key));
     DXGI_FORMAT format = v.buffer ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
     u64 first = v.buffer ? v.first_element : 0;
     u32 count = v.buffer ? v.element_count : 0;
+    key->resource = (u64)v.buffer;
     if (kind == SHADOW_VIEW_SRV) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+        D3D12_SHADER_RESOURCE_VIEW_DESC d;
+        memset(&d, 0, sizeof(d));
         d.Format = format;
         d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Buffer.FirstElement = first;
         d.Buffer.NumElements = count;
         d.Buffer.Flags = v.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
-        gpu_device()->CreateShaderResourceView(v.buffer, &d, dest);
+        view_key_srv(d, key);
         return v.buffer;
     }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d;
+    memset(&d, 0, sizeof(d));
     d.Format = format;
     d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     d.Buffer.FirstElement = first;
     d.Buffer.NumElements = count;
     d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-    gpu_device()->CreateUnorderedAccessView(v.buffer, nullptr, &d, dest);
+    view_key_uav(d, key);
     return v.buffer;
+}
+
+// Writes the desktop view of a title buffer view at `dest` (see buffer_view_key).
+static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kind,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewKey key;
+    ID3D12Resource* buffer = buffer_view_key(v, kind, &key);
+    write_record_view(key, dest);
+    return buffer;
 }
 
 // The plan for a buffer view the title made as `made` (see BufferViewPlan): typed views are those neither
@@ -442,6 +490,52 @@ static D3D12_DEPTH_STENCIL_VIEW_DESC null_dsv(D3D12_DSV_DIMENSION dimension) {
     return d;
 }
 
+// Null acceleration structure views need a device with raytracing; asked once.
+static bool raytracing_supported() {
+    static volatile long s_known = 0; // 1: no, 2: yes
+    if (!s_known) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
+        bool yes =
+            SUCCEEDED(gpu_device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))) &&
+            o5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+        s_known = yes ? 2 : 1;
+    }
+    return s_known == 2;
+}
+
+void write_null_view(D3D12_DESCRIPTOR_HEAP_TYPE type, u32 kind, u32 dimension,
+                     D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ID3D12Device13* device = gpu_device();
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        D3D12_SAMPLER_DESC d = {};
+        d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        d.MaxAnisotropy = 1;
+        d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        d.MaxLOD = D3D12_FLOAT32_MAX;
+        device->CreateSampler(&d, dest);
+        return;
+    }
+    if (kind == SHADOW_VIEW_UAV) {
+        // Multisampled unordered access views need a feature devices may lack.
+        bool ok = dimension >= D3D12_UAV_DIMENSION_BUFFER && dimension <= D3D12_UAV_DIMENSION_TEXTURE3D &&
+                  dimension != D3D12_UAV_DIMENSION_TEXTURE2DMS &&
+                  dimension != D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d =
+            null_uav(ok ? (D3D12_UAV_DIMENSION)dimension : D3D12_UAV_DIMENSION_TEXTURE2D);
+        device->CreateUnorderedAccessView(nullptr, nullptr, &d, dest);
+        return;
+    }
+    bool ok = dimension >= D3D12_SRV_DIMENSION_BUFFER && dimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+    if (dimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+        ok = raytracing_supported();
+    D3D12_SHADER_RESOURCE_VIEW_DESC d =
+        null_srv(ok ? (D3D12_SRV_DIMENSION)dimension : D3D12_SRV_DIMENSION_TEXTURE2D);
+    device->CreateShaderResourceView(nullptr, &d, dest);
+}
+
 static bool is_array(const D3D12_RESOURCE_DESC1& r) {
     return r.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D && r.DepthOrArraySize > 1;
 }
@@ -520,10 +614,16 @@ static D3D12_DEPTH_STENCIL_VIEW_DESC whole_texture_dsv(const D3D12_RESOURCE_DESC
     return d;
 }
 
-// A buffer view's slot: the marker keeps its plan (see BufferViewPlan) next to `marker_bits`.
+// A buffer view's slot, whose desktop view `key` describes (buffer_view_key), made through a view record
+// like every view: a console buffer descriptor is half a slot, and titles keep their own data in the other
+// half, so the slot can't carry the view (see DESCRIPTOR_MARKER_BYTES). The marker keeps the view's plan
+// (see BufferViewPlan) next to `marker_bits`.
 static void finish_buffer_write(const DescriptorSlot& slot, const BufferViewPlan& plan, const u32 bits[4],
-                                u32 marker_bits) {
-    finish_write(slot, plan.kind, bits, false, marker_bits | (buffer_marker_plan_bits(plan) & ~0xFF00u));
+                                u32 marker_bits, ViewKey* key) {
+    key->type_word = (u32)slot.type | buffer_marker_plan_bits(plan) | marker_bits | DESCRIPTOR_MARKER_RECORD |
+                     (u32)D3D12_SRV_DIMENSION_BUFFER << DESCRIPTOR_MARKER_DIMENSION_SHIFT;
+    memcpy(key->bits, bits, 4 * sizeof(u32));
+    finish_record_write(slot, *key);
 }
 
 // A shader resource view the title made of buffer memory at `address`.
@@ -534,11 +634,12 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_SRV, d.Format, stride, raw);
     BufferView v =
         buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_READ);
-    ID3D12Resource* desktop = write_buffer_view(v, plan.kind, slot.cpu);
+    ViewKey key;
+    ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(d.Format, stride, raw));
+    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw), &key);
 }
 
 // An unordered access view the title made of buffer memory at `address`, with its counter at
@@ -554,11 +655,12 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_UAV, d.Format, stride, raw);
     BufferView v =
         buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_WRITE);
-    ID3D12Resource* desktop = write_buffer_view(v, plan.kind, slot.cpu);
+    ViewKey key;
+    ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(d.Format, stride, raw));
+    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw), &key);
 }
 
 static bool is_buffer(void* resource) {
@@ -574,25 +676,6 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
     if (address && size && size / 4 <= 0xFFFFFFFFu)
         v = buffer_view(address, 0, (u32)(size / 4), DXGI_FORMAT_UNKNOWN, 0, true, GPU_READ);
     write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest);
-}
-
-// The console descriptor holds the view: the first element's address, the stride of structured and typed
-// views (none for raw ones), the record count (bytes in raw views, elements in the others). Typed views
-// add their format, which the descriptor bits don't keep (see buffer_descriptor_bits). The plan is the one
-// the view was made with, which the slot's marker keeps.
-void write_buffer_view_from_descriptor(const BufferViewPlan& plan, const u32 descriptor[4],
-                                       DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-    u64 base = descriptor[0] | (u64)(descriptor[1] & 0xFFFFu) << 32;
-    u32 stride = (descriptor[1] >> 16) & 0x3FFFu;
-    u32 records = descriptor[2];
-    bool raw = stride == 0;
-    u32 structure_stride = raw || format != DXGI_FORMAT_UNKNOWN ? 0 : stride;
-    BufferView v = {};
-    v.raw = raw || structure_stride != 0;
-    if (records)
-        v = buffer_view(base, 0, raw ? (u32)(ALIGN_UP((u64)records, 4) / 4) : records, format,
-                        structure_stride, raw, plan.gpu_writes ? GPU_WRITE : GPU_READ);
-    write_buffer_view(v, plan.kind, dest);
 }
 
 // Titles copy descriptor memory to build tables, and a copy must keep the view as it was then, even
@@ -613,6 +696,7 @@ void WINAPI device_create_constant_buffer_view(ConsoleDevice* self,
     u64 native[2] = {(address & NATIVE_CBV_ADDRESS_MASK) | (NATIVE_CBV_STRIDE_BITS << 48),
                      (records & 0xFFFFFFFFull) | (NATIVE_CBV_FORMAT_BITS << 32)};
     memcpy(slot.console, native, sizeof(native));
+    console_descriptor_set_record(slot, 0);
     console_descriptor_publish(slot, 1);
 }
 
@@ -726,13 +810,10 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
     return desktop;
 }
 
-// Console descriptors hold what they view by themselves: titles release a texture's resource object and
-// keep using views of it (its memory is still theirs). The slot keeps the texture, and with it the
-// desktop texture, until the slot is written again.
-static void keep_view_texture(const DescriptorSlot& slot, ConsoleResource* texture, ID3D12Resource* desktop) {
-    if (texture && desktop)
-        console_descriptor_keep(slot, texture);
-}
+// Texture views go through view records (see view_records.h). Console descriptors hold what they view by
+// themselves: titles release a texture's resource object and keep using views of it (its memory is still
+// theirs). The record keeps the texture, and with it the desktop texture, while slots or copies of them
+// use it.
 
 void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resource,
                                                const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -761,9 +842,10 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
         shadow_texture_srv(r->desc, r->gpu_address, d, 0, bits);
     srv_cube_as_array(&d);
     ID3D12Resource* desktop = texture_srv(self, r, &d);
-    self->desktop->CreateShaderResourceView(desktop, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_SRV, bits, image);
-    keep_view_texture(slot, r, desktop);
+    ViewKey key;
+    texture_view_key(slot, SHADOW_VIEW_SRV, d.ViewDimension, r, desktop, bits, image, &key);
+    view_key_srv(d, &key);
+    finish_record_write(slot, key);
 }
 
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
@@ -800,9 +882,10 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
         desktop = nullptr;
         d = null_uav(d.ViewDimension);
     }
-    self->desktop->CreateUnorderedAccessView(desktop, nullptr, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_UAV, bits, image);
-    keep_view_texture(slot, r, desktop);
+    ViewKey key;
+    texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, r, desktop, bits, image, &key);
+    view_key_uav(d, &key);
+    finish_record_write(slot, key);
 }
 
 void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource,
@@ -850,8 +933,15 @@ void WINAPI device_create_sampler(ConsoleDevice* self, const D3D12_SAMPLER_DESC*
     DescriptorSlot slot;
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
-    self->desktop->CreateSampler(desc, slot.cpu);
-    finish_write(slot);
+    (void)self;
+    // Samplers go through view records: a sampler slot is all marker, so copies can't carry the sampler.
+    ViewKey key;
+    memset(&key, 0, sizeof(key));
+    key.type_word = (u32)slot.type | DESCRIPTOR_MARKER_RECORD;
+    key.view = VIEW_KEY_SAMPLER;
+    static_assert(sizeof(*desc) <= VIEW_KEY_DESC_BYTES, "view key holds the description");
+    memcpy(key.desc, desc, sizeof(*desc));
+    finish_record_write(slot, key);
 }
 
 // Copies `count` descriptors between two ranges, each inside one heap.
@@ -866,13 +956,10 @@ static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_
         return;
     }
     self->desktop->CopyDescriptorsSimple(count, d.cpu, s.cpu, d.type);
-    // The console slots first (and the image descriptor dwords the sources keep): publishing writes the
-    // shadow records from them.
+    // The console slots and the records they name first: publishing writes the shadow records from them.
     memmove(d.console, s.console, (usize)count * console_descriptor_size(type));
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-        console_descriptor_copy_image_words(d, s, count);
+    console_descriptor_copy_records(d, s, count);
     console_descriptor_publish(d, count);
-    console_descriptor_copy_keepers(d, s, count);
 }
 
 void WINAPI device_copy_descriptors_simple(ConsoleDevice* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
@@ -986,12 +1073,12 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
     } else {
         d = null_srv(d.ViewDimension);
     }
-    self->desktop->CreateShaderResourceView(desktop, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_SRV, bits, image);
-    if (texture) {
-        console_descriptor_keep(slot, texture);
+    ViewKey key;
+    texture_view_key(slot, SHADOW_VIEW_SRV, d.ViewDimension, texture, desktop, bits, image, &key);
+    view_key_srv(d, &key);
+    finish_record_write(slot, key); // the record keeps the texture now
+    if (texture)
         console_release(texture);
-    }
 }
 
 void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESOURCE_DESC* resource_desc,
@@ -1014,8 +1101,10 @@ void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESO
         shadow_texture_uav(console_desc1_from_desc(*resource_desc), desc->location, d, bits);
     }
     d = null_uav(d.ViewDimension);
-    self->desktop->CreateUnorderedAccessView(nullptr, nullptr, &d, slot.cpu);
-    finish_write(slot, SHADOW_VIEW_UAV, bits, image);
+    ViewKey key;
+    texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, nullptr, nullptr, bits, image, &key);
+    view_key_uav(d, &key);
+    finish_record_write(slot, key);
 }
 
 // --- console sampler descriptions --------------------------------------------------------------------
@@ -1103,7 +1192,13 @@ void WINAPI device_create_sampler_x(ConsoleDevice* self, const ConsoleSamplerDes
     DescriptorSlot slot;
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
+    (void)self;
     D3D12_SAMPLER_DESC2 d = desktop_sampler_desc(*desc);
-    self->desktop->CreateSampler2(&d, slot.cpu);
-    finish_write(slot);
+    ViewKey key;
+    memset(&key, 0, sizeof(key));
+    key.type_word = (u32)slot.type | DESCRIPTOR_MARKER_RECORD;
+    key.view = VIEW_KEY_SAMPLER2;
+    static_assert(sizeof(d) <= VIEW_KEY_DESC_BYTES, "view key holds the description");
+    memcpy(key.desc, &d, sizeof(d));
+    finish_record_write(slot, key);
 }

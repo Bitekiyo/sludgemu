@@ -846,6 +846,7 @@ void test_dxil_from_ir();
 void test_shader_mesh();
 void test_shader_graphics();
 void test_indirect_check();
+void test_view_records();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -891,6 +892,7 @@ int main() {
     test_shader_mesh();
     test_shader_graphics();
     test_indirect_check();
+    test_view_records();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }
