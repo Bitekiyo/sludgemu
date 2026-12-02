@@ -935,8 +935,13 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
         // Taken where our own address of its CPU copy lets a download land without touching the title's.
         if (cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) &&
             !(u->flags & UNIT_TAKEN)) {
-            mem_take_pages((const void*)u->va, MEM_PAGE_SIZE);
-            u->flags |= UNIT_TAKEN;
+            // Only the page tables take pages, and give them back, under their lock: a page taken already
+            // means the two disagree, and marking the unit taken would leave nothing to give the page
+            // back with (every CPU write after that would stay off the tile).
+            if (mem_take_pages((const void*)u->va, MEM_PAGE_SIZE))
+                u->flags |= UNIT_TAKEN;
+            else
+                LOG_W_ONCE("gpu", "page 0x%llx of a GPU-written unit was taken already; left to the CPU", u->va);
         }
     }
     g_pt.work.count = 0;
@@ -1237,18 +1242,25 @@ static void on_taken(const void* addr) {
     u64 va = ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE);
     // A device that just wrote the page gives it back with its data (the newer), see on_written.
     mem_poll_device_writes();
+    // The page goes back under the lock: a submission in between would find the unit not taken while
+    // the page still is.
     AcquireSRWLockExclusive(&g_pt.lock);
     u64 key = 0;
     Unit* u = tiled_unit_at(va, &key);
     if (!u || !(u->flags & UNIT_TAKEN)) {
-        ReleaseSRWLockExclusive(&g_pt.lock);
         mem_give_pages((const void*)va, MEM_PAGE_SIZE); // not ours (any more): the access goes on
+        ReleaseSRWLockExclusive(&g_pt.lock);
         return;
     }
     // The tile is copied back as it is now: titles read what GPU work wrote after waiting for that work
     // (a fence), so it is there; waiting for all the work submitted instead could wait for work that
     // waits for this thread.
-    if (begin_list(g_pt.download)) {
+    if (!begin_list(g_pt.download)) {
+        // The CPU gets the page as it is (older than the GPU's copy), and the unit agrees.
+        LOG_E("gpu", "a GPU-written page at 0x%llx can't be copied back; the CPU reads it as it was", va);
+        u->flags &= ~UNIT_TAKEN;
+        list_unit(u, key);
+    } else {
         g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, g_pt.pool_view, (u64)u->tile * GPU_TILE_SIZE,
                                              GPU_TILE_SIZE);
         g_pt.download.list->Close();
@@ -1261,8 +1273,8 @@ static void on_taken(const void* addr) {
         list_unit(u, key); // taken again at the next submission
         g_pt.downloads++;
     }
-    ReleaseSRWLockExclusive(&g_pt.lock);
     mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+    ReleaseSRWLockExclusive(&g_pt.lock);
 }
 
 // --- setup -------------------------------------------------------------------------------------------

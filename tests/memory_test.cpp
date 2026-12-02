@@ -652,7 +652,8 @@ static void test_taken_pages() {
     volatile u8* pb = b;
 
     g_taken_calls = 0;
-    mem_take_pages(a + PAGE, PAGE);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    CHECK(!mem_take_pages(b, PAGE)); // the same frame through its alias: taken already
     CHECK(page_inaccessible(a + PAGE) && page_inaccessible(b) && !page_inaccessible(a));
     g_taken_value = 0x5A;
     CHECK(pb[10] == 0x5A); // a read through the alias brings the page back
