@@ -840,8 +840,8 @@ void console_memory_report(const char* why) {
     gpu_page_tables_usage(&page_table_tiles, &downloads);
     TargetTileUsage targets = {};
     target_tiles_usage(&targets);
-    u64 upload_rings = 0, local_rings = 0;
-    gpu_ring_usage(&upload_rings, &local_rings);
+    GpuRingUsage rings = {};
+    gpu_ring_usage(&rings);
     u64 chunks = (u64)mem_physical_chunks_created() * MEM_CHUNK_SIZE;
     LOG_I("d3d12",
           "memory (%s): whole desktop textures %llu MiB, tiles %llu MiB (heaps %llu MiB); VRAM %llu of %llu "
@@ -866,7 +866,8 @@ void console_memory_report(const char* why) {
     // but charge no commit of their own; the rest is system memory heaps of ours (upload rings) or of the
     // driver (also VRAM it moved out under pressure). Private bytes hold VRAM and those heaps too; the
     // rest is plain CPU memory, the title's and ours. Physical memory chunks and title GPU memory
-    // (sections) are charged to the system, not the process.
+    // (sections) are charged to the system, not the process. Rings count their retired buffers until the
+    // GPU and the lists holding them let go.
     u64 windows = chunk_windows + block_windows + replaced_windows;
     u64 vram_known = total + tile_heaps;
     u64 vram_other = video.local_usage > vram_known ? video.local_usage - vram_known : 0;
@@ -875,13 +876,15 @@ void console_memory_report(const char* why) {
     u64 cpu_private = (u64)process.PrivateUsage > gpu_charged ? (u64)process.PrivateUsage - gpu_charged : 0;
     LOG_I("d3d12",
           "memory:   by consumer: VRAM %llu MiB = whole textures %llu + tile heaps %llu (page tables "
-          "%llu, render targets %llu) + other %llu (rings %llu); shared %llu MiB = windows over title "
-          "memory %llu + other heaps %llu (upload rings %llu); private %llu MiB = VRAM + other heaps + CPU "
-          "memory %llu; outside the process: physical memory chunks %llu, title GPU memory windowed %llu",
+          "%llu, render targets %llu) + other %llu (rings %llu, %llu of them retired); shared %llu MiB = "
+          "windows over title memory %llu + other heaps %llu (upload rings %llu, %llu of them retired); "
+          "private %llu MiB = VRAM + other heaps + CPU memory %llu; outside the process: physical memory "
+          "chunks %llu, title GPU memory windowed %llu",
           video.local_usage >> 20, total >> 20, tile_heaps >> 20, page_table_tiles >> 20,
-          (targets.shared + targets.own) >> 20, vram_other >> 20, local_rings >> 20, video.shared_usage >> 20,
-          windows >> 20, shared_other >> 20, upload_rings >> 20, (u64)process.PrivateUsage >> 20,
-          cpu_private >> 20, chunks >> 20, block_windows >> 20);
+          (targets.shared + targets.own) >> 20, vram_other >> 20, rings.local >> 20,
+          rings.local_retired >> 20, video.shared_usage >> 20, windows >> 20, shared_other >> 20,
+          rings.upload >> 20, rings.upload_retired >> 20, (u64)process.PrivateUsage >> 20, cpu_private >> 20,
+          chunks >> 20, block_windows >> 20);
     LOG_I("d3d12",
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
           "own; %llu MiB as textures of their own",

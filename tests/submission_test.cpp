@@ -128,52 +128,56 @@ static void test_ring_space() {
     CHECK(s.count == 1 && s.uses[s.first].submission == 0);
 }
 
-// A ring a burst grew gives the memory back once the work after needs far less, and only while nothing
-// is in use.
+// A ring a burst grew gives the memory back at the next look once the work after needs far less, whether
+// or not regions are still in use, and goes altogether when nothing took from it between two looks.
 static void test_ring_shrink() {
     RingSpace s;
     ring_space_reset(&s, MiB(256));
     u64 at = 0;
     u64 number = 1;
 
-    // Too few takes yet: no look.
-    CHECK(ring_space_take(&s, MiB(1), 256, &at));
-    ring_space_submitted(&s, number++);
-    ring_space_reclaim(&s, number);
-    CHECK(ring_space_shrink_size(&s, MiB(16)) == 0);
+    // Nothing taken since the reset: idle.
+    CHECK(ring_space_look(&s, MiB(16)) == RING_SPACE_IDLE);
 
-    // A period of 4 MiB submissions, two in flight at a time: peak 8 MiB, so it shrinks to 16 MiB...
-    for (u32 i = 1; i < RING_SPACE_SHRINK_PERIOD; i++) {
+    // 4 MiB submissions, two in flight at a time: peak 8 MiB, so it shrinks to 16 MiB, though a region is
+    // still in use (it stays in the buffer the owner retires).
+    for (u32 i = 0; i < 100; i++) {
         CHECK(ring_space_take(&s, MiB(4), 256, &at));
         ring_space_submitted(&s, number);
         ring_space_reclaim(&s, number - 1);
         number++;
     }
-    CHECK(s.peak == MiB(8));
-    // ...but not while a region is still in use.
-    CHECK(ring_space_shrink_size(&s, MiB(1)) == 0);
-    ring_space_reclaim(&s, number);
-    CHECK(s.count == 0);
-    CHECK(ring_space_shrink_size(&s, MiB(1)) == MiB(16));
-    // The look started a new period.
-    CHECK(s.takes == 0 && s.peak == 0 && ring_space_shrink_size(&s, MiB(1)) == 0);
+    CHECK(s.peak == MiB(8) && s.count == 1);
+    CHECK(ring_space_in_use(&s) == MiB(4));
+    CHECK(ring_space_look(&s, MiB(1)) == MiB(16));
+    // The look started a new period, carrying what is in use; taking nothing more makes it idle.
+    CHECK(s.takes == 0 && s.peak == MiB(4));
+    CHECK(ring_space_look(&s, MiB(1)) == RING_SPACE_IDLE);
 
     // Never below the least size asked for.
-    for (u32 i = 0; i < RING_SPACE_SHRINK_PERIOD; i++) {
-        CHECK(ring_space_take(&s, 4096, 256, &at));
-        ring_space_submitted(&s, number);
-        ring_space_reclaim(&s, number++);
-    }
-    CHECK(ring_space_shrink_size(&s, MiB(16)) == MiB(16));
+    ring_space_reset(&s, MiB(256));
+    CHECK(ring_space_take(&s, 4096, 256, &at));
+    ring_space_submitted(&s, number);
+    ring_space_reclaim(&s, number++);
+    CHECK(ring_space_look(&s, MiB(16)) == MiB(16));
 
     // A ring whose work uses more than a quarter of it stays.
     ring_space_reset(&s, MiB(16));
-    for (u32 i = 0; i < RING_SPACE_SHRINK_PERIOD; i++) {
-        CHECK(ring_space_take(&s, MiB(5), 256, &at));
-        ring_space_submitted(&s, number);
-        ring_space_reclaim(&s, number++);
-    }
-    CHECK(s.peak == MiB(5) && ring_space_shrink_size(&s, MiB(1)) == 0);
+    CHECK(ring_space_take(&s, MiB(5), 256, &at));
+    ring_space_submitted(&s, number);
+    ring_space_reclaim(&s, number++);
+    CHECK(s.peak == MiB(5) && ring_space_look(&s, MiB(1)) == 0);
+
+    // Moving to new memory empties the ring but keeps what was in use as the peak: a ring that grew past
+    // regions in flight isn't taken for one that needs little.
+    ring_space_reset(&s, MiB(64));
+    CHECK(ring_space_take(&s, MiB(60), 256, &at));
+    ring_space_submitted(&s, number++);
+    CHECK(!ring_space_take(&s, MiB(8), 256, &at)); // the caller grows the ring to 128 MiB
+    ring_space_move(&s, MiB(128));
+    CHECK(s.count == 0 && s.head == 0 && ring_space_in_use(&s) == 0 && s.peak == MiB(60));
+    CHECK(ring_space_take(&s, MiB(8), 256, &at) && at == 0);
+    CHECK(s.peak == MiB(60) && ring_space_look(&s, MiB(16)) == 0);
 
     // Use that wraps around the end counts the bytes skipped there.
     ring_space_reset(&s, 1000);
@@ -187,6 +191,7 @@ static void test_ring_shrink() {
     ring_space_reclaim(&s, number - 2);                 // [0, 300) done; [300, 800) in use
     CHECK(ring_space_take(&s, 250, 1, &at) && at == 0); // wraps: 200 bytes skipped at the end
     CHECK(s.peak == 1000 - 300 + 250);
+    CHECK(ring_space_in_use(&s) == 1000 - 300 + 250);
 }
 
 static void test_backlog_order() {

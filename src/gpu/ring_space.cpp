@@ -8,6 +8,14 @@ void ring_space_reset(RingSpace* s, u64 size) {
     s->takes = 0;
 }
 
+void ring_space_move(RingSpace* s, u64 size) {
+    u64 carried = ring_space_in_use(s);
+    u32 takes = s->takes;
+    ring_space_reset(s, size);
+    s->peak = carried;
+    s->takes = takes;
+}
+
 void ring_space_reclaim(RingSpace* s, u64 done) {
     while (s->count && s->uses[s->first].submission && s->uses[s->first].submission <= done) {
         s->first = (s->first + 1) % RING_SPACE_MAX_USES;
@@ -46,10 +54,7 @@ bool ring_space_take(RingSpace* s, u64 bytes, u64 alignment, u64* offset) {
     }
     s->head = start + bytes;
     *offset = start;
-    // In use: from the oldest region to the head, around the end when it wrapped (the bytes skipped at
-    // the end count too: the ring needed them).
-    u64 tail = s->uses[s->first].start;
-    u64 used = s->head > tail ? s->head - tail : s->size - tail + s->head;
+    u64 used = ring_space_in_use(s);
     s->peak = used > s->peak ? used : s->peak;
     s->takes++;
     return true;
@@ -65,13 +70,19 @@ void ring_space_submitted(RingSpace* s, u64 number) {
     }
 }
 
-u64 ring_space_shrink_size(RingSpace* s, u64 least) {
-    if (s->count || s->takes < RING_SPACE_SHRINK_PERIOD)
+u64 ring_space_in_use(const RingSpace* s) {
+    if (!s->count)
         return 0;
+    u64 tail = s->uses[s->first].start;
+    return s->head > tail ? s->head - tail : s->size - tail + s->head;
+}
+
+u64 ring_space_look(RingSpace* s, u64 least) {
+    bool idle = s->takes == 0;
     u64 want = ALIGN_UP(s->peak * 2, MiB(1));
     want = want > least ? want : least;
     bool shrink = s->peak * 4 <= s->size && want < s->size;
-    s->peak = 0;
+    s->peak = ring_space_in_use(s);
     s->takes = 0;
-    return shrink ? want : 0;
+    return idle ? RING_SPACE_IDLE : shrink ? want : 0;
 }
