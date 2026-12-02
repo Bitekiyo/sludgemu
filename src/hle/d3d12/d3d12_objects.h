@@ -439,7 +439,11 @@ HRESULT console_create_closed_command_list(ConsoleDevice* device, D3D12_COMMAND_
 // shared by every view of the same memory and description, which the descriptor slots holding those
 // views keep alive (console_descriptor_keep). Returns it with a reference for the caller; its
 // contents are uploaded from the memory again, as a view is made once the memory holds them.
-ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 first_mip);
+// A view that describes a live render target, depth or UAV texture of the title's at that address, read
+// in console format `view_format`, gets that texture instead (see placed_targets.h): its contents are
+// what the GPU wrote, and its layouts follow the title's barriers on it. Tell them apart by placed_view.
+ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 first_mip,
+                                        DXGI_FORMAT view_format);
 
 // The desktop resource backing `resource` (created on first use) and the offset of the title
 // resource's first byte in it; `access` says whether the GPU work at hand may write a buffer. nullptr

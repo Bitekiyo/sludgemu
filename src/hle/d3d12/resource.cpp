@@ -9,6 +9,7 @@
 #include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -25,6 +26,10 @@ static const GUID* const k_resource_iids[] = {&__uuidof(ID3D12Object),    &__uui
 
 static void resource_destroy(void* object);
 static void forget_placed_texture(ConsoleResource* r);
+static bool written_texture(const ConsoleResource* r);
+static void add_written_texture(ConsoleResource* r);
+static void forget_written_texture(ConsoleResource* r);
+static void shadow_written_textures(u64 start, u64 end);
 static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desktop_desc);
 static void uncount_texture(ConsoleResource* r);
 static D3D12_RESOURCE_DESC desc0_from_desc1(const D3D12_RESOURCE_DESC1& d);
@@ -365,6 +370,8 @@ static void resource_destroy(void* object) {
     ConsoleResource* r = (ConsoleResource*)object;
     if (r->placed_view)
         forget_placed_texture(r);
+    else if (written_texture(r))
+        forget_written_texture(r);
     if (texture_sync_tracks(r->desc))
         texture_sync_remove(r);
     uncount_texture(r);
@@ -569,6 +576,10 @@ HRESULT console_create_committed_resource(ConsoleDevice* device, const D3D12_HEA
     ConsoleResource* r = new_resource((u64)memory, desc, *heap, heap_flags, initial_layout, clear);
     r->owned_memory = memory;
     r->owned_attributes = attributes;
+    if (written_texture(r))
+        add_written_texture(r);
+    else if (texture_sync_tracks(r->desc)) // memory a released written texture may have had
+        shadow_written_textures(r->gpu_address, r->gpu_address + info.SizeInBytes);
     return console_return(r, iid, out);
 }
 
@@ -587,7 +598,266 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                   D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     ConsoleResource* r = new_resource(gpu_address, desc, heap, D3D12_HEAP_FLAG_NONE, initial_layout, clear);
+    if (written_texture(r)) {
+        add_written_texture(r);
+    } else if (texture_sync_tracks(r->desc)) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(*desc);
+        if (info.SizeInBytes != UINT64_MAX)
+            shadow_written_textures(gpu_address, gpu_address + info.SizeInBytes);
+    }
     return console_return(r, iid, out);
+}
+
+// --- render target, depth and UAV textures by address -----------------------------------------------
+//
+// The title's textures the GPU writes (and multisampled ones), which texture_sync doesn't follow: views of
+// placed memory over one of them show it (see placed_targets.h).
+//
+// Which texture memory holds is known only from the order resources are made in. Views keep the objects
+// they view (view records), so a texture the title released can outlive its memory's reuse. A texture the
+// GPU only reads, made later over a written texture's memory, says the memory now holds that texture: the
+// written one is shadowed, and views of its memory no longer show it. Written textures made over each
+// other's memory don't shadow each other (titles alias the targets of different passes and keep using all
+// of them); at one address the newest that matches a view is shown, and views more than one matches are
+// counted. Buffers don't shadow: titles place buffers over whole pools to address them. Placed raw views
+// can't either (a view in another description than the texture under it is aliasing as often as reuse).
+
+struct WrittenTexture {
+    u64 start;
+    u64 end;                   // start plus its console size
+    u64 reach;                 // the largest end of this entry and every earlier one: bounds backward scans
+    u64 stencil;               // the address of its stencil plane; 0 for none
+    u32 swizzle;               // placed_target_swizzle
+    bool shadowed;             // a texture the GPU only reads was made over its memory since
+    ConsoleResource* resource; // no reference: removed as it is destroyed
+};
+
+static struct {
+    WrittenTexture* entries; // sorted by start, equal starts oldest first
+    u32 count;
+    u32 capacity;
+    SRWLOCK lock;
+} g_written = {nullptr, 0, 0, SRWLOCK_INIT};
+
+// Views of placed memory at written textures, by how they relate, and written textures shadowed
+// (console_memory_report).
+static struct {
+    volatile long shared;       // show the texture at their address
+    volatile long ambiguous;    // of those, views an older texture at the address matched too
+    volatile long other_format; // the same layout in a format desktop can't show it in (or not readable)
+    volatile long other_shape;  // at a texture's address, described otherwise
+    volatile long stencil;      // at a depth texture's stencil plane
+    volatile long inside;       // inside a texture, not at its start
+    volatile long shadowed;     // written textures shadowed by a texture made over their memory
+} g_placed_targets;
+
+static bool written_texture(const ConsoleResource* r) {
+    return r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !texture_sync_tracks(r->desc);
+}
+
+// The first entry starting at `address` or later; with `after`, the first starting after it.
+static u32 written_bound(u64 address, bool after) {
+    u32 lo = 0, hi = g_written.count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u64 start = g_written.entries[mid].start;
+        if (start < address || (after && start == address))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+// Entries from `from` on after an insertion or removal there: their reach.
+static void update_written_reach(u32 from) {
+    u64 reach = from ? g_written.entries[from - 1].reach : 0;
+    for (u32 i = from; i < g_written.count; i++) {
+        if (g_written.entries[i].end > reach)
+            reach = g_written.entries[i].end;
+        g_written.entries[i].reach = reach;
+    }
+}
+
+static void add_written_texture(ConsoleResource* r) {
+    D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(r->desc);
+    if (info.SizeInBytes == UINT64_MAX)
+        return;
+    WrittenTexture e = {};
+    e.start = r->gpu_address;
+    e.end = r->gpu_address + info.SizeInBytes;
+    e.swizzle = placed_target_swizzle(r->desc);
+    e.resource = r;
+    FormatKind kind = format_info(r->desc.Format).kind;
+    if (kind == FORMAT_KIND_DEPTH_STENCIL) {
+        ConsoleTextureDesc t = {};
+        t.dimension = r->desc.Dimension;
+        t.width = r->desc.Width;
+        t.height = r->desc.Height;
+        t.depth_or_array_size = r->desc.DepthOrArraySize;
+        t.mip_levels = r->desc.MipLevels;
+        t.format = r->desc.Format;
+        t.sample_count = r->desc.SampleDesc.Count;
+        t.layout = r->desc.Layout;
+        t.flags = r->desc.Flags;
+        ConsoleTextureLayout layout;
+        if (console_texture_layout(t, &layout))
+            for (u32 p = 0; p < layout.plane_count && p < CONSOLE_MAX_PLANES; p++)
+                if (layout.planes[p].usage == CONSOLE_PLANE_STENCIL)
+                    e.stencil = r->gpu_address + layout.planes[p].base_offset;
+    }
+    AcquireSRWLockExclusive(&g_written.lock);
+    if (g_written.count == g_written.capacity) {
+        u32 capacity = g_written.capacity ? g_written.capacity * 2 : 1024;
+        WrittenTexture* grown = (WrittenTexture*)realloc(g_written.entries, capacity * sizeof(WrittenTexture));
+        if (!grown) {
+            ReleaseSRWLockExclusive(&g_written.lock);
+            LOG_E("d3d12", "out of memory tracking render target textures; views of their memory won't show them");
+            return;
+        }
+        g_written.entries = grown;
+        g_written.capacity = capacity;
+    }
+    u32 at = written_bound(e.start, true);
+    memmove(&g_written.entries[at + 1], &g_written.entries[at], (g_written.count - at) * sizeof(WrittenTexture));
+    g_written.entries[at] = e;
+    g_written.count++;
+    update_written_reach(at);
+    ReleaseSRWLockExclusive(&g_written.lock);
+}
+
+static void forget_written_texture(ConsoleResource* r) {
+    AcquireSRWLockExclusive(&g_written.lock);
+    for (u32 i = written_bound(r->gpu_address, false);
+         i < g_written.count && g_written.entries[i].start == r->gpu_address; i++) {
+        if (g_written.entries[i].resource == r) {
+            memmove(&g_written.entries[i], &g_written.entries[i + 1],
+                    (g_written.count - i - 1) * sizeof(WrittenTexture));
+            g_written.count--;
+            update_written_reach(i);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_written.lock);
+}
+
+// A texture the GPU only reads was made over [start, end): written textures overlapping it are shadowed.
+static void shadow_written_textures(u64 start, u64 end) {
+    bool logged = false;
+    D3D12_RESOURCE_DESC1 seen = {};
+    u64 seen_start = 0;
+    AcquireSRWLockExclusive(&g_written.lock);
+    for (u32 i = written_bound(end, false); i > 0 && g_written.entries[i - 1].reach > start; i--) {
+        WrittenTexture& e = g_written.entries[i - 1];
+        if (e.end <= start || e.shadowed)
+            continue;
+        e.shadowed = true;
+        if (InterlockedIncrement(&g_placed_targets.shadowed) <= 8 && !logged) {
+            logged = true;
+            seen = e.resource->desc;
+            seen_start = e.start;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_written.lock);
+    if (logged)
+        LOG_I("d3d12",
+              "a texture made at 0x%llx..0x%llx shadows the render target texture at 0x%llx (dim %d, %llux%ux%u, "
+              "format %d, flags 0x%x): views of placed memory there no longer show it",
+              start, end, seen_start, seen.Dimension, seen.Width, seen.Height, seen.DepthOrArraySize, seen.Format,
+              seen.Flags);
+}
+
+// The written texture a view of placed memory at `address`, described as `desc` and read in console
+// format `view_format`, shows, with a reference for the caller; nullptr if none (the view gets a texture
+// of its own, as before). Views at a written texture that can't show it are counted and logged.
+static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& desc, DXGI_FORMAT view_format) {
+    u32 view_swizzle = 0; // asked only if a texture starts at the address
+    ConsoleResource* shown = nullptr;
+    bool ambiguous = false, other = false, stencil = false, inside = false;
+    PlacedTargetMatch why = PLACED_TARGET_SAME;
+    D3D12_RESOURCE_DESC1 seen = {}; // the written texture it didn't show, for the log
+    u32 seen_swizzle = 0;
+    AcquireSRWLockShared(&g_written.lock);
+    u32 at = written_bound(address, false), end = at;
+    while (end < g_written.count && g_written.entries[end].start == address)
+        end++;
+    if (at != end)
+        view_swizzle = placed_target_swizzle(desc);
+    // The newest first: creation order is all that tells which one the memory holds (see above).
+    for (u32 i = end; i-- > at;) {
+        const WrittenTexture& e = g_written.entries[i];
+        if (e.shadowed)
+            continue;
+        PlacedTargetMatch m = placed_target_match(e.resource->desc, e.swizzle, desc, view_swizzle, view_format);
+        if (shown) {
+            ambiguous = ambiguous || m == PLACED_TARGET_SAME;
+            continue;
+        }
+        // One being destroyed (released by the title and by every view) is left to go.
+        if (m == PLACED_TARGET_SAME && console_try_add_ref(e.resource)) {
+            shown = e.resource;
+            continue;
+        }
+        if (!other && m != PLACED_TARGET_SAME) {
+            other = true;
+            why = m;
+            seen = e.resource->desc;
+            seen_swizzle = e.swizzle;
+        }
+    }
+    // None at the address: one it lies inside. Reach stops the scan where no earlier entry gets that far.
+    for (u32 i = at; at == end && i > 0 && g_written.entries[i - 1].reach > address; i--) {
+        const WrittenTexture& e = g_written.entries[i - 1];
+        if (e.shadowed)
+            continue;
+        if (e.stencil == address || address < e.end) {
+            stencil = e.stencil == address;
+            inside = !stencil;
+            seen = e.resource->desc;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_written.lock);
+
+    if (shown) {
+        InterlockedIncrement(&g_placed_targets.shared);
+        if (ambiguous)
+            InterlockedIncrement(&g_placed_targets.ambiguous);
+    } else if (other && why == PLACED_TARGET_OTHER_SHAPE) {
+        if (InterlockedIncrement(&g_placed_targets.other_shape) <= 8)
+            LOG_W("d3d12",
+                  "view of placed memory at 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, swizzle 0x%x, flags "
+                  "0x%x) describes the render target texture there (dim %d, %llux%ux%u, mips %u, format %d, "
+                  "swizzle 0x%x, flags 0x%x) otherwise; it gets a texture of its own",
+                  address, desc.Dimension, desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels,
+                  desc.Format, view_swizzle, desc.Flags, seen.Dimension, seen.Width, seen.Height,
+                  seen.DepthOrArraySize, seen.MipLevels, seen.Format, seen_swizzle, seen.Flags);
+    } else if (other) {
+        InterlockedIncrement(&g_placed_targets.other_format);
+        // Once per pair of formats (and once for formats past the table).
+        static volatile long pairs[256 * 256 / 32];
+        static volatile long beyond = 0;
+        u32 a = (u32)seen.Format, b = (u32)view_format;
+        bool first = a < 256 && b < 256 ? !InterlockedBitTestAndSet(&pairs[(a * 256 + b) / 32], (a * 256 + b) % 32)
+                                        : log_once_flag(&beyond);
+        if (first)
+            LOG_W("d3d12",
+                  "view of placed memory at 0x%llx reads the render target texture there (format %d, flags 0x%x) "
+                  "as format %d: %s; it gets a texture of its own",
+                  address, seen.Format, seen.Flags, view_format,
+                  why == PLACED_TARGET_STENCIL      ? "a stencil format (not supported yet)"
+                  : why == PLACED_TARGET_UNREADABLE ? "the texture denies shader reads"
+                                                    : "desktop can't show it so without castable formats");
+    } else if (stencil) {
+        InterlockedIncrement(&g_placed_targets.stencil);
+        LOG_W_ONCE("d3d12",
+                   "views of the stencil plane of depth textures (0x%llx, format %d, viewed as %d) get textures "
+                   "of their own, which don't see what the GPU writes (not supported yet)",
+                   address, seen.Format, view_format);
+    } else if (inside) {
+        InterlockedIncrement(&g_placed_targets.inside);
+    }
+    return shown;
 }
 
 // --- textures of placed memory ----------------------------------------------------------------------
@@ -611,12 +881,17 @@ static u32 placed_lower_bound(u64 address) {
     return lo;
 }
 
-// Whether two descriptions lay out the same texture (the placement alignment doesn't matter).
+// Whether two descriptions lay out the same texture (the placement alignment doesn't matter). Layouts
+// compare by the swizzle they resolve to: a layout left to the runtime and the one it picks (as a
+// placement description reports it) are the same texture. Row-major ones also make row-major desktop
+// textures, so they only match each other.
 static bool same_texture(const D3D12_RESOURCE_DESC1& a, const D3D12_RESOURCE_DESC1& b) {
     return a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
            a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format &&
            a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality &&
-           a.Layout == b.Layout && a.Flags == b.Flags;
+           a.Flags == b.Flags &&
+           (a.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) == (b.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) &&
+           placed_target_swizzle(a) == placed_target_swizzle(b);
 }
 
 static void forget_placed_texture(ConsoleResource* r) {
@@ -650,10 +925,15 @@ static u32 placed_first_mip(const D3D12_RESOURCE_DESC1& desc, u32 wanted) {
     return k;
 }
 
-ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 wanted_first_mip) {
+ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 wanted_first_mip,
+                                        DXGI_FORMAT view_format) {
     D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(desc);
     if (!gpu_address || info.SizeInBytes == UINT64_MAX)
         return nullptr;
+    // The GPU writes the contents of render target memory into the render target's desktop texture only.
+    ConsoleResource* target = placed_target(gpu_address, desc, view_format);
+    if (target)
+        return target;
     u32 first_mip = placed_first_mip(desc, wanted_first_mip);
     AcquireSRWLockExclusive(&g_placed.lock);
     u32 at = placed_lower_bound(gpu_address);
@@ -913,6 +1193,13 @@ void console_memory_report(const char* why) {
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
           "own; %llu MiB as textures of their own",
           targets.textures, targets.shared >> 20, targets.own >> 20, targets.referenced >> 20);
+    LOG_I("d3d12",
+          "memory:   views of placed memory at render target, depth and UAV textures (so far): %ld show the "
+          "texture (%ld of them matched an older one too), %ld at one in a format it can't be shown in, %ld at "
+          "one described otherwise, %ld at a stencil plane, %ld inside one; %ld textures shadowed",
+          g_placed_targets.shared, g_placed_targets.ambiguous, g_placed_targets.other_format,
+          g_placed_targets.other_shape, g_placed_targets.stencil, g_placed_targets.inside,
+          g_placed_targets.shadowed);
     if (!spans)
         return;
 

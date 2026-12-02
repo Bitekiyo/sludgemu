@@ -70,3 +70,15 @@ bool format_has_stand_in(DXGI_FORMAT format);
 // Whether desktop can show a texture created in console format `resource` through a view in console
 // format `view` (UNKNOWN: the texture's own). Formats with stand-ins only alias their own family.
 bool format_view_compatible(DXGI_FORMAT resource, DXGI_FORMAT view);
+
+// --- casting between formats -------------------------------------------------------------------------
+
+// The typeless format of the desktop format family `format` belongs to (the formats one typeless texture
+// can be viewed as); `format` itself for formats with no such family (and for typeless ones).
+DXGI_FORMAT format_cast_family(DXGI_FORMAT format);
+
+// Whether a shader may read a desktop texture created from console format `resource` with console resource
+// flags `resource_flags` (format_desktop_target) through a view in console format `view` (UNKNOWN: the
+// texture's own), with no castable formats given at creation: the texture's own format, or any of its
+// family if it was created typeless (as depth textures are).
+bool format_viewable_uncast(DXGI_FORMAT resource, u32 resource_flags, DXGI_FORMAT view);

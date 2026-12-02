@@ -1057,7 +1057,8 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         image = true;
         // Its desktop texture holds the mips the view reads (titles stream textures in by mip).
         u32 first_mip = d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ? d.Texture2D.MostDetailedMip : 0;
-        texture = console_placed_texture(desc->location, console, first_mip);
+        DXGI_FORMAT view_format = d.Format != DXGI_FORMAT_UNKNOWN ? d.Format : console.Format;
+        texture = console_placed_texture(desc->location, console, first_mip, view_format);
         if (texture && texture_sync_traced(texture->desc))
             LOG_I("d3d12",
                   "texture trace: %p view at 0x%llx: dimension %d, format %d, most detailed mip %u, mips %u, "
@@ -1065,7 +1066,10 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
                   (void*)texture, desc->location, d.ViewDimension, d.Format, d.Texture2D.MostDetailedMip,
                   d.Texture2D.MipLevels, d.Texture2D.ResourceMinLODClamp, d.Shader4ComponentMapping);
         if (texture) {
-            note_view_mips(texture, d);
+            if (texture->placed_view)
+                note_view_mips(texture, d);
+            else // the title's render target there: read in the view's format, not the target's
+                d.Format = view_format;
             desktop = texture_srv(self, texture, &d);
         } else {
             d = null_srv(d.ViewDimension);

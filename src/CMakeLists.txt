@@ -134,6 +134,8 @@ add_executable(sludgemu WIN32
     hle/d3d12/texture_sync.cpp
     hle/d3d12/target_tiles.h
     hle/d3d12/target_tiles.cpp
+    hle/d3d12/placed_targets.h
+    hle/d3d12/placed_targets.cpp
     hle/d3d12/views.h
     hle/d3d12/views.cpp
     hle/d3d12/command_allocator.cpp
