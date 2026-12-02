@@ -3,8 +3,9 @@
 // Console queues never block the thread submitting to them, and titles rely on it: GPU work may wait
 // (on a fence or a counter in memory) for work the same thread submits afterwards. So nothing here
 // waits for the GPU. Our own lists come from pools that grow while the GPU is behind, and work that
-// desktop D3D12 can't take yet (a list submitted again before its last run finished) is held back in
-// the queue's backlog, together with everything after it (queue_backlog.h).
+// desktop D3D12 can't take yet (a list submitted again before its last run finished, a dispatch whose
+// pipeline is still being made) is held back in the queue's backlog, together with everything after it
+// (queue_backlog.h).
 
 #include <stddef.h>
 
@@ -14,9 +15,11 @@
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
 #include "gpu/presenter.h"
+#include "gpu/shader_programs.h"
 #include "hle/d3d12/frame_pacing.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/deferred_dispatch.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 
@@ -36,23 +39,91 @@ static void* const* g_queue_table = nullptr;
 static ConsoleCommandQueue* g_slot_queues[GPU_MAX_QUEUES];
 static SRWLOCK g_slot_queues_lock = SRWLOCK_INIT;
 
-// A signal reached the desktop queue of `self`: other queues may hold back a wait it covers. A
-// backlog read without its lock is only a hint: a wait held back meanwhile follows its fence instead,
-// which the signal reaches without the CPU.
-static void wake_held_waits(const ConsoleCommandQueue* self) {
+// Has the queues other than `except` that hold work back look again at what it waits for. A backlog read
+// without its lock is only a hint: work held back meanwhile looks at what it waits for itself when it is.
+static void wake_backlogs(const ConsoleCommandQueue* except) {
     AcquireSRWLockShared(&g_slot_queues_lock);
     for (u32 s = 0; s < GPU_MAX_QUEUES; s++) {
         ConsoleCommandQueue* q = g_slot_queues[s];
-        if (q && q != self && q->backlog.event && *(volatile u32*)&q->backlog.count)
+        if (q && q != except && q->backlog.event && *(volatile u32*)&q->backlog.count)
             SetEvent(q->backlog.event);
     }
     ReleaseSRWLockShared(&g_slot_queues_lock);
 }
 
+// A signal reached the desktop queue of `self`: other queues may hold back a wait it covers (a wait held
+// back meanwhile follows its fence instead, which the signal reaches without the CPU).
+static void wake_held_waits(const ConsoleCommandQueue* self) {
+    wake_backlogs(self);
+}
+
+// A pipeline was made: queues may hold back a deferred dispatch waiting for it (one held back meanwhile
+// finds it made: holding back publishes the backlog's count before looking, see hold_deferred).
+void console_queues_wake() {
+    wake_backlogs(nullptr);
+}
+
 // --- the backlog -------------------------------------------------------------------------------------
 
+// Records a deferred dispatch whose pipeline is made (or failed) into a list of the queue's own, closed:
+// nullptr if there is nothing to run (the pipeline failed, logged; or no list). `*entry` is the list's
+// for gpu_list_pool_submitted. Queue lock held.
+static ID3D12CommandList* record_deferred(ConsoleCommandQueue* self, const DeferredDispatch* d, u32* entry) {
+    ID3D12GraphicsCommandList8* list =
+        gpu_list_pool_begin(&self->deferred_lists, gpu_queue_completed(self->slot), entry);
+    if (!list)
+        return nullptr;
+    bool recorded = deferred_dispatch_record(d, list);
+    HRESULT hr = list->Close();
+    if (FAILED(hr)) {
+        if (!gpu_device_lost(hr))
+            LOG_E("d3d12", "cannot record a deferred dispatch (0x%08lx); it is lost", (unsigned long)hr);
+        return nullptr;
+    }
+    return recorded ? list : nullptr; // one not submitted is taken again by the next begin
+}
+
+// Takes the texture uploads waiting (texture_sync) into a closed list of the queue's own: nullptr if
+// nothing was recorded. Tile mappings of reserved textures change on the desktop queue right away, so
+// the queue's next submission must be this list, or a count alone while `sources` names textures to
+// keep (texture_sync_record). Queue lock held, nothing held back before it.
+static ID3D12CommandList* take_uploads(ConsoleCommandQueue* self, TextureUploadSources* sources, u32* entry) {
+    sources->count = 0;
+    if (!texture_sync_pending())
+        return nullptr;
+    ID3D12GraphicsCommandList8* list =
+        gpu_list_pool_begin(&self->uploaders, gpu_queue_completed(self->slot), entry);
+    if (!list)
+        return nullptr;
+    self->scratch.slot = self->staging.slot = self->slot;
+    self->staging.upload = true;
+    bool recorded = texture_sync_record(self->desktop, list, sources, &self->scratch, &self->staging);
+    return SUCCEEDED(list->Close()) && recorded ? list : nullptr; // one not submitted is taken again
+}
+
+// The list take_uploads returned was submitted as queue submission `number`.
+static void uploads_submitted(ConsoleCommandQueue* self, u32 entry, u64 number) {
+    gpu_list_pool_submitted(&self->uploaders, entry, number);
+    gpu_ring_submitted(&self->scratch, number);
+    gpu_ring_submitted(&self->staging, number);
+}
+
+static void retire_upload_sources(const TextureUploadSources& sources) {
+    for (u32 i = 0; i < sources.count; i++)
+        gpu_retire(sources.resources[i]);
+}
+
+// When a held deferred dispatch stopped waiting for its pipeline: when the pipeline was made, or now if
+// it waited behind other held work since.
+static u64 deferred_held_until(const DeferredDispatch* d) {
+    u64 now = shader_wait_now_us();
+    u64 done = d->variant->done_us;
+    return done && done < now ? done : now;
+}
+
 // Hands one held-back op to the desktop queue. Queue lock held.
-static void run_op(ConsoleCommandQueue* self, BacklogOp& op) {
+static void run_op(BacklogOp& op, void* queue) {
+    ConsoleCommandQueue* self = (ConsoleCommandQueue*)queue;
     switch (op.kind) {
     case BACKLOG_EXECUTE:
         if (op.count) {
@@ -80,22 +151,77 @@ static void run_op(ConsoleCommandQueue* self, BacklogOp& op) {
             gpu_retire(op.planes[i].texture);
         break;
     }
+    case BACKLOG_DEFERRED: {
+        u32 entry;
+        ID3D12CommandList* list = record_deferred(self, op.deferred, &entry);
+        if (list) {
+            target_tiles_submit(self->desktop); // textures the dispatch uses get their tiles first
+            gpu_page_tables_submit(self->desktop);
+        }
+        gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
+        if (list)
+            gpu_list_pool_submitted(&self->deferred_lists, entry, op.number);
+        if (op.held_since)
+            console_pipeline_report_hold(op.deferred->pso, op.held_since, deferred_held_until(op.deferred));
+        deferred_dispatch_release(op.deferred);
+        break;
+    }
+    case BACKLOG_UPLOAD: { // everything before it is on the desktop queue: the list may be its next
+        TextureUploadSources sources;
+        u32 entry;
+        ID3D12CommandList* list = take_uploads(self, &sources, &entry);
+        if (list) {
+            target_tiles_submit(self->desktop);
+            gpu_page_tables_submit(self->desktop); // uploads may read title memory through the page tables
+        }
+        gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
+        if (list)
+            uploads_submitted(self, entry, op.number);
+        retire_upload_sources(sources);
+        break;
+    }
     }
 }
 
-static bool op_ready(const BacklogOp& op) {
-    if (op.kind == BACKLOG_WAIT)
+// Whether submission `number` of queue slot `slot` finished (or there is no such run: GPU_NO_QUEUE).
+static bool reached(u32 slot, u32 generation, u64 number) {
+    return slot == GPU_NO_QUEUE || gpu_queue_reached(slot, generation, number);
+}
+
+// Whether the run that execute and deferred ops wait for finished (or there is none).
+static bool after_reached(const BacklogOp& op) {
+    return reached(op.after_slot, op.after_generation, op.after);
+}
+
+static bool op_ready(const BacklogOp& op, void*) {
+    switch (op.kind) {
+    case BACKLOG_WAIT:
         return gpu_fence_wait_covered(op.fence, op.value);
-    return op.kind != BACKLOG_EXECUTE || op.after_slot == GPU_NO_QUEUE ||
-           gpu_queue_reached(op.after_slot, op.after_generation, op.after);
+    case BACKLOG_EXECUTE:
+        return after_reached(op);
+    case BACKLOG_DEFERRED:
+        return after_reached(op) && deferred_dispatch_ready(op.deferred);
+    default:
+        return true;
+    }
 }
 
 // Sets the backlog's event to follow what the first op waits for: the fence value of a wait, or the
-// run lists wait for. A signal queued meanwhile also sets it (wake_held_waits). Queue lock held.
+// run lists wait for. A signal queued meanwhile also sets it (wake_held_waits), and so does a pipeline
+// made for a deferred dispatch (console_queues_wake), which has no fence to follow. Queue lock held.
 static void arm(ConsoleCommandQueue* self, const BacklogOp& op) {
     QueueBacklog& b = self->backlog;
-    ID3D12Fence* fence = op.kind == BACKLOG_WAIT ? op.fence : gpu_queue_fence(op.after_slot);
-    u64 value = op.kind == BACKLOG_WAIT ? op.value : op.after;
+    ID3D12Fence* fence;
+    u64 value;
+    if (op.kind == BACKLOG_WAIT) {
+        fence = op.fence;
+        value = op.value;
+    } else if (!after_reached(op)) {
+        fence = gpu_queue_fence(op.after_slot);
+        value = op.after;
+    } else {
+        return;
+    }
     if (!b.event || (b.armed_fence == fence && b.armed_value == value))
         return; // (without an event SetEventOnCompletion would block)
     HRESULT hr = fence ? fence->SetEventOnCompletion(value, b.event) : E_FAIL;
@@ -120,17 +246,15 @@ static void disarm_if_fired(QueueBacklog& b) {
     }
 }
 
-// Hands held-back work to the desktop queue, in order, as far as it can go without waiting. Queue lock
-// held.
+// Hands held-back work to the desktop queue, in order, as far as it can go without waiting. What the
+// first op waits for can arrive between the look that found it missing and arm(), which then finds
+// nothing left to follow (a run finished meanwhile): so it looks again once armed, and goes on if it came.
+// Queue lock held.
 static void backlog_run(ConsoleCommandQueue* self) {
-    QueueBacklog& b = self->backlog;
-    while (BacklogOp* op = backlog_front(&b)) {
-        if (!op_ready(*op)) {
-            arm(self, *op);
-            return;
-        }
-        run_op(self, *op);
-        backlog_pop(&b);
+    while (BacklogOp* waiting = backlog_run_ready(&self->backlog, op_ready, run_op, self)) {
+        arm(self, *waiting);
+        if (!op_ready(*waiting, self))
+            return; // armed, or a pipeline's end wakes it (console_queues_wake)
     }
 }
 
@@ -147,9 +271,11 @@ static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
 // goes away, or without memory to hold more back. Queue lock held.
 static void backlog_drain(ConsoleCommandQueue* self) {
     while (BacklogOp* op = backlog_front(&self->backlog)) {
-        if (op->kind == BACKLOG_EXECUTE && !op_ready(*op))
+        if ((op->kind == BACKLOG_EXECUTE || op->kind == BACKLOG_DEFERRED) && !after_reached(*op))
             gpu_queue_wait(op->after_slot, op->after);
-        run_op(self, *op);
+        if (op->kind == BACKLOG_DEFERRED)
+            deferred_dispatch_wait(op->deferred); // workers never wait for queues: this ends
+        run_op(*op, self);
         backlog_pop(&self->backlog);
     }
 }
@@ -179,7 +305,7 @@ static BacklogOp* hold_back(ConsoleCommandQueue* self) {
     } else if (b.count == 256) {
         LOG_W("d3d12",
               "a queue holds back %u submissions: what the first waits for doesn't come (a fence "
-              "value, or the last run of a list submitted again)",
+              "value, the last run of a list submitted again, or the pipeline of a deferred dispatch)",
               b.count);
     }
     return op;
@@ -268,37 +394,39 @@ static void queue_destroy(void* object) {
     gpu_queue_unregister(queue->slot);
     gpu_list_pool_release(&queue->writers);
     gpu_list_pool_release(&queue->uploaders);
+    gpu_list_pool_release(&queue->deferred_lists);
     gpu_ring_release(&queue->scratch);
     gpu_ring_release(&queue->staging);
 }
 
-// Texture contents waiting for upload from title memory go first, from a list of the queue's own.
-// Queue lock held.
+// Texture contents waiting for upload from title memory go first, from a list of the queue's own. A
+// queue holding work back takes them only when its backlog reaches them (BACKLOG_UPLOAD): taken now, the
+// tile mappings would change ahead of the held work, and other queues, which the title doesn't sync with
+// this one for CPU-written textures, would find nothing pending and sample textures the held list hasn't
+// filled yet. Left pending, the next submission on a queue holding nothing takes them first. Queue lock
+// held.
 static void upload_textures(ConsoleCommandQueue* self) {
     if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || !texture_sync_pending())
         return;
-    u32 entry;
-    ID3D12GraphicsCommandList8* list =
-        gpu_list_pool_begin(&self->uploaders, gpu_queue_completed(self->slot), &entry);
-    if (!list)
-        return;
+    if (self->backlog.count) {
+        if (backlog_back(&self->backlog)->kind == BACKLOG_UPLOAD)
+            return; // that one takes whatever is pending when it runs
+        if (BacklogOp* op = hold_back(self)) {
+            op->kind = BACKLOG_UPLOAD;
+            op->number = gpu_queue_reserve(self->slot);
+            return; // (the backlog's front isn't ready: queue_execute_command_lists ran it first)
+        }
+        // out of memory to hold it back: the backlog was handed over, so it goes now
+    }
     TextureUploadSources sources;
-    self->scratch.slot = self->staging.slot = self->slot;
-    self->staging.upload = true;
-    bool recorded = texture_sync_record(self->desktop, list, &sources, &self->scratch, &self->staging);
-    if (SUCCEEDED(list->Close()) && recorded) {
-        ID3D12CommandList* lists[] = {list};
-        u64 number = submit(self, 1, lists, GPU_NO_QUEUE, 0, 0); // uploads may read title memory through
-                                                                 // the page tables, submitted first
-        gpu_list_pool_submitted(&self->uploaders, entry, number);
-        gpu_ring_submitted(&self->scratch, number);
-        gpu_ring_submitted(&self->staging, number);
-    } else if (sources.count) {
+    u32 entry;
+    ID3D12CommandList* list = take_uploads(self, &sources, &entry);
+    if (list) // (submit() puts the page table work first: uploads may read title memory through it)
+        uploads_submitted(self, entry, submit(self, 1, &list, GPU_NO_QUEUE, 0, 0));
+    else if (sources.count)
         submit(self, 0, nullptr, GPU_NO_QUEUE, 0, 0); // tile mapping changes alone: counted so their
                                                       // textures stay
-    }
-    for (u32 i = 0; i < sources.count; i++)
-        gpu_retire(sources.resources[i]);
+    retire_upload_sources(sources);
 }
 
 static HRESULT WINAPI queue_copy_page_mappings_x(ConsoleCommandQueue*, D3D12_GPU_VIRTUAL_ADDRESS destination,
@@ -352,6 +480,45 @@ static u64 flush(ConsoleCommandQueue* self, SubmitBatch* b, u64 last) {
     return number;
 }
 
+// A deferred dispatch to the desktop queue, in order with the submissions: recorded and submitted now if
+// its pipeline is made (or failed) and nothing is held back, else held back until it is (and until the
+// run `batch` waits for, which it takes over: what follows is behind it). Returns the queue submission
+// it is, or `last` if nothing was submitted. Queue lock held.
+static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, SubmitBatch* batch, u64 last) {
+    u32 after_slot = batch->after_slot;
+    batch->after_slot = GPU_NO_QUEUE;
+    bool ready = reached(after_slot, batch->after_generation, batch->after) && deferred_dispatch_ready(d);
+    BacklogOp* op = ready && !self->backlog.count ? nullptr : hold_back(self);
+    if (op) {
+        op->kind = BACKLOG_DEFERRED;
+        op->after_slot = after_slot;
+        op->after_generation = batch->after_generation;
+        op->after = batch->after;
+        deferred_dispatch_add_ref(d);
+        op->deferred = d;
+        op->held_since = deferred_dispatch_ready(d) ? 0 : shader_wait_now_us();
+        u64 number = gpu_queue_reserve(self->slot);
+        op->number = number;
+        // The pipeline's end looks at the backlog's count after its state (finish_variant): with the
+        // count published before the state is read here, one of the two sees the other.
+        MemoryBarrier();
+        backlog_run(self); // runs what is ready by now (the op may be gone after)
+        return number;
+    }
+    if (!ready) { // out of memory to hold it back (the backlog was handed over): waited for here
+        if (!reached(after_slot, batch->after_generation, batch->after))
+            gpu_queue_wait(after_slot, batch->after);
+        deferred_dispatch_wait(d);
+    }
+    u32 entry;
+    ID3D12CommandList* list = record_deferred(self, d, &entry);
+    if (!list)
+        return last;
+    u64 number = submit(self, 1, &list, GPU_NO_QUEUE, 0, 0);
+    gpu_list_pool_submitted(&self->deferred_lists, entry, number);
+    return number;
+}
+
 // Each console list runs its parts in order, with the fence signals and waits between them. A console
 // list can be submitted again while it still runs; desktop lists can't, so that run is held back until
 // the one before finished (the same list twice in one call is the same case).
@@ -397,12 +564,18 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             if (s + 1 == list->segment_count)
                 break;
             last = flush(self, &b, last);
-            if (seg.sync == LIST_SYNC_SIGNAL) {
+            switch (seg.sync) {
+            case LIST_SYNC_SIGNAL:
                 fence_op(self, BACKLOG_SIGNAL, seg.fence, seg.value);
-            } else {
+                break;
+            case LIST_SYNC_WAIT:
                 if (seg.counter)
                     console_counter_wait(seg.counter, seg.value);
                 fence_op(self, BACKLOG_WAIT, seg.fence, seg.value);
+                break;
+            case LIST_SYNC_DEFERRED:
+                last = submit_deferred(self, seg.deferred, &b, last);
+                break;
             }
         }
     }
@@ -754,8 +927,9 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
         g_slot_queues[queue->slot] = queue;
         ReleaseSRWLockExclusive(&g_slot_queues_lock);
     }
-    queue->writers.type = queue->uploaders.type = desc->Type;
+    queue->writers.type = queue->uploaders.type = queue->deferred_lists.type = desc->Type;
     queue->writers.name = "fence value writes";
     queue->uploaders.name = "texture uploads";
+    queue->deferred_lists.name = "deferred dispatches";
     return console_return(queue, iid, out);
 }

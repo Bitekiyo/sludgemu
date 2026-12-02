@@ -1098,6 +1098,8 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
         v->state = VARIANT_BUILDING;
         v->builder = builder;
         v->wait_ran_out = false;
+        v->held = 0;
+        v->done_us = 0;
         v->desktop = nullptr;
         v->signature = nullptr;
         InterlockedIncrement(&pso->variant_count); // publishes it, filled in
@@ -1115,8 +1117,14 @@ static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
     v->signature = signature;
     v->desktop = desktop;
+    v->done_us = shader_wait_now_us();
     InterlockedExchange((volatile LONG*)&v->state, desktop ? VARIANT_READY : VARIANT_FAILED);
     WakeByAddressAll((void*)&v->state);
+    // Queues holding dispatches back for it take them on (after the state, which they look at).
+    if (InterlockedExchange(&v->held, 0)) {
+        shader_hold_end();
+        console_queues_wake();
+    }
 }
 
 // Builds an added variant. Runs on worker threads; the programs are ready.
@@ -1187,6 +1195,18 @@ static bool wait_variant(PipelineVariant* v, u64 deadline_us) {
     }
 }
 
+// How long the driver is expected to take over a compute pipeline, in milliseconds: the longest it took
+// before (the pipeline book), else a guess from the code size (the driver's time grows with the program:
+// about 10 bytes of console code per millisecond for the largest).
+static u64 variant_estimate(const ConsolePipelineState* pso) {
+    if (!pso->compute)
+        return 0;
+    u32 ms = pipeline_book_driver_ms(pso->identity);
+    if (ms)
+        return ms;
+    return pso->programs[0] ? pso->programs[0]->code_size / 10 : 0;
+}
+
 // A new variant a draw needs, built on a worker ahead of other work.
 static PipelineVariant* request_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
     bool added;
@@ -1201,7 +1221,7 @@ static PipelineVariant* request_variant(ConsolePipelineState* pso, const Pipelin
     }
     job->pso = pso;
     job->variant = v;
-    if (!gpu_job_queue(variant_job, job)) {
+    if (!gpu_job_queue(variant_job, job, !pso->compute, variant_estimate(pso))) {
         console_release(pso);
         free(job);
         finish_variant(v, nullptr, nullptr);
@@ -1349,6 +1369,85 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
     if (desktop)
         remember_dispatched(pso, find_variant(pso, variant_key(pso, outputs)));
     return desktop;
+}
+
+// --- deferred dispatches -----------------------------------------------------------------------------
+
+// GPU work waits for `v` from now on: counted once as a stall of the title until it is made. The count is
+// taken before the flag that says it was, so finish_variant (which clears the flag after publishing the
+// state) never ends a hold not begun. A variant made meanwhile may have found the flag clear: the hold
+// ends here then, and so does finish_variant's wake, which queues may need: other threads saw the flag
+// set and deferred their dispatches without holding the variant themselves.
+static void hold_variant(PipelineVariant* v) {
+    if (v->held)
+        return;
+    shader_hold_begin();
+    if (InterlockedExchange(&v->held, 1) != 0) {
+        shader_hold_end(); // held by another thread meanwhile
+        return;
+    }
+    if (v->state != VARIANT_BUILDING && InterlockedExchange(&v->held, 0) != 0) {
+        shader_hold_end();
+        console_queues_wake();
+    }
+}
+
+PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, PipelineRequest* out) {
+    if (pso && pso->twin)
+        pso = pso->twin;
+    out->pso = pso;
+    out->variant = nullptr;
+    out->desktop = nullptr;
+    out->signature = nullptr;
+    if (!pso || !desktop_signature_exists(pso))
+        return PIPELINE_UNAVAILABLE;
+    // The programs first, as console_pipeline_desktop waits for them (dispatches wait for good).
+    ShaderWait wait = {};
+    bool begun = false;
+    ShaderWaitResult r = programs_ready(pso) ? SHADER_WAIT_READY : wait_programs(pso, &wait, &begun);
+    if (begun) {
+        shader_wait_end(&wait);
+        report_wait(pso, shader_wait_now_us() - wait.start_us);
+    }
+    if (r != SHADER_WAIT_READY)
+        return PIPELINE_UNAVAILABLE;
+    PipelineOutputs key = variant_key(pso, nullptr);
+    PipelineVariant* v = find_variant(pso, key);
+    if (!v)
+        v = request_variant(pso, key); // queued as urgent work
+    if (!v)
+        return PIPELINE_UNAVAILABLE;
+    out->variant = v;
+    if (v->state == VARIANT_BUILDING) {
+        // One built ahead is made at background speed (urgent jobs run at full speed already).
+        if (v->builder)
+            gpu_job_hurry(v->builder);
+        hold_variant(v);
+        if (v->state == VARIANT_BUILDING)
+            return PIPELINE_BUILDING;
+    }
+    if (v->state != VARIANT_READY)
+        return PIPELINE_UNAVAILABLE;
+    remember_dispatched(pso, v);
+    out->desktop = v->desktop;
+    out->signature = v->signature;
+    return PIPELINE_MADE;
+}
+
+void console_pipeline_dispatched(ConsolePipelineState* pso, const PipelineVariant* variant) {
+    remember_dispatched(pso, variant);
+}
+
+void console_pipeline_report_hold(const ConsolePipelineState* pso, u64 since_us, u64 until_us) {
+    if (until_us < since_us + 50000)
+        return;
+    const ShaderProgram* cs = pso->programs[0];
+    u64 ahead = since_us > pso->created_us ? since_us - pso->created_us : 0;
+    LOG_I("d3d12",
+          "a queue held a dispatch %llu ms for pipeline %p (program %016llx) to be made, created %llu ms "
+          "before the hold",
+          (unsigned long long)((until_us - since_us) / 1000), (const void*)pso,
+          cs ? (unsigned long long)cs->key : 0ull, (unsigned long long)(ahead / 1000));
 }
 
 // --- desktop pipelines drawn before ------------------------------------------------------------------

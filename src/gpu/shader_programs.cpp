@@ -51,12 +51,26 @@ struct Worker {
     bool burst; // one of the burst workers (ShaderSchedule::burst_workers)
 };
 
-static UrgentLane g_urgent;
-static ShaderJobHeap g_background; // cheapest (least code) first
-static ShaderJobHeap g_slow;       // background jobs known to take a second or more (SHADER_COST_SLOW)
-static ShaderJobHeap g_compiles;   // translated programs waiting for memory to compile in, least HLSL first
+// Urgent work in two lanes, compute first: a dispatch never goes without its pipeline (it waits, or the
+// GPU work after it is held back), while draws skip what isn't built and make it urgent as they do. A
+// scene's first frames skip hundreds of draws, and dispatches queued behind those builds waited for
+// tens of seconds for pipelines the driver makes in milliseconds.
+//
+// Compute work runs longest first. A frame's held GPU work goes on only once every pipeline it waits for
+// is made, so what counts is when the last of them is: started last, the few largest (seconds each)
+// would run alone at the end while the other workers idle. Programs come before pipelines (a pipeline
+// needs its programs, and translations are quick).
+static ShaderJobHeap g_urgent_compute; // by cost: programs at 0, pipelines at URGENT_COST_MAX - estimate
+static UrgentLane g_urgent_graphics;
+#define URGENT_COST_MAX ((1ull << 24) - 1) // the job heap's cost range
+static ShaderJobHeap g_background;         // cheapest (least code) first
+static ShaderJobHeap g_slow;     // background jobs known to take a second or more (SHADER_COST_SLOW)
+static ShaderJobHeap g_compiles; // translated programs waiting for memory to compile in, least HLSL first
 static SRWLOCK g_job_lock = SRWLOCK_INIT;
+// Workers sleep on g_job_ready, burst workers (urgent work only) on g_urgent_ready: background work
+// wakes only threads that may take it.
 static CONDITION_VARIABLE g_job_ready = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE g_urgent_ready = CONDITION_VARIABLE_INIT;
 static Worker g_workers[SHADER_MAX_THREADS]; // the workers, then the burst workers
 static ShaderSchedule g_schedule;
 static u32 g_worker_count;
@@ -67,11 +81,16 @@ static u32 g_slow_slots;         // slow jobs at once at most (shader_slow_slots
 static u64 g_compile_in_flight;  // the estimated memory of the compiles running (under g_job_lock)
 static bool g_ready;
 
-// The title's waits (gpu/shader_schedule.h has the budget). Under g_job_lock: the workers' decision to
-// sleep (fewer background jobs when no title thread waits) and a wait's start, which wakes them, are
-// ordered.
+// The title's waits (gpu/shader_schedule.h has the budget) and GPU work held back for pipelines being
+// made (shader_hold_begin): either stalls the title, and no background job starts meanwhile. Under
+// g_job_lock: the workers' decision to sleep and the stall's end, which wakes them, are ordered.
 static ShaderWaitBudget g_wait_budget;
 static u32 g_title_waits; // waits running
+static u32 g_gpu_holds;   // pipelines GPU work is held back for
+
+static bool title_stalled() {
+    return g_title_waits != 0 || g_gpu_holds != 0;
+}
 static LARGE_INTEGER g_clock_start, g_clock_frequency;
 
 // Jobs to queue once a program is built (shader_program_then).
@@ -162,49 +181,67 @@ void gpu_job_hurry(u32 token) {
 
 // --- queues ---
 
-static bool queues_empty() {
-    return !g_urgent.count && !g_background.count && !g_slow.count && !g_compiles.count;
+static u32 urgent_count() {
+    return g_urgent_compute.count + g_urgent_graphics.count;
 }
 
-// Under g_job_lock. False if the queue is full.
-static bool push_job(const ShaderJob& job, bool urgent, u64 cost) {
+static bool queues_empty() {
+    return !urgent_count() && !g_background.count && !g_slow.count && !g_compiles.count;
+}
+
+// Wakes a thread for new work: urgent work any thread takes (a worker may be free, or only a burst
+// worker), background work only a worker.
+static void wake_for(bool urgent) {
+    WakeConditionVariable(&g_job_ready);
+    if (urgent)
+        WakeConditionVariable(&g_urgent_ready);
+}
+
+// Under g_job_lock. False if the lane is full. `estimate`: how long a compute job is expected to take
+// (any unit, larger first; programs 0, they go first).
+static bool push_urgent(const ShaderJob& job, bool compute, u64 estimate) {
+    if (compute) {
+        if (estimate >= URGENT_COST_MAX)
+            estimate = URGENT_COST_MAX - 1;
+        return shader_job_heap_push(&g_urgent_compute, job, job.program ? 0 : URGENT_COST_MAX - estimate);
+    }
+    if (g_urgent_graphics.count == JOB_CAPACITY)
+        return false;
+    g_urgent_graphics.jobs[(g_urgent_graphics.head + g_urgent_graphics.count) % JOB_CAPACITY] = job;
+    g_urgent_graphics.count++;
+    return true;
+}
+
+// Under g_job_lock. False if the queue is full. Urgent programs go to the lane of their stage, urgent
+// functions to the compute lane unless `graphics`; `cost` is a compute function's estimate then.
+static bool push_job(const ShaderJob& job, bool urgent, u64 cost, bool graphics = false) {
     if (!g_active && queues_empty())
         QueryPerformanceCounter(&g_stats.start);
     if (!urgent && (cost & SHADER_COST_SLOW))
         return shader_job_heap_push(&g_slow, job, cost & ~SHADER_COST_SLOW);
     if (!urgent)
         return shader_job_heap_push(&g_background, job, cost);
-    if (g_urgent.count == JOB_CAPACITY)
-        return false;
-    g_urgent.jobs[(g_urgent.head + g_urgent.count) % JOB_CAPACITY] = job;
-    g_urgent.count++;
-    return true;
+    return push_urgent(job, job.program ? job.program->stage == SHADER_COMPUTE : !graphics, cost);
 }
 
 // Background jobs cost `cost` (programs: their code size; functions: 0, they are quick; SHADER_COST_SLOW
 // marks slow ones).
-static bool queue(const ShaderJob& job, bool urgent, u64 cost) {
+static bool queue(const ShaderJob& job, bool urgent, u64 cost, bool graphics = false) {
     if (!g_ready)
         return false;
     AcquireSRWLockExclusive(&g_job_lock);
-    bool queued = push_job(job, urgent, cost);
-    // Compute work queued while the title waits is for the burst workers too (shader_pick).
-    bool burst =
-        queued && !urgent && (cost & ~SHADER_COST_SLOW) < SHADER_GRAPHICS_COST_CLASS && g_title_waits != 0;
+    bool queued = push_job(job, urgent, cost, graphics);
     ReleaseSRWLockExclusive(&g_job_lock);
     if (!queued) {
         LOG_E("gpu", "GPU job queue full; job dropped");
         return false;
     }
-    if (burst)
-        WakeAllConditionVariable(&g_job_ready);
-    else
-        WakeConditionVariable(&g_job_ready);
+    wake_for(urgent);
     return true;
 }
 
-bool gpu_job_queue(void (*run)(void* context), void* context) {
-    return queue({nullptr, run, context}, true, 0);
+bool gpu_job_queue(void (*run)(void* context), void* context, bool graphics, u64 estimate) {
+    return queue({nullptr, run, context}, true, estimate, graphics);
 }
 
 bool gpu_job_queue_background(void (*run)(void* context), void* context, u64 cost) {
@@ -228,7 +265,7 @@ static void hurry(ShaderProgram* p) {
         queued = p->urgent_queued = push_job({p, nullptr, nullptr}, true, 0); // else asked again by the wait
     ReleaseSRWLockExclusive(&g_job_lock);
     if (queued)
-        WakeConditionVariable(&g_job_ready);
+        wake_for(true);
 }
 
 // Compiles nothing waits for take only commit the system can spare: they leave room for the title to
@@ -258,16 +295,14 @@ static ShaderQueueState queue_state(bool burst_worker) {
     ShaderQueueState s;
     ShaderJob cheapest;
     ShaderLane lane = background_lane();
-    s.urgent_queued = g_urgent.count;
+    s.urgent_queued = urgent_count();
     // Slow jobs past their slots don't count: none of them may start.
     s.background_queued =
         lane == LANE_NONE ? 0 : g_background.count + (g_slow_running < g_slow_slots ? g_slow.count : 0);
     s.background_running = g_background_running;
     s.background_slots = g_schedule.background_slots;
-    s.workers = g_schedule.workers;
     s.burst_worker = burst_worker;
-    s.background_compute = lane != LANE_NONE && lane_top_cost(lane) < SHADER_GRAPHICS_COST_CLASS;
-    s.title_waiting = g_title_waits != 0;
+    s.title_waiting = title_stalled();
     s.compile_waiting = shader_job_heap_peek(&g_compiles, &cheapest);
     s.compile_cost = s.compile_waiting ? cheapest.program->compile_cost : 0;
     s.compile_in_flight = g_compile_in_flight;
@@ -301,14 +336,17 @@ static ShaderPick take_job(ShaderJob* job, bool burst_worker, bool* compute, boo
     *compute = lane != LANE_NONE && lane_top_cost(lane) < SHADER_GRAPHICS_COST_CLASS;
     *slow = lane == LANE_SLOW;
     switch (pick) {
-    case PICK_URGENT:
-        *job = g_urgent.jobs[g_urgent.head];
-        g_urgent.head = (g_urgent.head + 1) % JOB_CAPACITY;
-        g_urgent.count--;
+    case PICK_URGENT: {
+        if (!shader_job_heap_pop(&g_urgent_compute, job)) {
+            *job = g_urgent_graphics.jobs[g_urgent_graphics.head];
+            g_urgent_graphics.head = (g_urgent_graphics.head + 1) % JOB_CAPACITY;
+            g_urgent_graphics.count--;
+        }
         // Queued again from here on if it is put aside and a thread blocks on it.
         if (job->program)
             job->program->urgent_queued = false;
         break;
+    }
     case PICK_BACKGROUND:
         shader_job_heap_pop(lane == LANE_SLOW ? &g_slow : &g_background, job);
         if (lane == LANE_SLOW)
@@ -342,8 +380,8 @@ u64 shader_wait_now_us() {
     return ticks / f * 1000000 + ticks % f * 1000000 / f;
 }
 
-// The background jobs running when the title starts to wait go on at full speed: the title is stalled,
-// and what it created recently, which they build, is what it waits for next.
+// The background jobs running when the title becomes stalled go on at full speed: they can't be
+// stopped, and the sooner they end, the sooner their workers take what the title waits for.
 static void raise_background_workers() {
     for (u32 i = 0; i < g_worker_count; i++) {
         Worker& w = g_workers[i];
@@ -354,18 +392,28 @@ static void raise_background_workers() {
     }
 }
 
+// The title stalls on a build (`*stall` counts it), under g_job_lock: true if it wasn't before.
+static bool stall_begin(u32* stall) {
+    bool first = !title_stalled();
+    (*stall)++;
+    return first;
+}
+
+// A stall ends, under g_job_lock: true if the title runs freely again, and background work may start.
+static bool stall_end(u32* stall) {
+    if (*stall)
+        (*stall)--;
+    return !title_stalled();
+}
+
 void shader_wait_begin(ShaderWait* wait, bool dispatch) {
     wait->start_us = shader_wait_now_us();
     AcquireSRWLockExclusive(&g_job_lock);
     wait->deadline_us = shader_wait_budget_begin(&g_wait_budget, wait->start_us, dispatch);
-    bool first = wait->deadline_us && g_title_waits++ == 0;
+    bool first = wait->deadline_us && stall_begin(&g_title_waits);
     ReleaseSRWLockExclusive(&g_job_lock);
-    // Background work gets more workers while the title waits, the burst workers included (shader_pick):
-    // all are woken, and those without work sleep again.
-    if (first) {
+    if (first)
         raise_background_workers();
-        WakeAllConditionVariable(&g_job_ready);
-    }
 }
 
 void shader_wait_end(ShaderWait* wait) {
@@ -374,8 +422,26 @@ void shader_wait_end(ShaderWait* wait) {
     u64 now = shader_wait_now_us();
     AcquireSRWLockExclusive(&g_job_lock);
     shader_wait_budget_end(&g_wait_budget, now);
-    --g_title_waits;
+    bool resumed = stall_end(&g_title_waits);
     ReleaseSRWLockExclusive(&g_job_lock);
+    if (resumed)
+        WakeConditionVariable(&g_job_ready); // the background work held back meanwhile
+}
+
+void shader_hold_begin() {
+    AcquireSRWLockExclusive(&g_job_lock);
+    bool first = stall_begin(&g_gpu_holds);
+    ReleaseSRWLockExclusive(&g_job_lock);
+    if (first)
+        raise_background_workers();
+}
+
+void shader_hold_end() {
+    AcquireSRWLockExclusive(&g_job_lock);
+    bool resumed = stall_end(&g_gpu_holds);
+    ReleaseSRWLockExclusive(&g_job_lock);
+    if (resumed)
+        WakeConditionVariable(&g_job_ready); // the background work held back meanwhile
 }
 
 u32 shader_wait_ms_left(u64 deadline_us) {
@@ -1006,26 +1072,23 @@ static DWORD WINAPI worker_main(void* param) {
         // Compiles waiting for memory are looked at again now and then: commit other processes and
         // the title give back wakes no one.
         bool compute, slow;
+        CONDITION_VARIABLE* ready = w.burst ? &g_urgent_ready : &g_job_ready;
         while ((pick = take_job(&job, w.burst, &compute, &slow)) == PICK_NOTHING)
-            SleepConditionVariableSRW(&g_job_ready, &g_job_lock, g_compiles.count ? 500 : INFINITE, 0);
+            SleepConditionVariableSRW(ready, &g_job_lock, g_compiles.count && !w.burst ? 500 : INFINITE, 0);
         bool background = pick != PICK_URGENT;
-        // Background work runs at full speed while the title waits (it is stalled anyway), and compute
-        // work always does: dispatches wait until it is done.
-        bool full_speed = !background || compute || g_title_waits != 0;
-        bool counted = background && !w.burst; // burst workers don't take the workers' slots
+        // Background work runs at full speed while the title is stalled (its job can't be stopped, and
+        // the sooner it ends the sooner its worker is free), and compute work always does: dispatches
+        // need it.
+        bool full_speed = !background || compute || title_stalled();
         g_active++;
-        if (counted)
+        if (background)
             g_background_running++;
-        // Queuing wakes one worker, and the end of a job brings back only the worker that ran it: one
-        // that finds more work than its own wakes the next. Work for the burst workers wakes them all,
-        // as one woken may be a worker without a free slot.
-        bool burst_more = shader_pick(queue_state(true)) == PICK_BACKGROUND;
-        bool more = burst_more || shader_pick(queue_state(false)) != PICK_NOTHING;
+        // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
+        // that finds more work than its own wakes the next.
+        ShaderPick next = shader_pick(queue_state(false));
         ReleaseSRWLockExclusive(&g_job_lock);
-        if (burst_more)
-            WakeAllConditionVariable(&g_job_ready);
-        else if (more)
-            WakeConditionVariable(&g_job_ready);
+        if (next != PICK_NOTHING)
+            wake_for(next == PICK_URGENT);
 
         begin_job(w, full_speed);
         if (pick == PICK_COMPILE)
@@ -1038,7 +1101,7 @@ static DWORD WINAPI worker_main(void* param) {
 
         AcquireSRWLockExclusive(&g_job_lock);
         g_active--;
-        if (counted)
+        if (background)
             g_background_running--;
         if (slow)
             g_slow_running--;
@@ -1317,10 +1380,11 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
         return false;
     }
     choose_backend(device);
-    g_urgent.jobs = (ShaderJob*)calloc(JOB_CAPACITY, sizeof(ShaderJob));
+    g_urgent_graphics.jobs = (ShaderJob*)calloc(JOB_CAPACITY, sizeof(ShaderJob));
     g_programs = (ShaderProgram**)calloc(PROGRAM_TABLE_SIZE, sizeof(ShaderProgram*));
-    if (!g_urgent.jobs || !g_programs || !shader_job_heap_init(&g_background, JOB_CAPACITY) ||
-        !shader_job_heap_init(&g_slow, JOB_CAPACITY) || !shader_job_heap_init(&g_compiles, JOB_CAPACITY))
+    if (!g_urgent_graphics.jobs || !shader_job_heap_init(&g_urgent_compute, JOB_CAPACITY) || !g_programs ||
+        !shader_job_heap_init(&g_background, JOB_CAPACITY) || !shader_job_heap_init(&g_slow, JOB_CAPACITY) ||
+        !shader_job_heap_init(&g_compiles, JOB_CAPACITY))
         return false;
     QueryPerformanceFrequency(&g_clock_frequency);
     QueryPerformanceCounter(&g_clock_start);
@@ -1370,12 +1434,14 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
               "shader workers: cannot lower their priority, efficiency mode or memory priority (error %lu); "
               "background work competes with the title",
               GetLastError());
-    LOG_I("gpu",
-          "shader workers: %u, background work on at most %u of them (graphics work at the lowest priority, "
-          "efficiency mode), %u more for compute work while the title waits, slow pipelines on at most %u; "
-          "compiles started while their estimated memory fits %llu MiB",
-          g_schedule.workers, g_schedule.background_slots, g_schedule.burst_workers, g_slow_slots,
-          (unsigned long long)(g_schedule.compile_budget >> 20));
+    LOG_I(
+        "gpu",
+        "shader workers: %u, background work on at most %u of them (graphics work at the lowest priority, "
+        "efficiency mode) while the title isn't stalled on a build, %u more for urgent work, slow pipelines "
+        "on at most %u; "
+        "compiles started while their estimated memory fits %llu MiB",
+        g_schedule.workers, g_schedule.background_slots, g_schedule.burst_workers, g_slow_slots,
+        (unsigned long long)(g_schedule.compile_budget >> 20));
     return true;
 }
 

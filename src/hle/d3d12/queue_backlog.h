@@ -13,31 +13,41 @@
 // last run finished, so a console list submitted again while it still runs is held back here, and so is
 // everything submitted to the queue after it, to keep the queue's order. So is a fence wait nothing
 // queued ends yet (gpu_fence_wait_covered): only the CPU or work submitted later can, and the desktop
-// queue must not hold such waits. The held-back work reaches the desktop queue, in order, as soon as
-// what it waits for is there: on the next call into the queue or from a thread pool wait, whichever
-// comes first.
+// queue must not hold such waits. So is a deferred dispatch whose desktop pipeline is still being made
+// (deferred_dispatch.h): the GPU work after it may need what it writes. The held-back work reaches the
+// desktop queue, in order, as soon as what it waits for is there: on the next call into the queue or from
+// a thread pool wait (a fence's or the pipeline's), whichever comes first. Texture uploads a held queue
+// would take are taken when the backlog reaches them instead (BACKLOG_UPLOAD): taken earlier, their tile
+// mappings would change ahead of the held work and other queues would find nothing left to upload while
+// the upload list still waits.
 
 enum BacklogKind : u8 {
-    BACKLOG_EXECUTE, // lists (or none: just counted), then the queue's submission count
-    BACKLOG_SIGNAL,  // desktop fence signal
-    BACKLOG_WAIT,    // desktop fence wait (held while not covered)
-    BACKLOG_PRESENT, // a console present
+    BACKLOG_EXECUTE,  // lists (or none: just counted), then the queue's submission count
+    BACKLOG_SIGNAL,   // desktop fence signal
+    BACKLOG_WAIT,     // desktop fence wait (held while not covered)
+    BACKLOG_PRESENT,  // a console present
+    BACKLOG_DEFERRED, // a deferred dispatch (held while its pipeline is being made), then the count
+    BACKLOG_UPLOAD,   // the texture uploads waiting by then (texture_sync), then the count
 };
+
+struct DeferredDispatch;
 
 #define BACKLOG_LISTS 64 // lists per execute (longer submissions are split, which keeps their order)
 
 struct BacklogOp {
     BacklogKind kind;
     u32 count; // EXECUTE: lists; PRESENT: planes
-    // EXECUTE: the lists run once submission `after` of queue slot `after_slot` finished (GPU_NO_QUEUE:
-    // no such run); `after_generation` tells whether the slot still holds that queue.
+    // EXECUTE, DEFERRED: the work runs once submission `after` of queue slot `after_slot` finished
+    // (GPU_NO_QUEUE: no such run); `after_generation` tells whether the slot still holds that queue.
     u32 after_slot;
     u32 after_generation;
     u64 after;
-    u64 number;         // EXECUTE: the queue submission reserved for it (gpu_queue_reserve)
+    u64 number;         // EXECUTE, DEFERRED, UPLOAD: the queue submission reserved (gpu_queue_reserve)
     ID3D12Fence* fence; // SIGNAL / WAIT: referenced
     u64 value;
-    u64 token;                               // PRESENT: the console frame token
+    DeferredDispatch* deferred; // DEFERRED: referenced
+    u64 held_since;             // DEFERRED: when it was held for its pipeline (shader_wait_now_us), or 0
+    u64 token;                  // PRESENT: the console frame token
     ID3D12CommandList* lists[BACKLOG_LISTS]; // EXECUTE: referenced
     PresentPlane planes[PRESENT_MAX_PLANES]; // PRESENT: textures referenced
 };
@@ -60,7 +70,17 @@ inline BacklogOp* backlog_front(QueueBacklog* b) {
     return b->count ? &b->ops[b->first] : nullptr;
 }
 
+inline BacklogOp* backlog_back(QueueBacklog* b) {
+    return b->count ? &b->ops[(b->first + b->count - 1) % b->capacity] : nullptr;
+}
+
 void backlog_pop(QueueBacklog* b);
+
+// Runs the ops from the front, in order, while `ready` says the front one may go, and pops each after
+// `run`; stops at the first that may not: everything after it waits too, ready or not (a later signal
+// or present never passes held work). Returns the op it stopped at, or nullptr once the backlog is empty.
+BacklogOp* backlog_run_ready(QueueBacklog* b, bool (*ready)(const BacklogOp& op, void* context),
+                             void (*run)(BacklogOp& op, void* context), void* context);
 
 // Frees the op storage (the ops must have been run or released).
 void backlog_free(QueueBacklog* b);

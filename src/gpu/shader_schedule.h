@@ -4,13 +4,17 @@
 // gpu/shader_programs runs them.
 //
 // Background work (programs titles merely created, pipelines built ahead) yields to the title: it may
-// take only part of the workers, so work a draw waits for always finds one free (a running compile
+// take only part of the workers, so work the title needs always finds one free (a running compile
 // can't be interrupted), it runs cheapest first, so most programs are cached early and the few huge
 // ones (tens of seconds and about a gigabyte of compiler memory each) come last, and compiles start
-// only while their estimated memory fits a budget. Work a draw needs is never held back, and no
-// background job starts while a title thread waits; its compiles, though, pass the memory budget only
-// while a title thread is blocked on them (draws that skip what isn't built make it urgent without
-// blocking, so urgent work alone may be many of the largest compiles at once).
+// only while their estimated memory fits a budget. Work the title needs is never held back: it goes
+// first, on every worker but the background ones' slots, and on the burst workers, which take nothing
+// else. The title is stalled on a build while a title thread waits for one, or while a queue holds GPU
+// work back until one is done (deferred dispatches, hle/d3d12/deferred_dispatch.h); background work
+// keeps its slots then (no more, so the CPU isn't taken from the title for work it may never use).
+// Compiles of work the title needs pass the memory budget only while a title thread is blocked on them (draws
+// that skip what isn't built make it urgent without blocking, so urgent work alone may be many of the largest
+// compiles at once).
 //
 // Title threads wait for what their draws need for a bounded time only (the wait budget below).
 
@@ -27,10 +31,10 @@ struct ShaderProgram;
 struct ShaderSchedule {
     u32 workers;          // worker threads
     u32 background_slots; // background jobs running at once at most (fewer than `workers`)
-    // More threads that build only compute work, and only while a title thread is blocked: dispatches
-    // wait until their pipeline is made, and the driver takes seconds over the largest compute programs,
-    // so a load on a cold driver cache stalls the title for minutes on `workers` threads alone. While a
-    // title thread waits the title is stalled anyway; the burst stops when nothing waits.
+    // More threads that take urgent work only: the driver takes seconds over the largest compute
+    // pipelines, and a frame on a cold driver cache needs dozens of them at once (its dispatches are held
+    // until they are made), which `workers` threads alone would build for minutes. They sleep while no
+    // urgent work is queued, so they cost nothing the rest of the time.
     u32 burst_workers;
     u64 compile_budget; // estimated memory of the compiles running at once, in bytes
 };
@@ -113,13 +117,13 @@ struct ShaderQueueState {
     u32 background_queued;  // jobs nothing waits for yet
     u32 background_running; // background jobs (and compiles that waited for memory) running
     u32 background_slots;
-    u32 workers;
-    bool burst_worker;       // the worker picking is one of the burst workers
-    bool background_compute; // the cheapest background job is compute work (or a quick one)
-    bool title_waiting;      // a title thread is blocked on a program or pipeline
-    bool compile_waiting;    // a translated program waits for memory to compile in
-    u64 compile_cost;        // the cheapest such program's estimate
-    u64 compile_in_flight;   // the estimates of the compiles running
+    bool burst_worker; // the worker picking is one of the burst workers
+    // The title is stalled on a build: a title thread is blocked on a program or pipeline, or a queue
+    // holds GPU work back until a pipeline is made.
+    bool title_waiting;
+    bool compile_waiting;  // a translated program waits for memory to compile in
+    u64 compile_cost;      // the cheapest such program's estimate
+    u64 compile_in_flight; // the estimates of the compiles running
     u64 compile_budget;
     u64 commit_room; // the commit the system can spare for compiles nothing waits for
 };
@@ -131,13 +135,12 @@ enum ShaderPick : u32 {
     PICK_COMPILE,    // the cheapest program waiting for memory, which now fits
 };
 
-// Urgent work first. Background work only on a free background slot, and while a title thread waits on
-// every worker but one: the title is stalled then whatever runs, and what it waits for next is mostly
-// what the background builds (pipelines it created, built ahead of their first use; dispatches wait
-// until theirs is made). The worker kept free takes the next urgent job, as a background job can't be
-// stopped once started. Then a compile that waited for memory as soon as it fits (it was translated
-// already, and what waits holds its HLSL), else the cheapest queued job. Burst workers take urgent jobs,
-// and background compute work while a title thread waits (ShaderSchedule::burst_workers).
+// Urgent work first, on any thread. Burst workers take nothing else. Background work only on a free
+// background slot, the same few whether or not the title is stalled on a build: it builds ahead what the
+// title created and notes the pipeline book (stopped while stalled, it stopped for good during loads,
+// where draws wait all the time), and the other workers and the burst workers are free for urgent work.
+// Then a compile that waited for memory as soon as it fits (it was translated already, and what waits
+// holds its HLSL), else the cheapest queued job.
 ShaderPick shader_pick(const ShaderQueueState& s);
 
 // --- the wait budget ---
@@ -151,12 +154,15 @@ ShaderPick shader_pick(const ShaderQueueState& s);
 // block the title once, not once each), so all threads waiting at once wait until the same deadline.
 // Past it, the draw is skipped and what it needs stays urgent, ready a frame or a few later.
 //
-// Dispatches are never skipped: they wait until built (SHADER_WAIT_NO_DEADLINE). Compute work feeds
-// other GPU work, not only pixels: indirect arguments, culled lists, tables of descriptors, state later
-// frames build on. Work reading what a skipped dispatch didn't write takes stale memory for its input,
-// which makes draws of hundreds of millions of vertices or reads through garbage descriptors: the GPU
-// hangs or faults. Their waits drain the budget like the others (down to a floor of minus the burst), so
-// draws wait less right after; compute programs are built ahead of the others to keep them short.
+// Dispatches are never skipped. Compute work feeds other GPU work, not only pixels: indirect arguments,
+// culled lists, tables of descriptors, state later frames build on. Work reading what a skipped dispatch
+// didn't write takes stale memory for its input, which makes draws of hundreds of millions of vertices or
+// reads through garbage descriptors: the GPU hangs or faults. Most don't wait for their desktop pipeline
+// either: the queue holds them, and what follows them, until it is made (hle/d3d12/deferred_dispatch.h).
+// What they wait for is their programs' translation (short), and the pipeline itself where a queue
+// can't hold them (bundles, open queries): until built (SHADER_WAIT_NO_DEADLINE). Their waits drain the
+// budget like the others (down to a floor of minus the burst), so draws wait less right after; compute
+// programs are built ahead of the others to keep them short.
 //
 // Bounds for draws: a stall of draws alone (waits back to back) lasts at most BURST * SHARE / (SHARE - 1),
 // 1.33 s with the values below, and over any stretch of time T draws wait at most BURST + T / SHARE (plus

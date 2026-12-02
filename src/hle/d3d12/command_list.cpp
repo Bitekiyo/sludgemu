@@ -26,6 +26,7 @@
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/console_iids.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/deferred_dispatch.h"
 
 static_assert(offsetof(ConsoleCommandList, type) == 0x10, "command list layout");
 static_assert(offsetof(ConsoleCommandList, putter) == 0x18, "command list layout");
@@ -228,9 +229,6 @@ static u32 table_extent(const ConsoleRootParameter& p) {
     return extent;
 }
 
-// The user data image translated shaders read: root arguments where the console puts them in user
-// SGPRs, descriptor tables as byte offsets into the desktop heaps. Root descriptors go to their own
-// desktop root parameters.
 // The slots of table parameter `index` the pipeline's programs read: what they load from, when that
 // reaches past the root signature's ranges (`declared`).
 static u32 table_reach(const ConsolePipelineState* pso, u32 index, u32 declared) {
@@ -244,16 +242,23 @@ static u32 table_reach(const ConsolePipelineState* pso, u32 index, u32 declared)
     return extent;
 }
 
-void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
+static void add_view(UserData* u, s8 parameter, bool unordered, u64 address) {
+    if (parameter >= 0 && u->view_count < ARRAY_COUNT(u->views))
+        u->views[u->view_count++] = {(u8)parameter, unordered, address};
+}
+
+void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out) {
     const RootArgs& args = graphics ? self->state.graphics : self->state.compute;
     const ConsoleRootSignature* rs = args.signature;
-    if (!rs || !rs->desktop || !self->state.user_data_dirty[graphics ? 0 : 1])
+    out->valid = rs && rs->desktop;
+    out->image_dwords = 0;
+    out->view_count = 0;
+    if (!out->valid)
         return;
-    self->state.user_data_dirty[graphics ? 0 : 1] = false;
-    ID3D12GraphicsCommandList8* l = self->desktop;
+    out->image_dwords = rs->user_dwords;
+    memset(out->image, 0, sizeof(out->image));
     // Compute shaders find root parameters lower than graphics ones.
     u32 shift = graphics ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
-    u32 image[64] = {};
     const D3D12_ROOT_SIGNATURE_DESC1* desc = rs->desc;
     for (u32 i = 0; i < desc->NumParameters && i < ROOT_MAX_PARAMETERS; i++) {
         u32 sgpr = rs->user_sgpr[i] - shift;
@@ -273,50 +278,65 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
                 LOG_W_ONCE("d3d12", "descriptor table at slot %llu has no shader-visible place", v);
                 desktop_first = 0;
             }
-            if (sgpr < ARRAY_COUNT(image))
-                image[sgpr] = desktop_first * (p.sampler_table ? CONSOLE_DESCRIPTOR_SIZE_SAMPLER
-                                                               : CONSOLE_DESCRIPTOR_SIZE_RESOURCE);
+            if (sgpr < ARRAY_COUNT(out->image))
+                out->image[sgpr] = desktop_first * (p.sampler_table ? CONSOLE_DESCRIPTOR_SIZE_SAMPLER
+                                                                    : CONSOLE_DESCRIPTOR_SIZE_RESOURCE);
             break;
         }
         case ROOT_ARG_CONSTANTS: {
             u32 count = desc->pParameters[i].Constants.Num32BitValues;
-            if (sgpr + count <= ARRAY_COUNT(image))
-                memcpy(&image[sgpr], &args.constants[rs->constant_offset[i]], count * sizeof(u32));
+            if (sgpr + count <= ARRAY_COUNT(out->image))
+                memcpy(&out->image[sgpr], &args.constants[rs->constant_offset[i]], count * sizeof(u32));
             break;
         }
         case ROOT_ARG_CBV:
         case ROOT_ARG_SRV:
-            if (rs->desktop_parameter[i] >= 0)
-                graphics ? l->SetGraphicsRootShaderResourceView(rs->desktop_parameter[i], v)
-                         : l->SetComputeRootShaderResourceView(rs->desktop_parameter[i], v);
+            add_view(out, rs->desktop_parameter[i], false, v);
             break;
         case ROOT_ARG_UAV:
-            if (rs->desktop_parameter[i] >= 0)
-                graphics ? l->SetGraphicsRootUnorderedAccessView(rs->desktop_parameter[i], v)
-                         : l->SetComputeRootUnorderedAccessView(rs->desktop_parameter[i], v);
+            add_view(out, rs->desktop_parameter[i], true, v);
             break;
         }
     }
-    graphics ? l->SetGraphicsRoot32BitConstants(0, rs->user_dwords, image, 0)
-             : l->SetComputeRoot32BitConstants(0, rs->user_dwords, image, 0);
     // The shadow of the bound resource heap, which translated programs index like the heap.
     ConsoleDescriptorHeap* resources = self->state.heaps[0];
-    if (rs->shadow_parameter >= 0 && resources && resources->shadow) {
-        graphics ? l->SetGraphicsRootShaderResourceView(rs->shadow_parameter, resources->shadow_gpu)
-                 : l->SetComputeRootShaderResourceView(rs->shadow_parameter, resources->shadow_gpu);
-    }
+    if (resources && resources->shadow)
+        add_view(out, rs->shadow_parameter, false, resources->shadow_gpu);
     // The address directory and its miss record (gpu/address_directory.h), the same for every heap.
     u64 directory = gpu_directory_address();
     if (rs->directory_parameter >= 0 && directory) {
-        u64 misses = gpu_directory_misses_address();
-        if (graphics) {
-            l->SetGraphicsRootShaderResourceView(rs->directory_parameter, directory);
-            l->SetGraphicsRootUnorderedAccessView(rs->directory_parameter + 1, misses);
-        } else {
-            l->SetComputeRootShaderResourceView(rs->directory_parameter, directory);
-            l->SetComputeRootUnorderedAccessView(rs->directory_parameter + 1, misses);
-        }
+        add_view(out, rs->directory_parameter, false, directory);
+        add_view(out, (s8)(rs->directory_parameter + 1), true, gpu_directory_misses_address());
     }
+}
+
+void list_emit_user_data(ID3D12GraphicsCommandList8* l, bool graphics, const UserData& u) {
+    if (!u.valid)
+        return;
+    for (u32 i = 0; i < u.view_count; i++) {
+        const UserData::View& v = u.views[i];
+        if (graphics && v.unordered)
+            l->SetGraphicsRootUnorderedAccessView(v.parameter, v.address);
+        else if (graphics)
+            l->SetGraphicsRootShaderResourceView(v.parameter, v.address);
+        else if (v.unordered)
+            l->SetComputeRootUnorderedAccessView(v.parameter, v.address);
+        else
+            l->SetComputeRootShaderResourceView(v.parameter, v.address);
+    }
+    graphics ? l->SetGraphicsRoot32BitConstants(0, u.image_dwords, u.image, 0)
+             : l->SetComputeRoot32BitConstants(0, u.image_dwords, u.image, 0);
+}
+
+void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
+    const ConsoleRootSignature* rs =
+        graphics ? self->state.graphics.signature : self->state.compute.signature;
+    if (!rs || !rs->desktop || !self->state.user_data_dirty[graphics ? 0 : 1])
+        return;
+    self->state.user_data_dirty[graphics ? 0 : 1] = false;
+    UserData u;
+    list_build_user_data(self, graphics, &u);
+    list_emit_user_data(self->desktop, graphics, u);
 }
 
 // Sets everything the list had set on a fresh desktop list.
@@ -397,17 +417,24 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         return hr;
     }
     seg.fence = nullptr;
+    seg.deferred = nullptr;
     seg.closed = false;
     self->desktop = seg.list;
     self->segment_count = index + 1;
     return S_OK;
 }
 
-static void release_segment_fences(ConsoleCommandList* self) {
+// What the parts reference: their fences and deferred dispatches (queues holding them back keep their
+// own references).
+static void release_segment_refs(ConsoleCommandList* self) {
     for (u32 i = 0; i < self->segment_count; i++) {
-        if (self->segments[i].fence)
-            self->segments[i].fence->Release();
-        self->segments[i].fence = nullptr;
+        ListSegment& seg = self->segments[i];
+        if (seg.fence)
+            seg.fence->Release();
+        if (seg.deferred)
+            deferred_dispatch_release(seg.deferred);
+        seg.fence = nullptr;
+        seg.deferred = nullptr;
     }
 }
 
@@ -422,22 +449,23 @@ static void close_segment(ConsoleCommandList* self) {
     if (FAILED(hr) && !gpu_device_lost(hr)) {
         static volatile long logged = 0;
         if (log_once_flag(&logged))
-            LOG_E("d3d12", "part %u of a command list doesn't close (0x%08lx): it recorded an invalid command; "
+            LOG_E("d3d12",
+                  "part %u of a command list doesn't close (0x%08lx): it recorded an invalid command; "
                   "parts like it are left out of submissions (run with --gpu-debug to see which command)",
                   self->segment_count - 1, (unsigned long)hr);
     }
 }
 
-bool list_split(ConsoleCommandList* self, ListSyncKind sync, ID3D12Fence* fence, u64 value, u64 counter) {
-    if (!self->recording)
-        return false;
-    fence->AddRef();
+// Closes the part being recorded with `between` (its sync and what that references, taken over) after
+// it, and goes on recording a new part with the same state. Recording.
+static bool split(ConsoleCommandList* self, const ListSegment& between) {
     close_segment(self);
     ListSegment& seg = self->segments[self->segment_count - 1];
-    seg.sync = sync;
-    seg.fence = fence;
-    seg.value = value;
-    seg.counter = counter;
+    seg.sync = between.sync;
+    seg.fence = between.fence;
+    seg.value = between.value;
+    seg.counter = between.counter;
+    seg.deferred = between.deferred;
     if (FAILED(begin_segment(self, self->segment_count))) {
         // Keep recording somewhere: the rest of the list goes nowhere, as after a failed Reset.
         self->recording = false;
@@ -447,11 +475,34 @@ bool list_split(ConsoleCommandList* self, ListSyncKind sync, ID3D12Fence* fence,
     return true;
 }
 
+bool list_split(ConsoleCommandList* self, ListSyncKind sync, ID3D12Fence* fence, u64 value, u64 counter) {
+    if (!self->recording)
+        return false;
+    fence->AddRef();
+    ListSegment between = {};
+    between.sync = sync;
+    between.fence = fence;
+    between.value = value;
+    between.counter = counter;
+    return split(self, between);
+}
+
+bool list_split_deferred(ConsoleCommandList* self, DeferredDispatch* work) {
+    if (!self->recording) {
+        deferred_dispatch_release(work);
+        return false;
+    }
+    ListSegment between = {};
+    between.sync = LIST_SYNC_DEFERRED;
+    between.deferred = work;
+    return split(self, between);
+}
+
 // --- lifetime ----------------------------------------------------------------------------------------
 
 static void list_destroy(void* object) {
     ConsoleCommandList* self = (ConsoleCommandList*)object;
-    release_segment_fences(self);
+    release_segment_refs(self);
     for (u32 i = 0; i < self->segment_capacity; i++)
         gpu_retire(self->segments[i].list);
     free(self->segments);
@@ -484,7 +535,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     // allows once it's closed.
     if (self->recording)
         self->desktop->Close();
-    release_segment_fences(self);
+    release_segment_refs(self);
     // A queue may still hold the last recording back (it references the desktop lists itself); the new
     // recording goes to new desktop lists. Resetting the old ones while they run is fine otherwise.
     if (self->held_back) {
@@ -496,6 +547,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     }
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
+    self->open_queries = 0;
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
     memset(self->relocations, 0, sizeof(self->relocations));
