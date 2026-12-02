@@ -15,18 +15,32 @@ struct GpuRing {
     u64 address; // the buffer's GPU address
     u32 slot;    // the queue's submission tracking (gpu_queue_register)
     RingSpace space;
+    u64 look_at; // when gpu_ring_trim looks next (GetTickCount64)
 };
 
 // Hands out `bytes` (aligned to `alignment`). Never waits for the GPU: when the regions still in use
-// leave no room, the ring grows. Regions handed out before the call stay valid: a grown ring has a new
-// buffer, the old one retired with gpu_retire (users hold a reference until their work is submitted).
-// Fails, logged, without memory.
+// leave no room, the ring grows to hold them and the request again (at least doubling). Regions handed out
+// before the call stay valid: a grown ring has a new buffer, the old one retired with gpu_retire (users hold
+// a reference until their work is submitted). Fails, logged, without memory.
 bool gpu_ring_alloc(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
 
 // The regions handed out since the last call are used by submission `number` of the ring's queue.
 void gpu_ring_submitted(GpuRing* ring, u64 number);
 
+// Gives back what a burst of work grew the ring to: every few seconds it is recreated at twice what it
+// held at most since the last look, when that is a quarter of it or less, and released altogether when
+// nothing was taken from it meanwhile. The owner calls it often (once per submission is fine: it is a
+// clock read until a look is due), never between a gpu_ring_alloc and gpu_ring_submitted of regions
+// whose buffer it hasn't kept a reference to.
+void gpu_ring_trim(GpuRing* ring);
+
 void gpu_ring_release(GpuRing* ring);
 
-// Bytes of every ring's buffer (memory reports): upload heap (system memory) and default heap (VRAM).
-void gpu_ring_usage(u64* upload, u64* local);
+// Bytes of every ring's buffers (memory reports), upload heaps (system memory) and default heaps (VRAM):
+// all of them, and those of them already given up (grown, shrunk, released) that the GPU or a list not
+// submitted yet still holds.
+struct GpuRingUsage {
+    u64 upload, local;
+    u64 upload_retired, local_retired;
+};
+void gpu_ring_usage(GpuRingUsage* out);

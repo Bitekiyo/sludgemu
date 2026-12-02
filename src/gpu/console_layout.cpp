@@ -513,6 +513,31 @@ u64 console_subresource_offset(const ConsoleSubresourceAddressing& a, u32 x, u32
     return a.base + (u64)(z >> a.block_shift[2]) * a.slice_stride + (block << a.block_bytes_shift) + in_block;
 }
 
+// Every pattern bit coordinates up to `max` can set.
+static u32 pattern_reach(const u16* bits, u32 count, u32 max) {
+    u32 r = 0;
+    for (u32 bit = 0; bit < count && (max >> bit); bit++)
+        r |= bits[bit];
+    return r;
+}
+
+void console_subresource_extent(const ConsoleSubresourceAddressing& a, u64* start, u64* end) {
+    u32 w = a.width ? a.width : 1, h = a.height ? a.height : 1, d = a.depth ? a.depth : 1;
+    *start = a.base;
+    if (a.linear) {
+        *end = a.base + (u64)(d - 1) * a.slice_pitch + (u64)(h - 1) * a.pitch + (u64)w * a.bytes_per_element;
+        return;
+    }
+    // The offset adds the block slice, the block and the place in the block, each largest at the last
+    // element at most; the place in the block is an XOR of pattern bits, never more than all of them.
+    u64 last_block = (u64)((h - 1) >> a.block_shift[1]) * a.row_blocks + ((w - 1) >> a.block_shift[0]);
+    u32 in_block = pattern_reach(a.bits_x, 14, w - 1 + a.tail[0]) |
+                   pattern_reach(a.bits_y, 14, h - 1 + a.tail[1]) |
+                   pattern_reach(a.bits_z, 12, d - 1 + a.tail[2]) | a.block_xor;
+    *end = a.base + (u64)((d - 1) >> a.block_shift[2]) * a.slice_stride +
+           (last_block << a.block_bytes_shift) + in_block + a.bytes_per_element;
+}
+
 // The block of a swizzled plane, in elements.
 static bool swizzle_block(const ConsoleTextureDesc& d, const ConsolePlaneLayout& p, u32* bw, u32* bh,
                           u32* bd) {

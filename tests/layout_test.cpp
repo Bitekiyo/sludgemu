@@ -31,6 +31,16 @@ static void check_texture(const ConsoleTextureDesc& d) {
                 g_failures++;
                 continue;
             }
+            // Every element lies in the subresource's extent, and the extent in the texture.
+            u64 extent_start, extent_end;
+            console_subresource_extent(a, &extent_start, &extent_end);
+            if (extent_end > layout.size || extent_start >= extent_end) {
+                printf("FAIL extent: format %d %llux%ux%u layout 0x%x mip %u slice %u: 0x%llx-0x%llx of "
+                       "0x%llx\n",
+                       d.format, d.width, d.height, d.depth_or_array_size, d.layout, mip, slice, extent_start,
+                       extent_end, layout.size);
+                g_failures++;
+            }
             u64 elements = (u64)a.width * a.height * a.depth;
             u64 step = elements <= 8192 ? 1 : elements / 4096;
             for (u64 e = 0; e < elements; e += step) {
@@ -39,6 +49,14 @@ static void check_texture(const ConsoleTextureDesc& d) {
                 u64 expect = console_texel_offset(d, layout, 0, mip, x, y, volume ? z : slice, 0, nullptr);
                 u64 got = console_subresource_offset(a, x, y, z);
                 g_compared++;
+                if (got < extent_start || got + a.bytes_per_element > extent_end) {
+                    printf("FAIL extent: format %d %llux%ux%u layout 0x%x mip %u slice %u (%u,%u,%u): 0x%llx "
+                           "outside 0x%llx-0x%llx\n",
+                           d.format, d.width, d.height, d.depth_or_array_size, d.layout, mip, slice, x, y, z,
+                           got, extent_start, extent_end);
+                    g_failures++;
+                    return;
+                }
                 if (expect != got) {
                     printf(
                         "FAIL offset: format %d %llux%ux%u layout 0x%x mip %u slice %u (%u,%u,%u): 0x%llx, "

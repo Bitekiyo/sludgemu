@@ -527,6 +527,9 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     AcquireSRWLockExclusive(&self->lock);
     backlog_run(self); // what can go now goes first
     upload_textures(self);
+    // What a burst of uploads grew the rings to goes back (their regions taken so far are submitted).
+    gpu_ring_trim(&self->scratch);
+    gpu_ring_trim(&self->staging);
     SubmitBatch b;
     b.count = 0;
     b.after_slot = GPU_NO_QUEUE;

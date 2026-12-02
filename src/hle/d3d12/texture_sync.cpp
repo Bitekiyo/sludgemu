@@ -120,8 +120,8 @@ static void trace_contents(const char* what, const SyncEntry& e) {
     }
 }
 
-// Detiled data per submission: the rest waits for the next one (a texture larger than this goes
-// alone).
+// Detiled data per submission, and title memory staged for it apart (see Load): the rest waits for the
+// next one (a texture larger than this goes alone).
 #define UPLOAD_BUDGET MiB(128)
 
 bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc) {
@@ -834,16 +834,42 @@ static bool update_tiles(ID3D12CommandQueue* queue, TextureUploadSources* source
 
 // A texture to detile in this submission: its subresources' places in the scratch ring.
 // Memory the GPU can't see as one block (frames that don't follow each other) is copied as it is into
-// the staging ring first, and detiled from there.
+// the staging ring first, and detiled from there: only the span the loaded subresources read.
 #define NOT_STAGED ~0ull
 
 struct Load {
     SyncEntry* entry;
     ID3D12Resource* texture;
-    u64 source;       // desktop GPU address of the texture's memory (or its staged copy)
-    u64 staged;       // offset of its copy in this submission's staging region, or NOT_STAGED
-    u32 first, count; // in s_copies
+    u64 source;               // desktop GPU address of the texture's memory from `span_start` on
+    u64 staged;               // offset of its copy in this submission's staging region, or NOT_STAGED
+    u64 span_start, span_end; // the memory read, from the texture's start (all of it when not staged)
+    u32 first, count;         // in s_copies
 };
+
+// The span of a texture's memory `count` planned subresources read, [start, end) from its start, the
+// start 256-byte aligned like the whole texture's (detiling reads elements at aligned places).
+static void staged_span(const SyncEntry& e, const SubresourceCopy* copies, u32 count, u64* start, u64* end) {
+    u64 size = e.end - e.start, lo = ~0ull, hi = 0;
+    if (!count) {
+        *start = *end = 0; // nothing to read
+        return;
+    }
+    u32 mips = desktop_mips(e.resource);
+    for (u32 k = 0; k < count; k++) {
+        u64 s, t;
+        console_subresource_extent(e.addressing[copies[k].slice * mips + copies[k].mip], &s, &t);
+        lo = s < lo ? s : lo;
+        hi = t > hi ? t : hi;
+    }
+    lo = ALIGN_DOWN(lo, (u64)256);
+    hi = hi < size ? hi : size;
+    if (lo >= hi) { // subresources past the texture's memory: all of it, which is what they can read
+        lo = 0;
+        hi = size;
+    }
+    *start = lo;
+    *end = hi;
+}
 
 static SubresourceCopy s_copies[MAX_UPLOADS * 16]; // under g_sync.lock
 
@@ -885,7 +911,8 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
         const D3D12_RESOURCE_DESC1& d = e.resource->desc;
         u32 subresources = desktop_mips(e.resource) *
                            (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize);
-        bool full = load_count == MAX_UPLOADS || (load_count && total >= UPLOAD_BUDGET) ||
+        bool full = load_count == MAX_UPLOADS ||
+                    (load_count && (total >= UPLOAD_BUDGET || staged_total >= UPLOAD_BUDGET)) ||
                     copy_count + subresources > ARRAY_COUNT(s_copies);
         if (full && !e.linear)
             continue;
@@ -957,10 +984,13 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
         // The GPU's copy where the page tables hold one (GPU work may have written it), else title memory.
         if (gpu_translate_current(e.start, e.end - e.start, &window)) {
             keep_source(sources, window.buffer);
-            loads[load_count++] = {&e, texture, window.desktop_address, NOT_STAGED, copy_count, count};
+            loads[load_count++] = {
+                &e, texture, window.desktop_address, NOT_STAGED, 0, e.end - e.start, copy_count, count};
         } else {
-            loads[load_count++] = {&e, texture, 0, staged_total, copy_count, count};
-            staged_total = ALIGN_UP(staged_total + (e.end - e.start), (u64)256);
+            u64 span_start, span_end;
+            staged_span(e, &s_copies[copy_count], count, &span_start, &span_end);
+            loads[load_count++] = {&e, texture, 0, staged_total, span_start, span_end, copy_count, count};
+            staged_total = ALIGN_UP(staged_total + (span_end - span_start), (u64)256);
         }
         copy_count += count;
         total = offset;
@@ -986,9 +1016,8 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
             Load& ld = loads[l];
             if (ld.staged == NOT_STAGED)
                 continue;
-            u64 size = ld.entry->end - ld.entry->start;
-            copy_mapped(staging->mapped + staged_base + ld.staged, ld.entry->start, ld.entry->start + size,
-                        !ld.entry->resource->reserved);
+            copy_mapped(staging->mapped + staged_base + ld.staged, ld.entry->start + ld.span_start,
+                        ld.entry->start + ld.span_end, !ld.entry->resource->reserved);
             ld.source = staging->address + staged_base + ld.staged;
         }
     }
@@ -1001,8 +1030,10 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
         u32 mips = desktop_mips(ld.entry->resource);
         for (u32 k = 0; k < ld.count; k++) {
             const SubresourceCopy& c = s_copies[ld.first + k];
-            gpu_untile(list, ld.source, ld.entry->addressing[c.slice * mips + c.mip],
-                       scratch->address + base + c.offset, (u32)c.row_pitch, (u32)c.slice_pitch);
+            ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
+            a.base -= ld.span_start; // the source starts there (staged_span starts at or before the base)
+            gpu_untile(list, ld.source, a, scratch->address + base + c.offset, (u32)c.row_pitch,
+                       (u32)c.slice_pitch);
         }
     }
     scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING,

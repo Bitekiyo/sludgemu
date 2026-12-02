@@ -155,6 +155,11 @@ bool console_subresource_addressing(const ConsoleTextureDesc& desc, const Consol
 // Byte offset of element (x, y, z) of a subresource from the start of the texture.
 u64 console_subresource_offset(const ConsoleSubresourceAddressing& a, u32 x, u32 y, u32 z);
 
+// The bytes the elements of a subresource can occupy, [start, end) from the start of the texture: what a
+// copy of its memory has to hold for the addressing to read from it (counted from `start`). Swizzled
+// layouts are bounded by whole rows of blocks and every pattern bit the coordinates can set.
+void console_subresource_extent(const ConsoleSubresourceAddressing& a, u64* start, u64* end);
+
 // Copies one subresource (mip `mip` of array slice `slice`; a whole volume mip for 3D) of a plane
 // between linear memory and texture memory in console layout.
 bool console_copy_subresource(const ConsoleTextureDesc& desc, const ConsoleTextureLayout& layout, u32 plane,

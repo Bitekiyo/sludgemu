@@ -959,6 +959,7 @@ static void directory_update(u64 va) {
 }
 
 static void flush_locked() {
+    gpu_ring_trim(&g_pt.staging); // what a burst of uploads grew it to goes back (nothing taken yet)
     for (u32 i = 0; i < g_pt.stale.count; i++) {
         const StalePage& p = g_pt.stale.items[i];
         Segment& s = g_pt.segments[p.segment];
