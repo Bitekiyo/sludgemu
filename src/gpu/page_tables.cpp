@@ -8,29 +8,18 @@
 #include "gpu/address_directory.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_entries.h"
 #include "gpu/tile_pool.h"
 
 // --- layout ------------------------------------------------------------------------------------------
 
-#define SEGMENT_SHIFT 31 // segments start every 2 GiB
-#define SEGMENT_SIZE  GiB(4)
-#define SEGMENT_PAGES ((u32)(SEGMENT_SIZE >> MEM_PAGE_SHIFT))
-#define MAX_SEGMENTS  512 // a graphics address space of 1 TiB
-
-// A segment page's entry: 0 until routed, then the tile + 1, or EMPTY where the title maps nothing, or
-// WINDOW where windows over title memory serve the GPU (see prefers_window). STALE: the title changed
-// what is mapped there; resolved again before the GPU next runs title work. The top bit caches that
-// what backs the page is writable.
-#define ENTRY_WINDOW   0x7FFFFFFDu
-#define ENTRY_EMPTY    0x7FFFFFFEu
-#define ENTRY_STALE    0x7FFFFFFFu
-#define ENTRY_VALUE    0x7FFFFFFFu
-#define ENTRY_WRITABLE 0x80000000u
+// Segments and their entries: gpu/page_entries.h.
+static_assert(PT_PAGE_SHIFT == MEM_PAGE_SHIFT && PT_NO_TILE == GPU_NO_TILE,
+              "page tables and memory disagree");
 
 struct Segment {
     ID3D12Resource* buffer;
     u64 desktop_address;
-    u32* entries; // per page
 };
 
 // What backs pages: a frame of physical memory (every address showing it), or a page of other graphics
@@ -38,14 +27,16 @@ struct Segment {
 #define FRAME_KEY (1ull << 63)
 
 enum UnitFlags {
-    UNIT_DIRTY = 1 << 0,    // title memory is newer than the tile: uploaded at the next submission
-    UNIT_WATCHED = 1 << 1,  // a write watch over `va` reports CPU writes
-    UNIT_WRITABLE = 1 << 2, // GPU work may write it
-    UNIT_TAKEN = 1 << 3,    // taken from the CPU: the tile is newer
-    UNIT_LISTED = 1 << 4,   // in g_pt.work
-    UNIT_CPU = 1 << 5,      // the CPU may access the memory
-    UNIT_HOST = 1 << 6,     // its CPU copy has an address of ours too (a frame, a section page): takeable
-    UNIT_FRESH = 1 << 7,    // its tile holds nothing written yet
+    UNIT_DIRTY = 1 << 0,     // title memory is newer than the tile: uploaded at the next submission
+    UNIT_WATCHED = 1 << 1,   // a write watch over `va` reports CPU writes
+    UNIT_WRITABLE = 1 << 2,  // GPU work may write it
+    UNIT_TAKEN = 1 << 3,     // taken from the CPU: GPU work may have written the tile since title memory was
+                             // current, so the tile is the newer copy
+    UNIT_LISTED = 1 << 4,    // in g_pt.work
+    UNIT_CPU = 1 << 5,       // the CPU may access the memory
+    UNIT_HOST = 1 << 6,      // its CPU copy has an address of ours too (a frame, a section page): takeable
+    UNIT_FRESH = 1 << 7,     // its tile holds nothing written yet
+    UNIT_RETURNING = 1 << 8, // nothing maps its tile, which is taken: copied back, then freed (see Return)
 };
 
 // The page tables' write watches, apart from other clients' over the same memory.
@@ -73,6 +64,20 @@ struct PendingMap {
 struct StalePage {
     u32 segment;
     u32 page;
+};
+
+// A tile nothing maps any more whose unit is taken: GPU work may have written it, so its contents go back
+// to title memory (the frame outlives its mappings, as on console) before it goes back to the pool. Once
+// the work submitted when it was unmapped is done, a flush copies it to the readback buffer; once that copy
+// is done, the next flush writes it into title memory and frees the tile. Mapped again meanwhile, it stays.
+#define RETURN_TILES   64 // tiles copied back per batch (the readback buffer's size)
+#define RETURN_NO_SLOT 0xFFFFFFFFu
+
+struct Return {
+    u64 key;
+    u32 tile;
+    u32 point; // in g_pt.return_points: the GPU work that may have written it
+    u32 slot;  // in the readback buffer while its batch is copied, else RETURN_NO_SLOT
 };
 
 // Lists recorded for the page tables' queue, reused once the GPU is done with them.
@@ -113,7 +118,8 @@ struct WatchMap {
 static struct {
     SRWLOCK lock;
     bool live;
-    Segment segments[MAX_SEGMENTS];
+    Segment segments[PT_MAX_SEGMENTS];
+    PageEntries entries; // of every segment, counting the entries mapping each tile
     Unit* frames; // by frame ID
     u32 frame_count;
     Array<SectionUnits> sections; // sorted by base
@@ -124,6 +130,12 @@ static struct {
     Array<PendingMap> maps;
     Array<StalePage> stale;
     Array<u64> directory_pages; // title pages whose way changed: the address directory follows at the flush
+    // Tiles going back to title memory (see Return), oldest first.
+    Array<Return> returns;
+    Array<GpuRetirePoint> return_points;
+    u64 return_submission;         // copying the current batch into the readback buffer (0: none)
+    ID3D12Resource* return_buffer; // RETURN_TILES tiles of readback memory
+    u8* return_mapped;
     // The page tables' queue (a copy queue) and what runs on it.
     ID3D12CommandQueue* queue;
     u32 slot;
@@ -139,7 +151,9 @@ static struct {
     u8* readback_mapped;
     u64 last_submission; // of page table work, which every title submission waits for
     u64 tiles;           // held by units
-    u64 downloads;       // so far
+    u64 frame_tiles;     // of those, held by frames of physical memory
+    u64 downloads;       // so far: tiles copied back when the CPU reached a taken page
+    u64 returned;        // so far: tiles copied back when nothing mapped them any more
 } g_pt = {SRWLOCK_INIT};
 
 // --- units -------------------------------------------------------------------------------------------
@@ -296,10 +310,18 @@ static bool range_tiled(u64 address, u64 size) {
     return false;
 }
 
+static void drop_tile_entries(u32 tile);
+
 static void free_unit_tile(Unit* u) {
     if (u->tile == GPU_NO_TILE)
         return;
+    // A tile handed to another unit must not stay mapped where this one was: those pages would show the
+    // other unit's memory.
+    if (page_entries_refs(&g_pt.entries, u->tile))
+        drop_tile_entries(u->tile);
     gpu_tiles_free(1, &u->tile); // reused once the GPU is done with work submitted until now
+    if (g_pt.tile_owner[u->tile] & FRAME_KEY)
+        g_pt.frame_tiles -= GPU_TILE_SIZE;
     g_pt.tile_owner[u->tile] = 0;
     u->tile = GPU_NO_TILE;
     g_pt.tiles -= GPU_TILE_SIZE;
@@ -318,7 +340,7 @@ static void mark_writable(Unit* u, u64 key) {
 static bool create_segment(u32 index) {
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = SEGMENT_SIZE;
+    desc.Width = PT_SEGMENT_SIZE;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -328,26 +350,19 @@ static bool create_segment(u32 index) {
     ID3D12Resource* buffer = nullptr;
     HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
                                                        nullptr, IID_PPV_ARGS(&buffer));
-    u32* entries = SUCCEEDED(hr) ? (u32*)calloc(SEGMENT_PAGES, sizeof(u32)) : nullptr;
-    if (!entries) {
+    if (FAILED(hr) || !page_entries_add_segment(&g_pt.entries, index)) {
         if (buffer)
             buffer->Release();
         if (!gpu_device_lost(hr))
-            LOG_E("gpu", "cannot create the page table segment at 0x%llx (0x%08lx)", (u64)index << SEGMENT_SHIFT,
-                  (unsigned long)hr);
+            LOG_E("gpu", "cannot create the page table segment at 0x%llx (0x%08lx)",
+                  (u64)index << PT_SEGMENT_SHIFT, (unsigned long)hr);
         return false;
     }
-    gpu_set_name(buffer, "page table segment 0x%llx", (u64)index << SEGMENT_SHIFT);
+    gpu_set_name(buffer, "page table segment 0x%llx", (u64)index << PT_SEGMENT_SHIFT);
     Segment& s = g_pt.segments[index];
-    s.entries = entries;
     s.desktop_address = buffer->GetGPUVirtualAddress();
-    s.buffer = buffer; // published last: the fast path reads it under the shared lock
+    s.buffer = buffer; // published last (after the entries): the fast path reads it under the shared lock
     return true;
-}
-
-static bool entry_mapped(u32 entry) {
-    u32 value = entry & ENTRY_VALUE;
-    return entry && value != ENTRY_EMPTY && value != ENTRY_STALE && value != ENTRY_WINDOW;
 }
 
 // The address directory follows the page at `va` at the next flush. Page tables lock held.
@@ -356,33 +371,33 @@ static void directory_mark(u64 va) {
 }
 
 static u64 page_address(u32 index, u32 page) {
-    return ((u64)index << SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
+    return ((u64)index << PT_SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
 }
 
+// Sets a segment page's entry (counting the tiles mapped, see gpu/page_entries.h), for the address
+// directory and the segment's tile mappings to follow at the next flush. Page tables lock held.
 static void set_entry(u32 index, u32 page, u32 entry) {
     directory_mark(page_address(index, page));
-    Segment& s = g_pt.segments[index];
-    u32 old = s.entries[page];
-    s.entries[page] = entry;
-    u32 value = entry & ENTRY_VALUE, old_value = old & ENTRY_VALUE;
+    u32 old = page_entries_set(&g_pt.entries, index, page, entry);
+    u32 value = entry & PT_ENTRY_VALUE, old_value = old & PT_ENTRY_VALUE;
     if (value == old_value && old)
         return;
-    if (value == ENTRY_EMPTY && !entry_mapped(old) && old_value != ENTRY_STALE)
+    if (value == PT_ENTRY_EMPTY && !pt_entry_mapped(old) && old_value != PT_ENTRY_STALE)
         return; // nothing was mapped there
-    g_pt.maps.push({index, page, value == ENTRY_EMPTY ? GPU_NO_TILE : value - 1});
+    g_pt.maps.push({index, page, value == PT_ENTRY_EMPTY ? GPU_NO_TILE : value - 1});
 }
 
 // Resolves segment page `page`: maps it to the tile of what backs it now (giving that a tile), or unmaps
 // it. False if the address isn't graphics memory. Page tables lock held exclusively.
 static bool resolve_page(u32 index, u32 page, bool writable) {
-    u64 va = ((u64)index << SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
+    u64 va = ((u64)index << PT_SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
     MemRange range;
     if (!mem_query_range((const void*)va, &range) || !(range.flags & MEM_RANGE_GPU))
         return false;
     u64 key = 0;
     Unit* u = unit_at(va, range, true, &key);
     // Unmapped pages keep how the GPU uses them: memory mapped there later is written by the same views.
-    u32 empty = ENTRY_EMPTY | (writable ? ENTRY_WRITABLE : 0);
+    u32 empty = PT_ENTRY_EMPTY | (writable ? PT_ENTRY_WRITABLE : 0);
     if (!u) {
         set_entry(index, page, empty);
         return true;
@@ -395,37 +410,39 @@ static bool resolve_page(u32 index, u32 page, bool writable) {
         }
         g_pt.tile_owner[u->tile] = key;
         g_pt.tiles += GPU_TILE_SIZE;
+        if (key & FRAME_KEY)
+            g_pt.frame_tiles += GPU_TILE_SIZE;
         // A frame may show at other addresses the CPU reaches (titles write through a CPU view and let
         // the GPU read through another): watching and taking go by the frame, and cover those.
         bool cpu = (range.flags & MEM_RANGE_CPU_ACCESS) || (key & FRAME_KEY);
         bool host = (key & FRAME_KEY) || (range.flags & MEM_RANGE_SECTION);
-        u->flags = (u->flags & ~(UNIT_TAKEN | UNIT_WATCHED | UNIT_CPU | UNIT_HOST)) | UNIT_DIRTY | UNIT_FRESH |
-                   (cpu ? UNIT_CPU : 0) | (host ? UNIT_HOST : 0);
+        u->flags = (u->flags & ~(UNIT_TAKEN | UNIT_WATCHED | UNIT_CPU | UNIT_HOST | UNIT_RETURNING)) |
+                   UNIT_DIRTY | UNIT_FRESH | (cpu ? UNIT_CPU : 0) | (host ? UNIT_HOST : 0);
         list_unit(u, key);
     } else if ((u->flags & UNIT_CPU) && !(u->flags & UNIT_WATCHED)) {
         list_unit(u, key); // its watch ended unseen (other frames were mapped where it was): armed again
     }
     if (writable)
         mark_writable(u, key);
-    set_entry(index, page, (u->tile + 1) | ((u->flags & UNIT_WRITABLE) ? ENTRY_WRITABLE : 0));
+    set_entry(index, page, (u->tile + 1) | ((u->flags & UNIT_WRITABLE) ? PT_ENTRY_WRITABLE : 0));
     return true;
 }
 
 static void fill_address(u32 index, u64 address, GpuAddress* out) {
     const Segment& s = g_pt.segments[index];
-    u64 offset = address - ((u64)index << SEGMENT_SHIFT);
+    u64 offset = address - ((u64)index << PT_SEGMENT_SHIFT);
     out->buffer = s.buffer;
     out->offset = offset;
     out->desktop_address = s.desktop_address + offset;
-    out->available = SEGMENT_SIZE - offset;
+    out->available = PT_SEGMENT_SIZE - offset;
 }
 
 // Whether the page tables serve page `entry` for `access` as they are.
 static bool page_ready(u32 entry, GpuAccess access) {
-    u32 value = entry & ENTRY_VALUE;
-    if (!entry || value == ENTRY_STALE || value == ENTRY_WINDOW)
+    u32 value = entry & PT_ENTRY_VALUE;
+    if (!entry || value == PT_ENTRY_STALE || value == PT_ENTRY_WINDOW)
         return false;
-    return access == GPU_READ || (entry & ENTRY_WRITABLE);
+    return access == GPU_READ || (entry & PT_ENTRY_WRITABLE);
 }
 
 // Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h): the GPU reads
@@ -433,7 +450,9 @@ static bool page_ready(u32 entry, GpuAccess access) {
 // the title's own graphics allocations (one block of memory each), write-combined memory (what the CPU
 // writes for the GPU to read once) and physical memory something has written. Memory the CPU can't
 // access, and physical memory nothing has written yet (render target memory, buffers the GPU fills),
-// gets tiles of video memory instead and no system memory. Page tables lock held.
+// gets tiles of video memory instead and no system memory. One page of the first kind is enough: the CPU
+// uses that buffer, and tiles under the rest of it would have every CPU access after a GPU write copy the
+// page back (the window binds the other frames too, see gpu_translate). Page tables lock held.
 static bool prefers_window(u64 address, u64 size) {
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < address + size; va += MEM_PAGE_SIZE) {
         MemRange range;
@@ -450,10 +469,10 @@ static bool prefers_window(u64 address, u64 size) {
 
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     size = size ? size : 1;
-    u64 index = address >> SEGMENT_SHIFT;
-    u64 segment_base = index << SEGMENT_SHIFT;
-    if (!g_pt.live || index >= MAX_SEGMENTS || address + size < address ||
-        address + size > segment_base + SEGMENT_SIZE) {
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    if (!g_pt.live || index >= PT_MAX_SEGMENTS || address + size < address ||
+        address + size > segment_base + PT_SEGMENT_SIZE) {
         LOG_W_ONCE("gpu", "GPU access 0x%llx+0x%llx is outside the page tables", address, size);
         return false;
     }
@@ -463,15 +482,16 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     AcquireSRWLockShared(&g_pt.lock);
     bool ready = s.buffer != nullptr, windowed = ready;
     for (u32 p = first; (ready || windowed) && p <= last; p++) {
-        ready = ready && page_ready(s.entries[p], access);
-        windowed = windowed && (s.entries[p] & ENTRY_VALUE) == ENTRY_WINDOW;
+        u32 entry = page_entry(&g_pt.entries, (u32)index, p);
+        ready = ready && page_ready(entry, access);
+        windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
     }
     if (ready)
         fill_address((u32)index, address, out);
     ReleaseSRWLockShared(&g_pt.lock);
     if (ready)
         return true;
-    if (windowed && gpu_translate_contiguous(address, size, out))
+    if (windowed && gpu_translate_contiguous(address, size, false, out))
         return true;
 
     // Routed once per page, and for good: views made of either kind of address stay valid.
@@ -479,16 +499,19 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     bool ok = s.buffer || create_segment((u32)index);
     bool any_window = false, any_tiled = false;
     for (u32 p = first; ok && p <= last; p++) {
-        u32 value = s.entries[p] & ENTRY_VALUE;
-        any_window |= value == ENTRY_WINDOW;
-        any_tiled |= s.entries[p] && value != ENTRY_WINDOW;
+        u32 entry = page_entry(&g_pt.entries, (u32)index, p);
+        any_window |= (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
+        any_tiled |= entry && (entry & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW;
     }
     any_tiled = ok && (any_tiled || range_tiled(address, size));
-    if (ok && !any_tiled && (any_window || prefers_window(address, size))) {
+    bool prefer = ok && !any_tiled && prefers_window(address, size);
+    if (ok && !any_tiled && (any_window || prefer)) {
         GpuAddress w;
-        if (gpu_translate_contiguous(address, size, &w)) {
+        // Pages windowed already bind the rest of the access too: one window keeps every view of them
+        // coherent, where page tables would leave earlier views writing title memory behind the tiles.
+        if (gpu_translate_contiguous(address, size, prefer || any_window, &w)) {
             for (u32 p = first; p <= last; p++) {
-                s.entries[p] = ENTRY_WINDOW;
+                page_entries_set(&g_pt.entries, (u32)index, p, PT_ENTRY_WINDOW); // was 0 or a window
                 directory_mark(page_address((u32)index, p));
             }
             ReleaseSRWLockExclusive(&g_pt.lock);
@@ -502,7 +525,7 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
                           "serve it, and earlier views of the windowed part see title memory",
                    address, size);
     for (u32 p = first; ok && p <= last; p++) {
-        if (page_ready(s.entries[p], access))
+        if (page_ready(page_entry(&g_pt.entries, (u32)index, p), access))
             continue;
         ok = resolve_page((u32)index, p, access == GPU_WRITE);
         if (!ok)
@@ -518,20 +541,20 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
 bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out) {
     if (!gpu_translate(address, 1, access, out))
         return false;
-    u64 index = address >> SEGMENT_SHIFT;
+    u64 index = address >> PT_SEGMENT_SHIFT;
     MemRange range;
     if (reach <= 1 || out->buffer != g_pt.segments[index].buffer || !mem_query_range((const void*)address, &range))
         return true; // a window reaches the rest of its block
     u64 end = address + reach;
     u64 range_end = (u64)range.base + range.size;
-    u64 segment_end = (index << SEGMENT_SHIFT) + SEGMENT_SIZE;
+    u64 segment_end = (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE;
     end = end < range_end ? end : range_end;
     end = end < segment_end ? end : segment_end;
     // Pages windows serve stay theirs (views over them see title memory).
     AcquireSRWLockShared(&g_pt.lock);
-    const Segment& s = g_pt.segments[index];
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
-        if ((s.entries[(va - (index << SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT] & ENTRY_VALUE) == ENTRY_WINDOW) {
+        u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
+        if ((page_entry(&g_pt.entries, (u32)index, page) & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW) {
             end = va;
             break;
         }
@@ -545,16 +568,19 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
 
 bool gpu_translate_current(u64 address, u64 size, GpuAddress* out) {
     size = size ? size : 1;
-    u64 index = address >> SEGMENT_SHIFT;
+    u64 index = address >> PT_SEGMENT_SHIFT;
     bool tiled = false;
-    if (g_pt.live && index < MAX_SEGMENTS && address + size <= (index << SEGMENT_SHIFT) + SEGMENT_SIZE) {
-        u64 segment_base = index << SEGMENT_SHIFT;
+    if (g_pt.live && index < PT_MAX_SEGMENTS &&
+        address + size <= (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE) {
+        u64 segment_base = index << PT_SEGMENT_SHIFT;
         u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
         u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
         AcquireSRWLockExclusive(&g_pt.lock); // looking units up may note where frames show
         const Segment& s = g_pt.segments[index];
-        for (u32 p = first; s.buffer && !tiled && p <= last; p++)
-            tiled = entry_mapped(s.entries[p]) || (s.entries[p] & ENTRY_VALUE) == ENTRY_STALE;
+        for (u32 p = first; s.buffer && !tiled && p <= last; p++) {
+            u32 entry = page_entry(&g_pt.entries, (u32)index, p);
+            tiled = pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE;
+        }
         tiled = tiled || range_tiled(address, size);
         ReleaseSRWLockExclusive(&g_pt.lock);
     }
@@ -570,51 +596,65 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out) {
 
 // --- title memory changes ----------------------------------------------------------------------------
 
-// Pages of [base, base + size) in segment `index` that were resolved become stale. Watches over units
-// shown there ended unreported (other frames are mapped there now): they're armed again elsewhere.
-static void stale_pages(u32 index, u64 base, u64 size) {
-    Segment& s = g_pt.segments[index];
-    if (!s.buffer)
+struct StaleRange {
+    u64 base;
+    u64 size;
+};
+
+// A page of a range whose mappings changed: if it was resolved, it becomes stale, and the unit it showed
+// loses that entry. Watches over units shown in the range ended unreported (other frames are mapped there
+// now): they're armed again elsewhere. Page tables lock held.
+static void stale_page(void* context, u32 index, u32 page) {
+    const StaleRange* r = (const StaleRange*)context;
+    u32 entry = page_entry(&g_pt.entries, index, page);
+    u32 value = entry & PT_ENTRY_VALUE;
+    if (!entry || value == PT_ENTRY_STALE)
         return;
-    u64 segment_base = (u64)index << SEGMENT_SHIFT;
-    u64 lo = base > segment_base ? base : segment_base;
-    u64 hi = base + size < segment_base + SEGMENT_SIZE ? base + size : segment_base + SEGMENT_SIZE;
-    for (u64 va = ALIGN_DOWN(lo, MEM_PAGE_SIZE); va < hi; va += MEM_PAGE_SIZE) {
-        u32 page = (u32)((va - segment_base) >> MEM_PAGE_SHIFT);
-        u32 entry = s.entries[page];
-        u32 value = entry & ENTRY_VALUE;
-        if (!entry || value == ENTRY_STALE)
-            continue;
-        if (value == ENTRY_WINDOW) {
-            s.entries[page] = 0; // windows follow mappings themselves; the next access routes it again
-            directory_mark(va);
-            continue;
-        }
-        if (value != ENTRY_EMPTY) {
-            u64 key = g_pt.tile_owner[value - 1];
-            Unit* u = key ? unit_of(key) : nullptr;
-            if (u && u->va >= base && u->va < base + size) {
-                if (u->flags & UNIT_WATCHED)
-                    watched_take(u->va);
-                u->flags &= ~UNIT_WATCHED;
-                u->va = 0; // another address is found for it
-                if (u->flags & UNIT_CPU)
-                    list_unit(u, key);
-            }
-        }
-        s.entries[page] = ENTRY_STALE | (entry & ENTRY_WRITABLE);
-        g_pt.stale.push({index, page});
+    if (value == PT_ENTRY_WINDOW) {
+        // Windows follow mappings themselves; the next access routes it again.
+        page_entries_set(&g_pt.entries, index, page, 0);
+        directory_mark(page_address(index, page));
+        return;
     }
+    if (value != PT_ENTRY_EMPTY) {
+        u64 key = g_pt.tile_owner[value - 1];
+        Unit* u = key ? unit_of(key) : nullptr;
+        if (u && u->va >= r->base && u->va < r->base + r->size) {
+            if (u->flags & UNIT_WATCHED)
+                watched_take(u->va);
+            u->flags &= ~UNIT_WATCHED;
+            u->va = 0; // another address is found for it
+            if (u->flags & UNIT_CPU)
+                list_unit(u, key);
+        }
+    }
+    // The unit keeps its tile until the flush: resolved again then, the page may show it again.
+    page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | (entry & PT_ENTRY_WRITABLE));
+    g_pt.stale.push({index, page});
 }
 
 // Pages of [start, start + size) in every segment reaching them become stale. Page tables lock held.
 static void stale_range(u64 start, u64 size) {
-    for (u64 index = start >> SEGMENT_SHIFT; index < MAX_SEGMENTS && (index << SEGMENT_SHIFT) < start + size;
-         index++) {
-        stale_pages((u32)index, start, size); // the segment starting in this granule
-        if (index > 0)
-            stale_pages((u32)index - 1, start, size); // and the one reaching into it
-    }
+    StaleRange r = {start, size};
+    page_entries_visit(&g_pt.entries, start, size, stale_page, &r);
+}
+
+static void drop_tile_visit(void* context, u32 index, u32 page) {
+    u32 tile = *(const u32*)context;
+    u32 entry = page_entry(&g_pt.entries, index, page);
+    if (pt_entry_tile(entry) != tile)
+        return;
+    page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | (entry & PT_ENTRY_WRITABLE));
+    g_pt.stale.push({index, page});
+}
+
+// Entries still mapping a tile whose unit goes without its memory being unmapped first (frames freed
+// while shown at more addresses than looked at) become stale: resolved again at the flush, they map what
+// is there then. Walks every segment, so it is the exception. Page tables lock held.
+static void drop_tile_entries(u32 tile) {
+    LOG_W_ONCE("gpu", "a page table tile is freed while still mapped (frames freed while mapped); its pages "
+                      "are resolved again");
+    page_entries_visit(&g_pt.entries, 0, (u64)PT_MAX_SEGMENTS << PT_SEGMENT_SHIFT, drop_tile_visit, &tile);
 }
 
 static void on_mapping_changed(const u8* base, u64 size) {
@@ -624,11 +664,12 @@ static void on_mapping_changed(const u8* base, u64 size) {
     u64 start = (u64)base;
     stale_range(start, size);
     // A range of graphics memory released (and maybe another made at its address since): its units and
-    // their tiles go.
+    // their tiles go. Nothing maps them any more once all of its pages are stale.
     MemRange range;
     SectionUnits* sec = find_section(start);
     if (sec && (!mem_query_range((const void*)sec->base, &range) || (u64)range.base != sec->base ||
                 range.size != sec->size)) {
+        stale_range(sec->base, sec->size);
         for (u64 i = 0; i < sec->size >> MEM_PAGE_SHIFT; i++)
             free_unit_tile(&sec->units[i]);
         free(sec->units);
@@ -649,14 +690,15 @@ static void on_frames_freed(u64 count, const u64* pfns) {
             continue;
         Unit& u = g_pt.frames[id];
         if (u.tile != GPU_NO_TILE) {
-            // Freed while still mapped: the pages showing it no longer map its tile, which goes to others.
-            u64 vas[4];
-            u32 n = mem_frame_addresses(pfns[i], vas, 4);
-            for (u32 k = 0; k < n && k < 4; k++)
+            // Freed while still mapped: the pages showing it no longer map its tile, which goes to others
+            // (free_unit_tile finds entries at further addresses).
+            u64 vas[16];
+            u32 n = mem_frame_addresses(pfns[i], vas, ARRAY_COUNT(vas));
+            for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++)
                 stale_range(vas[k], MEM_PAGE_SIZE);
         }
         free_unit_tile(&u);
-        u.flags &= UNIT_LISTED; // a listed key finds nothing to do
+        u.flags &= UNIT_LISTED; // a listed key finds nothing to do; a return finds it gone
         u.va = 0;
     }
     ReleaseSRWLockExclusive(&g_pt.lock);
@@ -862,8 +904,8 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
         if (!u)
             continue;
         u->flags &= ~UNIT_LISTED;
-        if (u->tile == GPU_NO_TILE)
-            continue;
+        if (u->tile == GPU_NO_TILE || (u->flags & UNIT_RETURNING))
+            continue; // nothing to keep in step: no tile, or one nothing maps that goes back to title memory
         if ((key & FRAME_KEY) && !u->va)
             u->va = frame_address(key); // 0 while mapped nowhere: listed again when the GPU reaches it
         bool cpu = (u->flags & UNIT_CPU) && u->va;
@@ -931,27 +973,156 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
     return s_uploads.count != 0;
 }
 
+// --- tiles nothing maps ------------------------------------------------------------------------------
+
+// Ends what a unit's tile needed (its watch, its pages taken from the CPU) and frees the tile: title
+// memory is the only copy from now on, as for memory the GPU never reached. Page tables lock held.
+static void release_unit(Unit* u, u64 key) {
+    if (u->flags & UNIT_WATCHED) {
+        mem_unwatch_writes((const void*)u->va, MEM_PAGE_SIZE, WATCH_CLIENT);
+        watched_take(u->va);
+    }
+    if (u->flags & UNIT_TAKEN) {
+        // Given back where it shows now. A frame shown nowhere stays taken until it is mapped and touched
+        // again: on_taken then finds no tile and gives it back.
+        u64 va = (key & FRAME_KEY) ? frame_address(key) : u->va;
+        if (va)
+            mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+    }
+    free_unit_tile(u);
+    u->flags &= UNIT_LISTED; // a listed key finds nothing to do
+    if (key & FRAME_KEY)
+        u->va = 0; // found again where it shows once it gets a tile again
+}
+
+// Tiles whose last entry went since the last flush and that nothing maps now. A unit the GPU can't have
+// written (not taken) gives its tile up at once; a taken one returns it first (see Return). Memory only
+// the GPU reaches keeps its tile: that is all of it, freed with the memory. Page tables lock held.
+static void release_unmapped() {
+    u32 tile;
+    bool point = false;
+    while (page_entries_next_unmapped(&g_pt.entries, &tile)) {
+        u64 key = g_pt.tile_owner[tile];
+        Unit* u = key ? unit_of(key) : nullptr;
+        if (!u || u->tile != tile || (u->flags & UNIT_RETURNING) || !(u->flags & UNIT_CPU))
+            continue;
+        if (!(u->flags & UNIT_TAKEN)) {
+            release_unit(u, key);
+            continue;
+        }
+        if (!g_pt.return_buffer)
+            continue; // no way back to title memory: the tile stays with its frame (logged at init)
+        // The work that may have written it is submitted by now: the title unmapped the memory after the
+        // work it ordered before, and later work no longer reaches the tile (this flush unmaps it, and
+        // later submissions wait for this flush).
+        if (!point) {
+            GpuRetirePoint p;
+            gpu_retire_point(&p);
+            g_pt.return_points.push(p);
+            point = true;
+        }
+        u->flags |= UNIT_RETURNING;
+        g_pt.returns.push({key, tile, g_pt.return_points.count - 1, RETURN_NO_SLOT});
+    }
+}
+
+// Goes through the returns: those mapped again meanwhile stay tiles; those whose title memory became
+// current meanwhile (the CPU reached the page, see on_taken, or a device wrote it) are freed; so are
+// those of a batch now copied, once the copy is written into title memory. Page tables lock held.
+static void review_returns() {
+    bool done = g_pt.return_submission && gpu_queue_completed(g_pt.slot) >= g_pt.return_submission;
+    // With no returns left, a batch still being copied feeds nobody: the next batch's copies run after it
+    // on the same queue.
+    if (done || !g_pt.returns.count)
+        g_pt.return_submission = 0;
+    if (!g_pt.returns.count)
+        return;
+    u32 kept = 0;
+    for (u32 i = 0; i < g_pt.returns.count; i++) {
+        Return r = g_pt.returns.items[i];
+        Unit* u = unit_of(r.key);
+        if (!u || u->tile != r.tile || !(u->flags & UNIT_RETURNING))
+            continue; // gone with its memory meanwhile
+        if (page_entries_refs(&g_pt.entries, r.tile)) {
+            // Mapped again: the tile stays the GPU's copy, kept in step as before.
+            u->flags &= ~UNIT_RETURNING;
+            list_unit(u, r.key);
+            continue;
+        }
+        if (u->flags & UNIT_TAKEN) {
+            if (!done || r.slot == RETURN_NO_SLOT) {
+                g_pt.returns.items[kept++] = r; // waiting for the work that may write it, or for its copy
+                continue;
+            }
+            if (u8* host = host_page(u, r.key, true))
+                memcpy(host, g_pt.return_mapped + (u64)r.slot * GPU_TILE_SIZE, GPU_TILE_SIZE);
+            g_pt.returned++;
+        }
+        release_unit(u, r.key);
+    }
+    g_pt.returns.count = kept;
+    // Retire points older than every return left go (returns are in the order their points were taken).
+    u32 first = kept ? g_pt.returns.items[0].point : g_pt.return_points.count;
+    if (first && first * 2 >= g_pt.return_points.count) {
+        g_pt.return_points.count -= first;
+        memmove(g_pt.return_points.items, g_pt.return_points.items + first,
+                g_pt.return_points.count * sizeof(GpuRetirePoint));
+        for (u32 i = 0; i < kept; i++)
+            g_pt.returns.items[i].point -= first;
+    }
+}
+
+// Whether a batch of returns can be copied now: none is being copied, and the GPU is done with the work
+// that may have written the oldest. Page tables lock held.
+static bool returns_ready() {
+    return g_pt.returns.count && !g_pt.return_submission && g_pt.return_buffer &&
+           gpu_retire_point_reached(g_pt.return_points.items[g_pt.returns.items[0].point]);
+}
+
+// Records the copies of the next batch of returns into the readback buffer on `list`; returns how many.
+// Page tables lock held.
+static u32 record_returns(ID3D12GraphicsCommandList* list) {
+    if (!returns_ready())
+        return 0;
+    u32 n = 0, checked = 0xFFFFFFFFu;
+    bool reached = false;
+    for (u32 i = 0; i < g_pt.returns.count && n < RETURN_TILES; i++) {
+        Return& r = g_pt.returns.items[i];
+        if (r.point != checked) {
+            checked = r.point;
+            reached = gpu_retire_point_reached(g_pt.return_points.items[r.point]);
+        }
+        if (!reached)
+            break; // later returns wait for later work
+        list->CopyBufferRegion(g_pt.return_buffer, (u64)n * GPU_TILE_SIZE, g_pt.pool_view,
+                               (u64)r.tile * GPU_TILE_SIZE, GPU_TILE_SIZE);
+        r.slot = n++;
+    }
+    return n;
+}
+
 // Maps what was translated and uploads what the CPU wrote since the last time, on the page tables'
 // queue; title work submitted from then on waits for it (g_pt.last_submission). Page tables lock held.
 // Where the GPU reads title page `va` now, for the address directory: through a segment page mapped to a
 // tile (the segment starting in the page's granule, else the one reaching into it), through a window, or
 // nowhere (routed nowhere yet, or nothing mapped there). Page tables lock held.
 static void directory_update(u64 va) {
-    u64 index = va >> SEGMENT_SHIFT;
+    u64 index = va >> PT_SEGMENT_SHIFT;
     u32 entries[2] = {};
     for (u64 k = 0; k < 2 && k <= index; k++) {
-        if (index - k >= MAX_SEGMENTS || !g_pt.segments[index - k].buffer)
+        if (index - k >= PT_MAX_SEGMENTS || !g_pt.segments[index - k].buffer)
             continue;
         const Segment& s = g_pt.segments[index - k];
-        u64 offset = va - ((index - k) << SEGMENT_SHIFT);
-        entries[k] = s.entries[offset >> MEM_PAGE_SHIFT];
-        if (entry_mapped(entries[k])) {
+        u64 offset = va - ((index - k) << PT_SEGMENT_SHIFT);
+        entries[k] = page_entry(&g_pt.entries, (u32)(index - k), (u32)(offset >> MEM_PAGE_SHIFT));
+        if (pt_entry_mapped(entries[k])) {
             gpu_directory_set(va, s.buffer, offset);
             return;
         }
     }
     GpuAddress w;
-    bool windowed = (entries[0] & ENTRY_VALUE) == ENTRY_WINDOW || (entries[1] & ENTRY_VALUE) == ENTRY_WINDOW;
+    bool windowed =
+        (entries[0] & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW || (entries[1] & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
     if (windowed && gpu_window_find(va, &w))
         gpu_directory_set(va, w.buffer, w.offset);
     else
@@ -962,17 +1133,22 @@ static void flush_locked() {
     gpu_ring_trim(&g_pt.staging); // what a burst of uploads grew it to goes back (nothing taken yet)
     for (u32 i = 0; i < g_pt.stale.count; i++) {
         const StalePage& p = g_pt.stale.items[i];
-        Segment& s = g_pt.segments[p.segment];
-        if ((s.entries[p.page] & ENTRY_VALUE) == ENTRY_STALE &&
-            !resolve_page(p.segment, p.page, (s.entries[p.page] & ENTRY_WRITABLE) != 0))
-            set_entry(p.segment, p.page, ENTRY_EMPTY); // no longer graphics memory
+        u32 entry = page_entry(&g_pt.entries, p.segment, p.page);
+        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE &&
+            !resolve_page(p.segment, p.page, (entry & PT_ENTRY_WRITABLE) != 0))
+            set_entry(p.segment, p.page, PT_ENTRY_EMPTY); // no longer graphics memory
     }
     g_pt.stale.count = 0;
+    // With stale pages resolved again, what nothing maps any more is known: a frame the title moved since
+    // the last flush shows where it went and keeps its tile.
+    review_returns();
+    release_unmapped();
     // Entries change on the CPU now and go up with this flush's list, after its mappings and uploads.
     for (u32 i = 0; i < g_pt.directory_pages.count; i++)
         directory_update(g_pt.directory_pages.items[i]);
     g_pt.directory_pages.count = 0;
-    if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending())
+    bool returning = returns_ready();
+    if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending() && !returning)
         return;
     CopyList& l = g_pt.lists[g_pt.next_list];
     bool recording = begin_list(l);
@@ -983,6 +1159,8 @@ static void flush_locked() {
     if (units_staging)
         units_staging->AddRef();
     copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
+    u32 returned = recording ? record_returns(l.list) : 0;
+    copied = copied || returned;
     if (recording)
         l.list->Close();
     if (!copied && !g_pt.maps.count)
@@ -992,8 +1170,7 @@ static void flush_locked() {
     // now, so their order doesn't matter.
     for (u32 i = 0; i < g_pt.maps.count; i++) {
         PendingMap& m = g_pt.maps.items[i];
-        u32 entry = g_pt.segments[m.segment].entries[m.page];
-        m.tile = entry_mapped(entry) ? (entry & ENTRY_VALUE) - 1 : GPU_NO_TILE;
+        m.tile = pt_entry_tile(page_entry(&g_pt.entries, m.segment, m.page));
     }
     qsort(g_pt.maps.items, g_pt.maps.count, sizeof(PendingMap), compare_maps);
     apply_maps();
@@ -1006,12 +1183,14 @@ static void flush_locked() {
         gpu_ring_submitted(&g_pt.staging, number);
         g_pt.next_list = (g_pt.next_list + 1) % COPY_LISTS;
     }
+    if (returned)
+        g_pt.return_submission = number;
     g_pt.last_submission = number;
 }
 
 static bool work_pending() {
     return g_pt.work.count || g_pt.maps.count || g_pt.stale.count || g_pt.directory_pages.count ||
-           gpu_directory_pending();
+           g_pt.returns.count || gpu_directory_pending();
 }
 
 // Flushes what is pending and returns the page table work submitted so far. Under the lock: another
@@ -1142,11 +1321,23 @@ void gpu_page_tables_init() {
     }
     memset(zeros, 0, GPU_TILE_SIZE);
     gpu_set_name(g_pt.pool_view, "page tables: tile pool view");
+    // Without it, tiles the GPU may have written stay with their frames once nothing maps them.
+    g_pt.return_buffer =
+        create_buffer(D3D12_HEAP_TYPE_READBACK, (u64)RETURN_TILES * GPU_TILE_SIZE, "page tables: returns");
+    if (g_pt.return_buffer && FAILED(g_pt.return_buffer->Map(0, nullptr, (void**)&g_pt.return_mapped))) {
+        g_pt.return_buffer->Release();
+        g_pt.return_buffer = nullptr;
+    }
+    if (!g_pt.return_buffer)
+        LOG_E("gpu",
+              "cannot create the page tables' return buffer; tiles nothing maps that GPU work may have "
+              "written are kept");
 
     g_pt.frame_count = (u32)mem_physical_total_pages();
     g_pt.frames = (Unit*)calloc(g_pt.frame_count, sizeof(Unit));
     g_pt.tile_owner = (u64*)calloc((u64)GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES, sizeof(u64));
-    if (!g_pt.frames || !g_pt.tile_owner)
+    if (!g_pt.frames || !g_pt.tile_owner ||
+        !page_entries_init(&g_pt.entries, GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES))
         FATAL("out of memory for GPU page tables");
     for (u32 i = 0; i < g_pt.frame_count; i++)
         g_pt.frames[i].tile = GPU_NO_TILE;
@@ -1157,9 +1348,18 @@ void gpu_page_tables_init() {
     g_pt.live = true;
 }
 
-void gpu_page_tables_usage(u64* tiles, u64* downloads) {
+void gpu_page_tables_usage(PageTableUsage* out) {
+    *out = {};
     AcquireSRWLockShared(&g_pt.lock);
-    *tiles = g_pt.tiles;
-    *downloads = g_pt.downloads;
+    out->tiles = g_pt.tiles;
+    out->frame_tiles = g_pt.frame_tiles;
+    out->other_tiles = g_pt.tiles - g_pt.frame_tiles;
+    out->downloads = g_pt.downloads;
+    out->returned = g_pt.returned;
+    // Tiles of units nothing maps: returns in flight, and memory only the GPU reaches between mappings.
+    // Walks the pool, which reports can afford.
+    for (u32 t = 0; g_pt.tile_owner && t < g_pt.entries.tiles; t++)
+        if (g_pt.tile_owner[t] && !page_entries_refs(&g_pt.entries, t))
+            out->unmapped += GPU_TILE_SIZE;
     ReleaseSRWLockShared(&g_pt.lock);
 }

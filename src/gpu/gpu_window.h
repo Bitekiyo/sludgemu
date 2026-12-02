@@ -17,12 +17,14 @@
 void gpu_window_init();
 
 // Translates title GPU addresses [address, address + size) to a window over title memory. Fails
-// (logged) if the range isn't mapped or isn't inside one block of title memory.
+// (logged) if the range isn't mapped or isn't inside one block of title memory. Frames mapped there that
+// nothing has written yet get system memory (and may form a block then).
 bool gpu_window_translate(u64 address, u64 size, GpuAddress* out);
 
 // The same, but a range that isn't inside one block fails quietly: for callers with another way
-// to reach such memory.
-bool gpu_translate_contiguous(u64 address, u64 size, GpuAddress* out);
+// to reach such memory. Frames nothing has written yet are bound to system memory only with `bind`;
+// otherwise they are in no block, and a range holding one fails.
+bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out);
 
 // The same, but physical memory is reached only through a chunk window already open: for callers that
 // can read title memory themselves rather than pin a whole chunk for the GPU.
