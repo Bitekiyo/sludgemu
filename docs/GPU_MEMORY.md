@@ -21,8 +21,15 @@ Memory both CPU and GPU use is windowed: the title's own graphics allocations (o
 write-combined memory (what the CPU writes for the GPU to read once) and physical memory something
 has written. Memory the CPU can't reach, and physical memory nothing has written yet (render target
 memory, buffers the GPU fills), goes to the page tables, as do accesses a window can't serve (frames
-mapped out of order). A page keeps its way once chosen, so every view of it sees the same memory;
-when the title maps other frames there, it is chosen again.
+mapped out of order). An access is windowed only if all of it is of the first kind. A page keeps its
+way once chosen, so every view of it sees the same memory; when the title maps other frames there, it
+is chosen again.
+
+Frames nothing has written yet have no system memory. A window attempt gives them some only where
+the window is wanted whatever they hold: write-combined memory, the small values the CPU polls (see
+Coherence), and accesses reaching pages already windowed (one window keeps every earlier view of
+those pages coherent). Otherwise an access over such frames is left to the page tables, without
+system memory.
 
 ## Page tables
 
@@ -36,7 +43,16 @@ A page the page tables serve is backed by a **tile** of video memory (`gpu/tile_
 the segments that reach it. The tile belongs to what backs the page, not to the address: in physical
 memory the **frame** mapped there (every address showing it shares the tile, as on console), in other
 graphics memory the page itself. Mapping happens on the page tables' own copy queue, which every title
-submission waits for; tiles nothing maps any more go back to the pool once the GPU is done with them.
+submission waits for.
+
+A tile lasts while a segment page maps it. The page tables count, per tile, the segment entries
+mapping it (`gpu/page_entries.h`): a frame can show at several addresses, and every address lies in
+two segments. When the title unmaps or remaps pages, they are resolved again at the next flush (the
+frame now mapped there gets a tile of its own); a tile whose count is then 0 (its frame shows nowhere
+the page tables reach any more) goes back to the pool, once the GPU is done with the work submitted
+until then. If GPU work may have written it (its page is taken, see below), its contents are copied
+back into the frame first, on the page tables' queue once that work is done: the frame outlives its
+mappings, as on console. Memory only the GPU reaches keeps its tiles until it is released.
 
 ## Coherence
 

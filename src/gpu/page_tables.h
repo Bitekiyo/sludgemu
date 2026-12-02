@@ -9,7 +9,9 @@
 // physical memory behind the page (every address showing the frame shares it), or to the page itself in
 // other graphics memory. Pages get tiles when a translation first reaches them, with the contents of
 // title memory; CPU writes to them are uploaded before the next submission; pages GPU work may write are
-// taken from the CPU after each submission and copied back when the CPU next touches them.
+// taken from the CPU after each submission and copied back when the CPU next touches them. A tile lasts
+// while a segment page maps it: once the title maps its frame nowhere the page tables reach, it goes back
+// to the pool, its contents first copied back to title memory if GPU work may have written them.
 
 struct GpuAddress {
     // The segment (or window, for coherent access). Both allow unordered access: every view of title
@@ -58,5 +60,13 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out);
 // it isn't graphics memory.
 bool gpu_page_tables_route(u64 address);
 
-// Memory reports: bytes of tiles the page tables hold, and the downloads so far.
-void gpu_page_tables_usage(u64* tiles, u64* downloads);
+// Memory reports.
+struct PageTableUsage {
+    u64 tiles;       // bytes of tiles the page tables hold
+    u64 frame_tiles; // of those, tiles of frames of physical memory
+    u64 other_tiles; // and of pages of other graphics memory
+    u64 unmapped;    // bytes of tiles nothing maps (going back to title memory; GPU-only memory between maps)
+    u64 downloads;   // tiles copied back so far because the CPU touched a page GPU work may have written
+    u64 returned;    // tiles copied back so far because nothing mapped them any more
+};
+void gpu_page_tables_usage(PageTableUsage* out);

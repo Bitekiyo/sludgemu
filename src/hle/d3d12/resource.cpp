@@ -836,8 +836,8 @@ void console_memory_report(const char* why) {
     K32GetPerformanceInfo(&system, sizeof(system));
     u64 chunk_windows = 0, block_windows = 0, replaced_windows = 0;
     gpu_window_usage(&chunk_windows, &block_windows, &replaced_windows);
-    u64 page_table_tiles = 0, downloads = 0;
-    gpu_page_tables_usage(&page_table_tiles, &downloads);
+    PageTableUsage page_tables = {};
+    gpu_page_tables_usage(&page_tables);
     TargetTileUsage targets = {};
     target_tiles_usage(&targets);
     GpuRingUsage rings = {};
@@ -855,11 +855,14 @@ void console_memory_report(const char* why) {
         "memory:   system: commit %llu of %llu MiB, %llu MiB RAM free; this process: private %llu MiB "
         "(VRAM is charged here too), working set %llu MiB; physical memory chunks %llu MiB (%llu MiB bound); "
         "GPU windows over chunks %llu MiB, over other memory %llu MiB (+%llu MiB replaced); page tables %llu "
-        "MiB of tiles, %llu pages copied back",
+        "MiB of tiles, %llu pages copied back (frames %llu MiB, other memory %llu MiB, mapped nowhere "
+        "%llu MiB; %llu pages copied back once mapped nowhere)",
         (u64)system.CommitTotal * system.PageSize >> 20, (u64)system.CommitLimit * system.PageSize >> 20,
         (u64)system.PhysicalAvailable * system.PageSize >> 20, (u64)process.PrivateUsage >> 20,
         (u64)process.WorkingSetSize >> 20, chunks >> 20, (mem_physical_bound_pages() << MEM_PAGE_SHIFT) >> 20,
-        chunk_windows >> 20, block_windows >> 20, replaced_windows >> 20, page_table_tiles >> 20, downloads);
+        chunk_windows >> 20, block_windows >> 20, replaced_windows >> 20, page_tables.tiles >> 20,
+        page_tables.downloads, page_tables.frame_tiles >> 20, page_tables.other_tiles >> 20,
+        page_tables.unmapped >> 20, page_tables.returned);
 
     // Where the counters come from. VRAM: whole textures, tile heaps and the rest (rings, descriptor
     // heaps, the driver's). Shared memory is mostly windows, heaps opened over title memory, which pin it
@@ -880,7 +883,7 @@ void console_memory_report(const char* why) {
           "windows over title memory %llu + other heaps %llu (upload rings %llu, %llu of them retired); "
           "private %llu MiB = VRAM + other heaps + CPU memory %llu; outside the process: physical memory "
           "chunks %llu, title GPU memory windowed %llu",
-          video.local_usage >> 20, total >> 20, tile_heaps >> 20, page_table_tiles >> 20,
+          video.local_usage >> 20, total >> 20, tile_heaps >> 20, page_tables.tiles >> 20,
           (targets.shared + targets.own) >> 20, vram_other >> 20, rings.local >> 20,
           rings.local_retired >> 20, video.shared_usage >> 20, windows >> 20, shared_other >> 20,
           rings.upload >> 20, rings.upload_retired >> 20, (u64)process.PrivateUsage >> 20, cpu_private >> 20,

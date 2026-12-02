@@ -839,6 +839,7 @@ void test_warm_pool();
 void test_submission();
 void test_command_args();
 void test_shared_tiles();
+void test_page_entries();
 void test_dxil_writer();
 void test_shader_ir();
 void test_shader_translate_ir();
@@ -870,6 +871,7 @@ int main() {
     test_taken_pages();
     test_device_writes();
     test_shared_tiles();
+    test_page_entries();
     test_xapu_decode();
     test_xapu_convert();
     test_xdsp();

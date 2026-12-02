@@ -232,7 +232,7 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
     return buffer;
 }
 
-static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, GpuAddress* out) {
+static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool bind, GpuAddress* out) {
     if (size == 0)
         size = 1;
     AcquireSRWLockShared(&g_windows.lock);
@@ -244,10 +244,23 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, GpuAdd
     if (ok)
         return true;
 
-    // No translation yet, or one too short: the block may reach further.
+    // No translation yet, or one too short: the block may reach further. Mapped frames show up in a block
+    // only once their views are backed: a frame already bound just needs its view mapped (no new memory),
+    // but a frame nothing has written yet has no system memory, and binding it is worth it only where a
+    // window is wanted whatever it holds (`bind`). Without that, such a range is left as it was, for the
+    // page tables to serve.
     MemBlock block;
-    mem_prepare((const void*)address, size); // the GPU can't fault pages in
-    if (!mem_backing_block((const void*)address, &block)) {
+    bool found = mem_backing_block((const void*)address, &block);
+    if (!found || size > (u64)block.base + block.size - address) {
+        if (!bind && mem_any_pending((const void*)address, size)) {
+            if (!quiet)
+                LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches frames nothing has written", address, size);
+            return false;
+        }
+        mem_prepare((const void*)address, size);
+        found = mem_backing_block((const void*)address, &block);
+    }
+    if (!found) {
         LOG_E("gpu", "GPU access to unmapped title memory 0x%llx+0x%llx", address, size);
         return false;
     }
@@ -259,7 +272,9 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, GpuAdd
         return false;
     }
     block = window_extent(block, address, size);
-    mem_prepare(block.base, block.size); // GPU accesses anywhere in it take the fast path above
+    // The GPU can't fault pages in. Covers [address, address + size) (lazily committed memory included),
+    // and GPU accesses anywhere in it take the fast path above.
+    mem_prepare(block.base, block.size);
 
     Window entry = {(u64)block.base, (u64)block.base + block.size, 0, nullptr, 0, false};
     u32 chunk;
@@ -332,15 +347,15 @@ void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
 }
 
 bool gpu_window_translate(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, false, true, out);
+    return translate(address, size, false, true, true, out);
 }
 
-bool gpu_translate_contiguous(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, true, true, out);
+bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out) {
+    return translate(address, size, true, true, bind, out);
 }
 
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, true, false, out);
+    return translate(address, size, true, false, false, out);
 }
 
 // Title mappings changed: translations over those pages may lead to the wrong frames, or memory

@@ -182,6 +182,8 @@ add_executable(sludgemu WIN32
     gpu/shared_tiles.cpp
     gpu/page_tables.h
     gpu/page_tables.cpp
+    gpu/page_entries.h
+    gpu/page_entries.cpp
     gpu/shader_programs.h
     gpu/shader_programs.cpp
     gpu/shader_cache.h
