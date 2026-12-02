@@ -24,8 +24,7 @@ static void* const* g_command_signature_table = nullptr;
 
 static void command_signature_destroy(void* object) {
     ConsoleCommandSignature* s = (ConsoleCommandSignature*)object;
-    if (s->desktop)
-        s->desktop->Release();
+    gpu_retire(s->desktop); // submitted work may still execute indirectly through it
     free(s->arguments);
     if (s->root_signature)
         console_release(s->root_signature);
@@ -62,8 +61,19 @@ static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_D
         *work = INDIRECT_DRAW_INDEXED;
         stride = gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW_INDEXED);
         break;
+    case CONSOLE_INDIRECT_DISPATCH_SINGLE: {
+        // The console argument carries dispatch flags after its type (where desktop arguments keep their
+        // first field). None of them is carried out yet: name each set of flags once.
+        u32 flags;
+        memcpy(&flags, (const u8*)&desc->pArgumentDescs[0] + sizeof(u32), sizeof(flags));
+        static volatile long logged = 0;
+        if (flags && !(InterlockedOr(&logged, (long)flags) & (long)flags))
+            LOG_W("d3d12", "indirect dispatch signature (stride %u) with dispatch flags 0x%x: not carried out "
+                           "(0x20: records count threads, 0x4: groups start at 0, 0x8/0x10: ordered append)",
+                  desc->ByteStride, flags);
+    }
+        [[fallthrough]];
     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
-    case CONSOLE_INDIRECT_DISPATCH_SINGLE:
         argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
         *work = INDIRECT_DISPATCH;
         stride = gpu_indirect_check_record_bytes(INDIRECT_CHECK_DISPATCH);
