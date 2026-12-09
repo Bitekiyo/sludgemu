@@ -2664,8 +2664,8 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
 // least-recently-used textures are let go through defer_unmap until pool-used falls under 88%, latched
 // until usage drops below 80%.
 // Tier 2 (host-RAM/commit pressure): on 16 GiB RAM systems, VRAM tile heaps also charge system commit.
-// When host available RAM falls below 768 MiB or commit reaches 86% while pool_used > 3 GiB, cold
-// textures untouched for >= 10 s are unmapped (up to 512 MiB per 5 s cooldown) with `cold_evicted = 1`
+// When host available RAM falls below 1.5 GiB or commit reaches 86% while pool_used > 3 GiB, cold
+// textures untouched for >= 10 s are unmapped (up to 1.5 GiB per 5 s cooldown) with `cold_evicted = 1`
 // so any texture bound again seamlessly wakes and re-uploads via g_rewake_inbox.
 static bool tile_eviction_due() {
     u64 now = GetTickCount64();
@@ -2765,19 +2765,19 @@ static bool evict_tiles_locked() {
         const u64 target_used = vm.local_budget * 88 / 100 > other ? vm.local_budget * 88 / 100 - other : 0;
         if (pool_used > target_used)
             need = pool_used - target_used;
-    } else if (pool_used > MiB(3072) && now - g_sync.cold_evict_ms >= 15000) {
+    } else if (pool_used > MiB(3072) && now - g_sync.cold_evict_ms >= 5000) {
         PERFORMANCE_INFORMATION pi = {};
         pi.cb = sizeof(pi);
         if (K32GetPerformanceInfo(&pi, sizeof(pi))) {
             avail_phys = (u64)pi.PhysicalAvailable * pi.PageSize;
             commit_used = (u64)pi.CommitTotal * pi.PageSize;
             commit_limit = (u64)pi.CommitLimit * pi.PageSize;
-            bool ram_low = avail_phys < MiB(768);
+            bool ram_low = MiB(1536) > avail_phys;
             bool commit_high = commit_limit && commit_used * 100 >= commit_limit * 86;
             if (ram_low || commit_high) {
                 cold_mode = true;
                 u64 over_floor = pool_used - MiB(3072);
-                need = over_floor < MiB(768) ? over_floor : MiB(768);
+                need = MiB(1536) > over_floor ? over_floor : MiB(1536);
             }
         }
     }
