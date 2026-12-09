@@ -1335,48 +1335,27 @@ static IrVal uitofp(IrTranslator& x, IrVal v) {
     return ir_cast(x.m, IR_UITOFP, IR_F32, v);
 }
 
-static constexpr u32 k_f32_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
-static constexpr u32 k_f32_fin_nz = k_f32_fin | IR_F32_NEVER_ZERO;
-
-// mul_legacy: zero if either operand is, whatever the other (infinity, NaN).
+// The console's legacy multiplies give zero when either operand is zero, even with infinity or NaN as the
+// other; IEEE multiplies give NaN there. Keeping that exactly costs a select and two compares per multiply
+// wherever the operands aren't known to be finite: about 15% of the code of large programs, and as much of
+// the driver's compile time. Programs only see the difference with infinite or NaN operands, so they are
+// plain multiplies: a deliberate trade of that corner for compile time. A constant zero operand still gives
+// zero (it costs nothing).
 static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
-    if (a == b)
-        return x.fmul(a, b);
-    u64 ka = 0, kb = 0;
-    bool ca = ir_const_value(x.m, a, &ka);
-    bool cb = ir_const_value(x.m, b, &kb);
-    if ((ca && (ka & 0x7FFFFFFFu) == 0) || (cb && (kb & 0x7FFFFFFFu) == 0))
+    u64 k = 0;
+    if ((ir_const_value(x.m, a, &k) && (k & 0x7FFFFFFFu) == 0) ||
+        (ir_const_value(x.m, b, &k) && (k & 0x7FFFFFFFu) == 0))
         return x.kf(0.0f);
-    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
-    constexpr u32 k_fin_nn = k_f32_fin | IR_F32_NONNEG;
-    constexpr u32 k_fin_pos = k_fin_nn | IR_F32_NEVER_ZERO;
-    if (((pa & k_fin_nn) == k_fin_nn && (pb & k_fin_nn) == k_fin_nn) ||
-        ((pa & k_fin_pos) == k_fin_pos && (pb & IR_F32_NEVER_NEG_ZERO)) ||
-        ((pb & k_fin_pos) == k_fin_pos && (pa & IR_F32_NEVER_NEG_ZERO)) ||
-        ((pa & k_f32_fin_nz) == k_f32_fin_nz && (pb & IR_F32_NEVER_ZERO)) ||
-        ((pb & k_f32_fin_nz) == k_f32_fin_nz && (pa & IR_F32_NEVER_ZERO)))
-        return x.fmul(a, b);
-    IrVal zero = x.kf(0.0f);
-    IrVal is_z;
-    if ((pa & IR_F32_NEVER_ZERO) || ((pb & k_fin_nn) == k_fin_nn && (pa & IR_F32_NEVER_NEG_ZERO)))
-        is_z = x.fcmp(IR_FCMP_OEQ, b, zero);
-    else if ((pb & IR_F32_NEVER_ZERO) || ((pa & k_fin_nn) == k_fin_nn && (pb & IR_F32_NEVER_NEG_ZERO)))
-        is_z = x.fcmp(IR_FCMP_OEQ, a, zero);
-    else
-        is_z = x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero));
-    return x.sel(is_z, zero, x.fmul(a, b));
+    return x.fmul(a, b);
 }
 
-// mad_legacy: mul_legacy(a, b) + c. When mul_legacy(a, b) can only differ from fmul(a, b) in the sign of
-// zero (both operands finite, or one finite non-zero) and c is never -0.0, (+0.0) + c === (-0.0) + c in
-// IEEE round-to-nearest-even, so plain fadd(fmul(a, b), c) is bit-exact and fuses on the host GPU.
-static IrVal mad_legacy(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
-    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b), pc = ir_f32_props(x.m, c);
-    if ((pc & IR_F32_NEVER_NEG_ZERO) &&
-        (((pa & k_f32_fin) == k_f32_fin && (pb & k_f32_fin) == k_f32_fin) ||
-         (pa & k_f32_fin_nz) == k_f32_fin_nz || (pb & k_f32_fin_nz) == k_f32_fin_nz))
-        return x.fadd(x.fmul(a, b), c);
-    return x.fadd(mul_legacy(x, a, b), c);
+// mul_legacy(a, b) + c, fused (one rounding) as the console's v_fmac_legacy_f32 is, or not (v_mad_legacy_f32).
+static IrVal mad_legacy(IrTranslator& x, IrVal a, IrVal b, IrVal c, bool fused) {
+    IrVal product = mul_legacy(x, a, b);
+    u64 k = 0;
+    if (fused && !ir_const_value(x.m, product, &k))
+        return x.fmad(a, b, c);
+    return x.fadd(product, c);
 }
 
 // med3 of floats: the median, or with a NaN among them the minimum of the three (the host's minimum, like
@@ -2048,7 +2027,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, x.fadd(x.fmul(f(x, in, 0), f(x, in, 1)), x.as_f(dst_value(x, in))));
         return true;
     case OP_V_FMAC_LEGACY_F32:
-        vfloat(x, in, mad_legacy(x, f(x, in, 0), f(x, in, 1), x.as_f(dst_value(x, in))));
+        vfloat(x, in, mad_legacy(x, f(x, in, 0), f(x, in, 1), x.as_f(dst_value(x, in)), true));
         return true;
     case OP_V_MAD_F32: // not fused on the console: the product is rounded
     case OP_V_MADMK_F32:
@@ -2062,7 +2041,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, x.fmad(f(x, in, 0), f(x, in, 1), f(x, in, 2)));
         return true;
     case OP_V_MAD_LEGACY_F32:
-        vfloat(x, in, mad_legacy(x, f(x, in, 0), f(x, in, 1), f(x, in, 2)));
+        vfloat(x, in, mad_legacy(x, f(x, in, 0), f(x, in, 1), f(x, in, 2), false));
         return true;
     case OP_V_MIN3_F32:
         vfloat(x, in, min_max(x, false, min_max(x, false, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));

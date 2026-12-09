@@ -187,6 +187,7 @@ static void fill(const Window* w, u64 address, GpuAddress* out) {
     out->offset = w->buffer_offset + (address - w->base);
     out->desktop_address = w->desktop_address + (address - w->base);
     out->available = w->end - address;
+    out->permanent = !w->own_heap;
 }
 
 // Translations over large blocks (a title's multi-gigabyte pools) cover only the granules in use, so
@@ -447,10 +448,26 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
 }
 
 bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out) {
+    u32 snap_slot;
+    const WindowSnapshot* snap = snap_enter(&snap_slot);
+    const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
+    if (!sw) {
+        snap_leave(snap_slot);
+        return false;
+    }
+    if (!sw->own_heap) {
+        fill(sw, address, out);
+        *base_out = sw->base;
+        *end_out = sw->end;
+        snap_leave(snap_slot);
+        return true;
+    }
+    snap_leave(snap_slot);
     AcquireSRWLockShared(&g_windows.lock);
     const Window* w = find_window(address);
     if (w) {
-        w->buffer->AddRef();
+        if (w->own_heap)
+            w->buffer->AddRef();
         fill(w, address, out);
         *base_out = w->base;
         *end_out = w->end;
@@ -661,6 +678,7 @@ static bool mirror_translate(u64 address, u64 size, GpuAddress* out) {
     out->offset = offset;
     out->desktop_address = g_mirror.gpu_address + offset;
     out->available = MIRROR_BLOCK - (address - base);
+    out->permanent = false;
     return true;
 }
 

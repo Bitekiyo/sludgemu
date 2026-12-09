@@ -134,6 +134,8 @@ struct ThreadActivity {
     volatile u64 start_qpc;
     u64 view_create_ticks;
     u64 view_copy_ticks;
+    u64 total_view_create_ticks;
+    u64 total_view_copy_ticks;
     u32 view_create_count;
     u32 view_copy_count;
     u64 view_sub_ticks[4];

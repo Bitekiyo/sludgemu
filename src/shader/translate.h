@@ -277,9 +277,9 @@ struct InlineSampler {
 // shadow, which therefore holds a record for it. Garbage descriptor addresses then read zeros.
 #define SHADER_HEAP_NULL_SLOT 995904u
 
-// Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views), but
-// for typed views of formats the device can't load through one: translated programs read buffers through
-// read-write handles, and test the kind only for formatted buffer loads and image reads.
+// Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views; typed
+// views the device can't load through one are null views, see BufferViewPlan): translated programs read
+// buffers through read-write handles, and test the kind only for image reads.
 enum ShadowViewKind : u32 {
     SHADOW_VIEW_NONE = 0, // nothing written (slots holding data get a null UAV and SHADOW_VIEW_UAV)
     SHADOW_VIEW_SRV = 1,
@@ -291,6 +291,10 @@ enum ShadowElement : u32 {
     SHADOW_ELEMENT_FLOAT = 0, // float, unorm and snorm formats
     SHADOW_ELEMENT_UINT = 1,
     SHADOW_ELEMENT_SINT = 2,
+    // A typed buffer view of 3-channel 32-bit floats, which no device loads through a typed read-write view:
+    // a raw view of the console's range (biased, see SHADER_RAW_VIEW_BIAS_MASK), whose elements formatted
+    // accesses read and write as their three dwords (32-bit floats need no conversion).
+    SHADOW_ELEMENT_FLOAT3 = 3,
 };
 
 // The GPU address directory (gpu/address_directory.h): how translated code reads title GPU memory at an

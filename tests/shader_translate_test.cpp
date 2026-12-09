@@ -741,18 +741,18 @@ static void test_view_kinds() {
         CHECK(!hlsl_has("    ByteAddressBuffer b_"));
     }
     {
-        // A formatted load from a slot only read: either typed view, by the slot's kind in the shadow.
+        // A formatted load from a slot only read: through the read-write typed view, as every buffer read.
         Asm a = {};
         load_buffer_descriptor(a, 0);
         a.mubuf_idxen(MUBUF_LOAD_FORMAT_X, 4, 0, 8);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has(k_shadow_kind_branch));
+        CHECK(!hlsl_has(k_shadow_kind_branch));
         CHECK(hlsl_has("RWBuffer<float4> b_"));
-        CHECK(hlsl_has("    Buffer<float4> b_"));
+        CHECK(!hlsl_has("    Buffer<float4> b_"));
     }
     {
-        // Another slot written doesn't decide this one.
+        // Another slot written: still no kind to test.
         Asm a = {};
         load_buffer_descriptor(a, 0);
         a.sop1(SOP1_MOV_B32, 4, 0);
@@ -762,7 +762,7 @@ static void test_view_kinds() {
         a.mubuf_idxen(MUBUF_LOAD_FORMAT_X, 4, 0, 8);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has(k_shadow_kind_branch));
+        CHECK(!hlsl_has(k_shadow_kind_branch));
     }
     {
         // Sampled through and written: no desktop view does both.
@@ -1674,9 +1674,9 @@ static void test_raw_view_bias() {
     CHECK(hlsl_has("uint v0_ = o_ + 0u < n_ ? b_.Load(a_ + 0u) : 0u;"));
 }
 
-// Every kind of buffer view the title makes is an unordered access view on desktop, but typed views of
-// formats the device can't load through one; the kind the title made still says whether GPU work writes
-// the memory. Copies of a slot remake the view from the plan its marker keeps.
+// Every kind of buffer view the title makes is an unordered access view on desktop; typed views made to read
+// in formats the device can't load through one are unreadable (null views). The kind the title made still
+// says whether GPU work writes the memory. Copies of a slot remake the view from the plan its marker keeps.
 static void test_buffer_view_plans() {
     struct Case {
         ShadowViewKind made;
@@ -1688,7 +1688,7 @@ static void test_buffer_view_plans() {
         {SHADOW_VIEW_SRV, false, false, SHADOW_VIEW_UAV, false}, // raw or structured, constant buffers
         {SHADOW_VIEW_UAV, false, false, SHADOW_VIEW_UAV, true},
         {SHADOW_VIEW_SRV, true, true, SHADOW_VIEW_UAV, false},  // typed, format loads through UAVs
-        {SHADOW_VIEW_SRV, true, false, SHADOW_VIEW_SRV, false}, // typed, it doesn't: stays an SRV
+        {SHADOW_VIEW_SRV, true, false, SHADOW_VIEW_UAV, false}, // typed, it doesn't: unreadable (a null view)
         {SHADOW_VIEW_UAV, true, false, SHADOW_VIEW_UAV, true},  // made to write: a UAV all the same
         {SHADOW_VIEW_UAV, true, true, SHADOW_VIEW_UAV, true},
     };
@@ -1696,6 +1696,7 @@ static void test_buffer_view_plans() {
         const Case& c = k_cases[i];
         BufferViewPlan plan = buffer_view_plan(c.made, c.typed, c.typed_uav_load);
         CHECK(plan.kind == c.kind && plan.gpu_writes == c.gpu_writes);
+        CHECK(plan.unreadable == (c.typed && !c.typed_uav_load && c.made == SHADOW_VIEW_SRV));
         // Through a slot marker's type word, with the other marker bits around it, and into the shadow.
         u32 other = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | DESCRIPTOR_MARKER_RECORD |
                     1u << DESCRIPTOR_MARKER_DIMENSION_SHIFT;

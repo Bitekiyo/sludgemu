@@ -2,6 +2,9 @@
 
 #include <windows.h>
 #include <stdlib.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "common/log.h"
 #include "common/profile.h"
@@ -1023,6 +1026,95 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
     return run_count;
 }
 
+// Non-temporal AVX2 streaming helpers for write-combined (WC) upload rings. Avoids MSVC CRT
+// `rep movsb` / RFO cache-line penalties on WC staging buffers while remaining coherent after sfence.
+static void mem_copy_wc_nofence(void* dst, const void* src, u64 size) {
+#if defined(__AVX2__)
+    if (size < 128) {
+        memcpy(dst, src, (usize)size);
+        return;
+    }
+    u8* d = (u8*)dst;
+    const u8* s = (const u8*)src;
+    u64 mis = (uintptr_t)d & 31u;
+    if (mis) {
+        u64 head = 32u - mis;
+        memcpy(d, s, (usize)head);
+        d += head;
+        s += head;
+        size -= head;
+    }
+    while (size >= 128) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)s);
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(s + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(s + 96));
+        _mm256_stream_si256((__m256i*)d, v0);
+        _mm256_stream_si256((__m256i*)(d + 32), v1);
+        _mm256_stream_si256((__m256i*)(d + 64), v2);
+        _mm256_stream_si256((__m256i*)(d + 96), v3);
+        d += 128;
+        s += 128;
+        size -= 128;
+    }
+    while (size >= 32) {
+        _mm256_stream_si256((__m256i*)d, _mm256_loadu_si256((const __m256i*)s));
+        d += 32;
+        s += 32;
+        size -= 32;
+    }
+    if (size)
+        memcpy(d, s, (usize)size);
+#else
+    memcpy(dst, src, (usize)size);
+#endif
+}
+
+static void mem_zero_wc_nofence(void* dst, u64 size) {
+#if defined(__AVX2__)
+    if (size < 128) {
+        memset(dst, 0, (usize)size);
+        return;
+    }
+    u8* d = (u8*)dst;
+    u64 mis = (uintptr_t)d & 31u;
+    if (mis) {
+        u64 head = 32u - mis;
+        memset(d, 0, (usize)head);
+        d += head;
+        size -= head;
+    }
+    __m256i z = _mm256_setzero_si256();
+    while (size >= 128) {
+        _mm256_stream_si256((__m256i*)d, z);
+        _mm256_stream_si256((__m256i*)(d + 32), z);
+        _mm256_stream_si256((__m256i*)(d + 64), z);
+        _mm256_stream_si256((__m256i*)(d + 96), z);
+        d += 128;
+        size -= 128;
+    }
+    while (size >= 32) {
+        _mm256_stream_si256((__m256i*)d, z);
+        d += 32;
+        size -= 32;
+    }
+    if (size)
+        memset(d, 0, (usize)size);
+#else
+    memset(dst, 0, (usize)size);
+#endif
+}
+
+void mem_copy_wc(void* dst, const void* src, u64 size) {
+    if (!size)
+        return;
+    mem_copy_wc_nofence(dst, src, size);
+#if defined(__AVX2__)
+    if (size >= 128)
+        _mm_sfence();
+#endif
+}
+
 void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
     if (!size)
         return;
@@ -1031,6 +1123,7 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
     const u8* end = start_ptr + size;
     CopyRunKind unmapped_kind = zero_unmapped ? COPY_RUN_ZERO : COPY_RUN_SKIP;
     CopyRun runs[64];
+    bool used_nt = false;
 
     while (at < end) {
         u32 run_count = collect_copy_runs(start_ptr, &at, end, unmapped_kind, runs, ARRAY_COUNT(runs));
@@ -1039,14 +1132,26 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
             if (r.kind == COPY_RUN_COPY) {
                 if (r.need_prepare)
                     mem_prepare(start_ptr + r.offset, r.len);
-                memcpy(dst + r.offset, start_ptr + r.offset, r.len);
+                mem_copy_wc_nofence(dst + r.offset, start_ptr + r.offset, r.len);
+                if (r.len >= 128)
+                    used_nt = true;
             } else if (r.kind == COPY_RUN_ZERO) {
-                memset(dst + r.offset, 0, r.len);
+                mem_zero_wc_nofence(dst + r.offset, r.len);
+                if (r.len >= 128)
+                    used_nt = true;
             } else if (r.kind == COPY_RUN_FRAME) {
-                memcpy(dst + r.offset, r.frame, r.len);
+                mem_copy_wc_nofence(dst + r.offset, r.frame, r.len);
+                if (r.len >= 128)
+                    used_nt = true;
             }
         }
     }
+#if defined(__AVX2__)
+    if (used_nt)
+        _mm_sfence();
+#else
+    (void)used_nt;
+#endif
 }
 
 void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, u64 row_bytes, u32 rows,
@@ -1064,6 +1169,7 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
     const u8* end = start_ptr + (u64)(rows - 1) * src_pitch + row_bytes;
     CopyRunKind unmapped_kind = zero_unmapped ? COPY_RUN_ZERO : COPY_RUN_SKIP;
     CopyRun runs[64];
+    bool used_nt = false;
 
     while (at < end) {
         u32 run_count = collect_copy_runs(start_ptr, &at, end, unmapped_kind, runs, ARRAY_COUNT(runs));
@@ -1077,6 +1183,36 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
             u64 run_end = r.offset + r.len;
             u64 row = off / src_pitch;
             u64 col = off % src_pitch;
+            if (col == 0 && row < rows && run_end - off >= src_pitch) {
+                u64 full_rows = (run_end - off) / src_pitch;
+                if (full_rows > (u64)rows - row)
+                    full_rows = (u64)rows - row;
+                u8* d = dst + row * dst_pitch;
+                if (r.kind == COPY_RUN_COPY) {
+                    const u8* s = start_ptr + off;
+                    for (u64 i_row = 0; i_row < full_rows; i_row++) {
+                        mem_copy_wc_nofence(d, s, row_bytes);
+                        d += dst_pitch;
+                        s += src_pitch;
+                    }
+                } else if (r.kind == COPY_RUN_ZERO) {
+                    for (u64 i_row = 0; i_row < full_rows; i_row++) {
+                        mem_zero_wc_nofence(d, row_bytes);
+                        d += dst_pitch;
+                    }
+                } else {
+                    const u8* s = r.frame + (off - r.offset);
+                    for (u64 i_row = 0; i_row < full_rows; i_row++) {
+                        mem_copy_wc_nofence(d, s, row_bytes);
+                        d += dst_pitch;
+                        s += src_pitch;
+                    }
+                }
+                if (row_bytes >= 128)
+                    used_nt = true;
+                row += full_rows;
+                off += full_rows * src_pitch;
+            }
             while (off < run_end && row < rows) {
                 if (col >= row_bytes) {
                     u64 skip = src_pitch - col;
@@ -1090,11 +1226,13 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
                 u64 take = row_rem < run_rem ? row_rem : run_rem;
                 u8* d = dst + row * dst_pitch + col;
                 if (r.kind == COPY_RUN_COPY)
-                    memcpy(d, start_ptr + off, take);
+                    mem_copy_wc_nofence(d, start_ptr + off, take);
                 else if (r.kind == COPY_RUN_ZERO)
-                    memset(d, 0, take);
+                    mem_zero_wc_nofence(d, take);
                 else
-                    memcpy(d, r.frame + (off - r.offset), take);
+                    mem_copy_wc_nofence(d, r.frame + (off - r.offset), take);
+                if (take >= 128)
+                    used_nt = true;
                 off += take;
                 col += take;
                 if (col >= src_pitch) {
@@ -1104,6 +1242,12 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
             }
         }
     }
+#if defined(__AVX2__)
+    if (used_nt)
+        _mm_sfence();
+#else
+    (void)used_nt;
+#endif
 }
 
 bool mem_any_pending(const void* addr, u64 size) {

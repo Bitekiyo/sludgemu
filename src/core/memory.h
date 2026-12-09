@@ -193,6 +193,9 @@ bool mem_any_mapped(const void* addr, u64 size);
 // is tracked and has memory (committed, or mapped frame). Returns the number of mapped pages.
 u64 mem_mapped_pages(const void* addr, u64 size, u64* bitmap);
 
+// Streaming copy into write-combined (WC) upload memory using AVX2 non-temporal stores + sfence.
+void mem_copy_wc(void* dst, const void* src, u64 size);
+
 // Copies [src, src + size) of title memory into `dst` in coalesced contiguous runs: pending unbound
 // frames read as zero without backing them, pending bound non-taken frames copy directly from physical
 // memory without backing them, unmapped bytes are zeroed when `zero_unmapped` is true (left untouched

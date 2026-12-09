@@ -1,5 +1,6 @@
 // Console ID3D12Resource / ID3D12Resource1 / ID3D12Resource2.
 
+#include <intrin.h>
 #include <windows.h>
 #include <psapi.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_tables.h"
 #include "gpu/tile_pool.h"
 #include "hle/xmem/xmem.h"
 
@@ -748,11 +750,65 @@ D3D12_RESOURCE_ALLOCATION_INFO console_resource_allocation_info(const D3D12_RESO
     return {layout.size, layout.base_alignment};
 }
 
+static volatile long g_buf_map_epoch = 1;
+
+static void on_buf_mapping_changed(const u8*, u64) {
+    if (InterlockedIncrement(&g_buf_map_epoch) == 0)
+        InterlockedIncrement(&g_buf_map_epoch);
+}
+
 ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAccess access) {
     if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        u32 cur_map = (u32) * (const volatile long*)&g_buf_map_epoch;
+        u32 seq1 = *(const volatile u32*)&r->buf_cache_seq;
+        if (seq1 && !(seq1 & 1u)) {
+            _ReadWriteBarrier();
+            ID3D12Resource* res = r->buf_cache_res;
+            u64 off = r->buf_cache_offset;
+            u32 map_ep = r->buf_cache_map_epoch;
+            u32 win_gen = r->buf_cache_win_gen;
+            u32 demote_gen = r->buf_cache_demote_gen;
+            bool writable = r->buf_cache_writable;
+            bool pt = r->buf_cache_page_table;
+            _ReadWriteBarrier();
+            if (*(const volatile u32*)&r->buf_cache_seq == seq1 && map_ep == cur_map &&
+                (pt ||
+                 (win_gen == gpu_window_generation() && demote_gen == gpu_page_tables_demote_generation())) &&
+                (access == GPU_READ || writable)) {
+                *offset = off;
+                return res;
+            }
+        }
+        u32 map_before = (u32)InterlockedCompareExchange(&g_buf_map_epoch, 0, 0);
+        u32 win_before = gpu_window_generation();
+        u32 demote_before = gpu_page_tables_demote_generation();
+        bool page_table = false;
         GpuAddress a;
-        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a))
+        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table))
             return nullptr;
+        if (map_before == (u32) * (const volatile long*)&g_buf_map_epoch &&
+            (page_table || (win_before == gpu_window_generation() &&
+                            demote_before == gpu_page_tables_demote_generation()))) {
+            AcquireSRWLockExclusive(&r->lock);
+            u32 seq = r->buf_cache_seq;
+            r->buf_cache_seq = seq + 1;
+            _ReadWriteBarrier();
+            bool keep_writable = r->buf_cache_res == a.buffer && r->buf_cache_map_epoch == map_before &&
+                                 r->buf_cache_page_table == page_table &&
+                                 (page_table || (r->buf_cache_win_gen == win_before &&
+                                                 r->buf_cache_demote_gen == demote_before));
+            r->buf_cache_res = a.buffer;
+            r->buf_cache_offset = a.offset;
+            r->buf_cache_map_epoch = map_before;
+            r->buf_cache_win_gen = win_before;
+            r->buf_cache_demote_gen = demote_before;
+            r->buf_cache_writable = (access == GPU_WRITE) || (keep_writable && r->buf_cache_writable);
+            r->buf_cache_page_table = page_table;
+            _ReadWriteBarrier();
+            u32 done = seq + 2;
+            r->buf_cache_seq = done ? done : 2;
+            ReleaseSRWLockExclusive(&r->lock);
+        }
         *offset = a.offset;
         return a.buffer;
     }
@@ -933,6 +989,7 @@ void console_resource_init() {
         console_build_table("ID3D12Resource", k_resource_entries, ARRAY_COUNT(k_resource_entries),
                             k_resource_impl, ARRAY_COUNT(k_resource_impl));
     init_cast_lists();
+    mem_add_mapping_listener(on_buf_mapping_changed);
 }
 
 // Creates the object for a resource at `gpu_address`; the caller hands it to the title.

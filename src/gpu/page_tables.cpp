@@ -209,6 +209,9 @@ static struct {
     WatchMap watched; // address of each armed watch -> its unit's key
     Array<u64> work;  // unit keys (UNIT_LISTED)
     Array<PendingMap> maps;
+    // Tiles units let go of: the segments map them until the next flush applies `maps`, so they go back
+    // to the pool only once that flush is counted (see release_freed_tiles).
+    Array<u32> freed_tiles;
     Array<StalePage> stale;
     Array<u64> directory_pages; // title pages whose way changed: the address directory follows at the flush
     // Tiles going back to title memory (see Return), oldest first.
@@ -250,6 +253,11 @@ static struct {
 } g_pt = {SRWLOCK_INIT, SRWLOCK_INIT};
 
 static u32 s_download_before[GPU_TILE_SIZE / 4]; // under g_pt.download_lock
+static volatile long g_pt_demote_gen = 1;
+
+u32 gpu_page_tables_demote_generation() {
+    return (u32) * (const volatile long*)&g_pt_demote_gen;
+}
 
 // Busiest regions, a profiling report (hashed open addressing: only while profiling).
 static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
@@ -501,6 +509,18 @@ static bool range_tiled(u64 address, u64 size, u32 required_flags = 0) {
 
 static void drop_tile_entries(u32 tile);
 
+// Hands the tiles units let go of back to the pool. Page entries change at once, but the segments' tile
+// mappings only at a flush (apply_maps): until then a segment page may still map a freed tile, and work on
+// any queue may read or write it there. Called once the flush that unmaps them is counted (or with no
+// mapping change pending, when earlier counted flushes did): the pool hands a tile out again only after
+// the work counted until now finished, that flush included. Page tables lock held.
+static void release_freed_tiles() {
+    if (!g_pt.freed_tiles.count)
+        return;
+    gpu_tiles_free(g_pt.freed_tiles.count, g_pt.freed_tiles.items);
+    g_pt.freed_tiles.count = 0;
+}
+
 // The unit's snapshot, given one if it has none; nullptr past SNAPSHOT_MAX (or without memory). Page
 // tables lock held.
 static u32* unit_snapshot(Unit* u) {
@@ -539,7 +559,7 @@ static void free_unit_tile(Unit* u) {
     // other unit's memory.
     if (page_entries_refs(&g_pt.entries, u->tile))
         drop_tile_entries(u->tile);
-    gpu_tiles_free(1, &u->tile); // reused once the GPU is done with work submitted until now
+    g_pt.freed_tiles.push(u->tile); // still mapped until the next flush (release_freed_tiles)
     if (g_pt.tile_owner[u->tile] & FRAME_KEY)
         g_pt.frame_tiles -= GPU_TILE_SIZE;
     g_pt.tile_owner[u->tile] = 0;
@@ -671,6 +691,7 @@ static void fill_address(u32 index, u64 address, GpuAddress* out) {
     out->offset = offset;
     out->desktop_address = s.desktop_address + offset;
     out->available = PT_SEGMENT_SIZE - offset;
+    out->permanent = true;
 }
 
 // Whether the page tables serve page `entry` for `access` as they are.
@@ -820,6 +841,7 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, boo
         out->offset = offset;
         out->desktop_address = s.desktop_address + offset;
         out->available = PT_SEGMENT_SIZE - offset;
+        out->permanent = true;
         if (out_page_table)
             *out_page_table = true;
         return true;
@@ -881,6 +903,8 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, boo
         }
     }
     if (ok && any_window) {
+        if (InterlockedIncrement(&g_pt_demote_gen) == 0)
+            InterlockedIncrement(&g_pt_demote_gen);
         static volatile long s_mix_logs = 0;
         if (InterlockedIncrement(&s_mix_logs) <= 8)
             LOG_W("gpu",
@@ -1796,7 +1820,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                 // Copy title memory into the cached snapshot first, then stage from the snapshot so we
                 // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
                 memcpy((u8*)snapshot + offset, up.host + offset, size);
-                memcpy(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
+                mem_copy_wc(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
                 list->CopyBufferRegion(pool, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
                 g_pt.counters.changed_dwords += size / 4;
@@ -1807,7 +1831,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             continue;
         }
         if (up.host && staged) {
-            memcpy(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
+            mem_copy_wc(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
             if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
                 run_bytes += GPU_TILE_SIZE;
             } else {
@@ -2032,8 +2056,10 @@ static void flush_locked() {
         directory_update(g_pt.directory_pages.items[i]);
     g_pt.directory_pages.count = 0;
     bool returning = returns_ready();
-    if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending() && !returning)
+    if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending() && !returning) {
+        release_freed_tiles(); // no mapping change pending: counted flushes unmapped them already
         return;
+    }
     bool prof = prof_enabled();
     u64 work_ticks = 0, diff_ticks = 0, alloc_ticks = 0, copy_ticks = 0, begin_ticks = 0, exec_ticks = 0;
     u64 rec_t0 = prof ? prof_now_qpc() : 0;
@@ -2110,6 +2136,7 @@ static void flush_locked() {
         prof_record(PROF_PT_RECORD_UNITS, prof_qpc_to_us(rec_excl), 0, "gpu", "PTRecordUnits");
     }
     if (!copied && !g_pt.maps.count) {
+        release_freed_tiles(); // no mapping change pending: counted flushes unmapped them already
         if (prof && exec_ticks)
             prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(exec_ticks), 0, "gpu", "PTExecute");
         return; // only units waiting for devices
@@ -2128,6 +2155,7 @@ static void flush_locked() {
         prof_record(PROF_PT_APPLY_MAPS, prof_qpc_to_us(pt_t3 - pt_t2), 0, "gpu", "PTApplyMaps");
     ID3D12CommandList* lists[] = {l.list};
     u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, copied ? 1 : 0, lists); // after the mappings
+    release_freed_tiles(); // their unmapping is counted now
     if (prof)
         prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(exec_ticks + (prof_now_qpc() - pt_t3)), 0, "gpu",
                     "PTExecute");
@@ -2144,8 +2172,8 @@ static void flush_locked() {
 }
 
 static bool work_pending() {
-    return g_pt.work.count || g_pt.maps.count || g_pt.stale.count || g_pt.directory_pages.count ||
-           g_pt.returns.count || gpu_directory_pending();
+    return g_pt.work.count || g_pt.maps.count || g_pt.freed_tiles.count || g_pt.stale.count ||
+           g_pt.directory_pages.count || g_pt.returns.count || gpu_directory_pending();
 }
 
 static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) {
