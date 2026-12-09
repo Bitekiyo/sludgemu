@@ -1449,6 +1449,17 @@ void console_descriptor_tick() {
     ReleaseSRWLockExclusive(&g_desc_tick_lock);
 }
 
+void descriptor_records_forget_keepers(ConsoleResource** resources, u32 count) {
+    if (!count)
+        return;
+    u64 keepers[256];
+    u32 n = count > ARRAY_COUNT(keepers) ? ARRAY_COUNT(keepers) : count;
+    for (u32 i = 0; i != n; i++)
+        keepers[i] = (u64)resources[i];
+    for (u32 s = 0; s != RESOURCE_RECORD_SHARDS; s++)
+        view_records_kill_keepers(&g_resource_records[s].records, keepers, n);
+}
+
 // --- descriptor shadow ---------------------------------------------------------------------------------
 
 // A descriptor shadow buffer of `bytes`, mapped for good (upload heap memory is write-combined: written,
