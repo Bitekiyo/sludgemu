@@ -238,7 +238,10 @@ struct ListState {
     UserData emitted_user_data[2]; // graphics, compute: last user data emitted on desktop list
     u64 root_dirty_mask[2];        // bit i = root param i dirty; ~0ull = full rebuild
     const ConsolePipelineState*
-        emitted_table_pso[2];                // pipeline whose table_reach was used in emitted_user_data
+        emitted_table_pso[2]; // pipeline whose table_reach was used in emitted_user_data
+    const ConsolePipelineState* resolved_pipeline[2]; // 0: graphics, 1: compute: cached ready desktop PSO
+    ID3D12PipelineState* resolved_desktop[2];
+    ID3D12RootSignature* resolved_signature[2];
     ConsolePipelineState* pipeline;          // set by the title (not referenced: the title keeps it alive)
     ID3D12PipelineState* bound;              // the desktop pipeline set on the desktop list
     ID3D12RootSignature* bound_signature[2]; // graphics, compute: set on the desktop list
@@ -432,6 +435,7 @@ struct ConsoleCommandList {
     u32 relocation_gen;
     // The last user data built has a table with no shader-visible place: the work using it is skipped.
     bool table_unplaced;
+    u32 reset_count;
     u32 target_layout_capacity;
 };
 
@@ -531,6 +535,15 @@ struct ConsoleResource {
     struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
     ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
     bool placed_listed;           // in that table: textures of placed views, and the title's sampled textures
+    // Lock-free seqlock cache for buffer desktop translations (console_resource_desktop).
+    volatile u32 buf_cache_seq; // odd while writing, even (non-zero) when published
+    ID3D12Resource* buf_cache_res;
+    u64 buf_cache_offset;
+    u32 buf_cache_map_epoch;
+    u32 buf_cache_win_gen;
+    u32 buf_cache_demote_gen;
+    bool buf_cache_writable;
+    bool buf_cache_page_table;
 };
 
 void console_resource_init();
@@ -730,6 +743,9 @@ void console_descriptor_sync_written();
 // Brings console slots [first, first + count), which the title may have written or copied itself,
 // to shader-visible desktop slots from `desktop_first`: the same index or a relocation.
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first);
+
+// Mirrors a command list's noted descriptor tables together, sharing copy/show/window batches per heap.
+void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count);
 
 // Where a table of `count` console slots from `first` is visible to shaders: the same index if the
 // heap shows it there, else room in the relocation ring (to be mirrored into) that `allocator`, the

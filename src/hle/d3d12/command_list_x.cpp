@@ -148,6 +148,7 @@ static void WINAPI list_om_set_sample_mask_x(ConsoleCommandList* self, UINT64 qu
     // where the two differ (see PipelineOutputs).
     self->state.sample_mask_x = mask;
     self->state.has_sample_mask_x = true;
+    self->state.resolved_pipeline[0] = nullptr;
 }
 
 static void set_sample_positions(ConsoleCommandList* self) {

@@ -102,6 +102,16 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
 // need a vertex pipeline).
 static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) {
     ListState& s = self->state;
+    u32 g = graphics ? 0 : 1;
+    if (s.pipeline && s.resolved_pipeline[g] == s.pipeline) {
+        if (graphics && s.pipeline->mesh != mesh) {
+            LOG_W_ONCE("d3d12", "%s with a %s pipeline skipped", mesh ? "DispatchMesh" : "a draw",
+                       mesh ? "vertex" : "mesh");
+            skip_draw(self);
+            return false;
+        }
+        return bind_pipeline(self, graphics, s.resolved_desktop[g], s.resolved_signature[g]);
+    }
     if (graphics && s.pipeline && s.pipeline->mesh != mesh) {
         LOG_W_ONCE("d3d12", "%s with a %s pipeline skipped", mesh ? "DispatchMesh" : "a draw",
                    mesh ? "vertex" : "mesh");
@@ -140,6 +150,9 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
             self->skipped_draws++;
         return false;
     }
+    s.resolved_pipeline[g] = s.pipeline;
+    s.resolved_desktop[g] = desktop;
+    s.resolved_signature[g] = signature;
     return bind_pipeline(self, graphics, desktop, signature);
 }
 
@@ -167,6 +180,12 @@ enum DispatchPrepared {
 // dispatch instead: when its pipeline isn't made yet, `*deferred` gets the dispatch's state.
 static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispatch** deferred) {
     *deferred = nullptr;
+    ListState& s = self->state;
+    if (s.pipeline && s.resolved_pipeline[1] == s.pipeline) {
+        return bind_pipeline(self, false, s.resolved_desktop[1], s.resolved_signature[1])
+                   ? DISPATCH_NOW
+                   : DISPATCH_SKIPPED;
+    }
     if (!can_defer(self))
         return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     PipelineRequest r;
@@ -177,6 +196,9 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         self->prof_counts[CL_PROF_PIPELINE]++;
     }
     if (a == PIPELINE_MADE) {
+        s.resolved_pipeline[1] = s.pipeline;
+        s.resolved_desktop[1] = r.desktop;
+        s.resolved_signature[1] = r.signature;
         return bind_pipeline(self, false, r.desktop, r.signature) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     }
     if (a == PIPELINE_BUILDING) {

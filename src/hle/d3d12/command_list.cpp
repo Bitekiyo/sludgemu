@@ -146,7 +146,6 @@ static u64 desktop_address(u64 address, u64 size, GpuAccess access) {
 static_assert(ROOT_VIEW_EPOCH_BITS + 2 + 32 <= 64, "root view cache entry layout");
 static volatile u64 g_root_views[1u << ROOT_VIEW_CACHE_BITS];
 static volatile long g_root_view_epoch;
-static volatile long g_root_view_resets;
 static volatile long g_root_view_listener_added;
 
 static void on_root_view_mapping_changed(const u8*, u64) {
@@ -271,12 +270,28 @@ static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
         return first;
     if (!self->relocation_gen)
         self->relocation_gen = 1;
-    ConsoleCommandList::Relocation& r = self->relocations[first % ARRAY_COUNT(self->relocations)];
-    if (r.gen == self->relocation_gen && r.heap == heap && r.first == first && r.count == count)
-        return r.desktop_first;
+    static_assert((ARRAY_COUNT(self->relocations) & (ARRAY_COUNT(self->relocations) - 1)) == 0,
+                  "relocations size power of two");
+    u32 mask = ARRAY_COUNT(self->relocations) - 1;
+    u32 base = ((first * 0x9E3779B1u) >> 24) & mask;
+    u32 gen = self->relocation_gen;
+    u32 empty = ~0u;
+    for (u32 p = 0; p < 4; p++) {
+        u32 idx = (base + p) & mask;
+        ConsoleCommandList::Relocation& r = self->relocations[idx];
+        if (r.gen != gen) {
+            if (empty == ~0u)
+                empty = idx;
+            continue;
+        }
+        if (r.heap == heap && r.first == first && r.count == count)
+            return r.desktop_first;
+    }
     u32 desktop_first = console_descriptor_place(heap, self->allocator, first, count);
-    if (desktop_first != ~0u)
-        r = {heap, first, count, desktop_first, self->relocation_gen};
+    if (desktop_first != ~0u) {
+        u32 dst = empty != ~0u ? empty : base;
+        self->relocations[dst] = {heap, first, count, desktop_first, gen};
+    }
     return desktop_first;
 }
 
@@ -337,9 +352,7 @@ static u32 resolve_root_table(ConsoleCommandList* self, const ConsoleRootSignatu
     u32 extent = table_reach(self->state.pipeline, param, rs->table_extent[param]);
     u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
     if (desktop_first != ~0u) {
-        if (list_note_table(self, heap, (u32)v, extent, desktop_first) &&
-            (desktop_first != (u32)v || !heap->written))
-            console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
+        list_note_table(self, heap, (u32)v, extent, desktop_first);
         if (dump_notes && !p.sampler_table && frame_dump_armed())
             note_dump_table(self, heap, (u32)v, extent);
     } else {
@@ -442,26 +455,32 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
     const RootArgs& args = graphics ? s.graphics : s.compute;
     const ConsoleRootSignature* rs = args.signature;
     self->table_unplaced = false;
-    if (!rs || !rs->desktop || !s.user_data_dirty[g])
+    if (!rs || !rs->desktop)
         return;
-    u64 dirty = s.root_dirty_mask[g];
+    UserData& emitted = s.emitted_user_data[g];
+    bool check_pso_tables = emitted.valid && s.emitted_table_pso[g] != s.pipeline &&
+                            rs->table_param_mask != 0 && !frame_dump_armed();
+    if (!s.user_data_dirty[g] && !check_pso_tables)
+        return;
+    u64 dirty = s.user_data_dirty[g] ? s.root_dirty_mask[g] : 0ull;
     s.user_data_dirty[g] = false;
     s.root_dirty_mask[g] = 0;
-    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    UserData& emitted = s.emitted_user_data[g];
-    if (emitted.valid && dirty != ~0ull && !frame_dump_armed()) {
-        if (s.emitted_table_pso[g] != s.pipeline) {
-            u64 tm = rs->table_param_mask & ~dirty;
-            while (tm) {
-                u32 i = ctz64(tm);
-                tm &= tm - 1;
-                if (args.kind[i] == ROOT_ARG_TABLE &&
-                    table_reach(s.emitted_table_pso[g], i, rs->table_extent[i]) !=
-                        table_reach(s.pipeline, i, rs->table_extent[i]))
-                    dirty |= 1ull << i;
-            }
-            s.emitted_table_pso[g] = s.pipeline;
+    if (check_pso_tables && dirty != ~0ull) {
+        u64 tm = rs->table_param_mask & ~dirty;
+        while (tm) {
+            u32 i = ctz64(tm);
+            tm &= tm - 1;
+            if (args.kind[i] == ROOT_ARG_TABLE &&
+                table_reach(s.emitted_table_pso[g], i, rs->table_extent[i]) !=
+                    table_reach(s.pipeline, i, rs->table_extent[i]))
+                dirty |= 1ull << i;
         }
+        s.emitted_table_pso[g] = s.pipeline;
+        if (!dirty)
+            return;
+    }
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    if (emitted.valid && dirty != ~0ull && !frame_dump_armed()) {
         const D3D12_ROOT_SIGNATURE_DESC1* desc = rs->desc;
         u32 num_params =
             desc->NumParameters < ROOT_MAX_PARAMETERS ? desc->NumParameters : ROOT_MAX_PARAMETERS;
@@ -781,6 +800,49 @@ static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     return S_OK; // a part that didn't close is left out of submissions; the title's list stays usable
 }
 
+static void reset_list_state(ListState* s) {
+    s->heaps[0] = s->heaps[1] = nullptr;
+    s->graphics.signature = nullptr;
+    memset(s->graphics.kind, 0, sizeof(s->graphics.kind));
+    s->compute.signature = nullptr;
+    memset(s->compute.kind, 0, sizeof(s->compute.kind));
+    s->user_data_dirty[0] = s->user_data_dirty[1] = false;
+    s->emitted_user_data[0].valid = s->emitted_user_data[1].valid = false;
+    s->root_dirty_mask[0] = s->root_dirty_mask[1] = 0;
+    s->emitted_table_pso[0] = s->emitted_table_pso[1] = nullptr;
+    s->resolved_pipeline[0] = s->resolved_pipeline[1] = nullptr;
+    s->pipeline = nullptr;
+    s->bound = nullptr;
+    s->bound_signature[0] = s->bound_signature[1] = nullptr;
+    memset(&s->outputs, 0, sizeof(s->outputs));
+    s->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    s->vertex_buffer_mask = 0;
+    s->has_index_buffer = false;
+    s->viewport_count = 0;
+    s->scissor_count = 0;
+    s->has_targets = false;
+    s->render_target_count = 0;
+    s->has_depth = false;
+    s->has_blend_factor = false;
+    s->has_stencil_ref = false;
+    s->has_depth_bounds = false;
+    s->predication = nullptr;
+    s->predication_offset = 0;
+    s->predication_op = (D3D12_PREDICATION_OP)0;
+    s->has_sample_mask_x = false;
+    s->sample_mask_x = 0;
+    s->has_shading_rate = false;
+    s->shading_rate_image = nullptr;
+    s->has_view_instance_mask = false;
+    s->view_instance_mask = 0;
+    s->sample_positions_per_pixel = 0;
+    s->sample_position_pixels = 0;
+    s->stream_output_mask = 0;
+    s->in_render_pass = false;
+    memset(s->bound_targets, 0, sizeof(s->bound_targets));
+    s->targets_pending = 0;
+}
+
 static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAllocator* allocator,
                                    void* initial_state, UINT flags) {
     if (!allocator)
@@ -809,9 +871,9 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->dump_read_count = 0;
     self->dump_reads_more = false;
     self->open_occlusion_count = 0;
-    if ((InterlockedIncrement(&g_root_view_resets) & 1023) == 0)
+    if ((++self->reset_count & 1023u) == 0)
         InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
-    memset(&self->state, 0, sizeof(self->state));
+    reset_list_state(&self->state);
     self->table_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));
@@ -842,7 +904,7 @@ static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocat
 static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
     list_end_indirect_batch(self); // predication goes too
     self->desktop->ClearState(nullptr);
-    memset(&self->state, 0, sizeof(self->state));
+    reset_list_state(&self->state);
     self->state.pipeline = (ConsolePipelineState*)pso;
 }
 
@@ -933,24 +995,32 @@ static void WINAPI list_wait_64bit_value_x(ConsoleCommandList* self, UINT64 addr
 // --- pipeline state and root arguments ---------------------------------------------------------------
 
 static void WINAPI list_set_pipeline_state(ConsoleCommandList* self, void* pso) {
-    self->state.pipeline = (ConsolePipelineState*)pso; // the desktop one is found at the next draw
-    self->state.has_sample_mask_x = false;             // a new pipeline brings back its own sample mask
+    ConsolePipelineState* next = (ConsolePipelineState*)pso;
+    if (self->state.pipeline != next || self->state.has_sample_mask_x) {
+        self->state.resolved_pipeline[0] = nullptr;
+        self->state.resolved_pipeline[1] = nullptr;
+    }
+    self->state.pipeline = next;           // the desktop one is found at the next draw
+    self->state.has_sample_mask_x = false; // a new pipeline brings back its own sample mask
 }
 
 static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT count,
                                              ConsoleDescriptorHeap** heaps) {
-    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    ConsoleDescriptorHeap* next[2] = {nullptr, nullptr};
     ID3D12DescriptorHeap* desktop[2];
     u32 n = 0;
-    self->state.heaps[0] = nullptr;
-    self->state.heaps[1] = nullptr;
     for (UINT i = 0; i < count && n < 2; i++) {
         ConsoleDescriptorHeap* heap = heaps[i];
         if (!heap || !heap->visible)
             continue;
-        self->state.heaps[heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0] = heap;
+        next[heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0] = heap;
         desktop[n++] = heap->visible;
     }
+    if (next[0] == self->state.heaps[0] && next[1] == self->state.heaps[1])
+        return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    self->state.heaps[0] = next[0];
+    self->state.heaps[1] = next[1];
     self->desktop->SetDescriptorHeaps(n, desktop);
     // Re-bind root signatures after a heap change: AMD RDNA requires SetDescriptorHeaps before
     // Set*RootSignature for CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED root signatures (as apply_state does).
@@ -994,7 +1064,8 @@ static bool record_root_arg(ConsoleCommandList* self, bool graphics, UINT index,
     RootArgs* args = graphics ? &self->state.graphics : &self->state.compute;
     if (index >= ROOT_MAX_PARAMETERS)
         return false;
-    if (kind != ROOT_ARG_TABLE && args->kind[index] == kind && args->value[index] == value)
+    if (args->kind[index] == kind && args->value[index] == value &&
+        (kind != ROOT_ARG_TABLE || !frame_dump_armed()))
         return true;
     args->kind[index] = kind;
     args->value[index] = value;
@@ -1122,6 +1193,10 @@ static void WINAPI list_set_graphics_root_uav(ConsoleCommandList* self, UINT ind
 
 static void WINAPI list_ia_set_primitive_topology(ConsoleCommandList* self,
                                                   D3D12_PRIMITIVE_TOPOLOGY topology) {
+    if (self->state.topology == topology)
+        return;
+    if ((self->state.topology == CONSOLE_TOPOLOGY_RECT_LIST) != (topology == CONSOLE_TOPOLOGY_RECT_LIST))
+        self->state.resolved_pipeline[0] = nullptr;
     self->state.topology = topology;
     self->desktop->IASetPrimitiveTopology(desktop_topology(topology));
 }
@@ -1247,6 +1322,7 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
     s.has_depth = depth && list_cpu_descriptor(depth->ptr, 1, &s.depth);
     s.render_target_count = count;
     s.has_targets = true;
+    s.resolved_pipeline[0] = nullptr;
     // Output formats for the desktop pipelines draws need, and the target textures draws write (noted
     // with the next draw).
     PipelineOutputs& o = s.outputs;

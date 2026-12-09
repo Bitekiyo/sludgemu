@@ -1647,17 +1647,21 @@ static constexpr u64 k_zero_slot_fp = zero_slot_fingerprint();
 // A fingerprint of a resource slot's bytes, which notes what the shadow record of a slot holding data has.
 // Each step maps the running value one to one, so slots that differ in one quadword always differ; others
 // collide with odds of 2^-64 (the record would keep the older bytes until the slot changes again).
-static u64 slot_fingerprint(const u8* console) {
-    u64 q[CONSOLE_DESCRIPTOR_SIZE_RESOURCE / 8];
-    memcpy(q, console, sizeof(q));
+static inline u64 slot_fingerprint_q(const u64 q[CONSOLE_DESCRIPTOR_SIZE_RESOURCE / 8]) {
     if ((q[0] | q[1] | q[2] | q[3]) == 0)
         return k_zero_slot_fp;
     u64 h = 0x9E3779B97F4A7C15ull;
-    for (u32 i = 0; i < ARRAY_COUNT(q); i++) {
+    for (u32 i = 0; i < CONSOLE_DESCRIPTOR_SIZE_RESOURCE / 8; i++) {
         h = (h ^ q[i]) * 0xBF58476D1CE4E5B9ull;
         h ^= h >> 31;
     }
     return h;
+}
+
+static u64 slot_fingerprint(const u8* console) {
+    u64 q[CONSOLE_DESCRIPTOR_SIZE_RESOURCE / 8];
+    memcpy(q, console, sizeof(q));
+    return slot_fingerprint_q(q);
 }
 
 // A slot holding nothing we know as a descriptor: a null view (written once while the slot keeps holding
@@ -1969,14 +1973,20 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
                 if (seen->generation == window_gen && seen->address == (q[0] & NATIVE_CBV_ADDRESS_MASK) &&
                     seen->records == (u32)q[1] && seen->tail[0] == q[2] && seen->tail[1] == q[3])
                     continue;
+            } else if (seen->generation && seen->records == SEEN_DATA &&
+                       seen->address == slot_fingerprint_q(q)) {
+                continue;
             }
         }
         for (u32 round = 0; round < 4; round++) {
-            u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
-            if (fast_res && round == 0)
+            u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
+            if (fast_res && round == 0) {
                 memcpy(console, q, 32);
-            else
+            } else {
+                if (bytes < CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
+                    memset(console + bytes, 0, CONSOLE_DESCRIPTOR_SIZE_RESOURCE - bytes);
                 memcpy(console, live, bytes);
+            }
             bool did_write = mirror_slot(heap, i, d, console, window_gen, use_batch, psb, sb, use_wc);
             if (!did_write || memcmp(console, live, bytes) == 0)
                 break;
@@ -2003,6 +2013,70 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
         window_cache_reset(&wc);
     } else {
         mirror_range(heap, first, count, desktop_first);
+    }
+}
+
+void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count) {
+    if (!count)
+        return;
+    if (count == 1) {
+        if (tables[0].heap)
+            console_descriptor_mirror(tables[0].heap, tables[0].first, tables[0].count,
+                                      tables[0].desktop_first);
+        return;
+    }
+    ConsoleDescriptorHeap* heaps[4];
+    u32 heap_count = 0;
+    bool overflow = false;
+    for (u32 t = 0; t < count; t++) {
+        ConsoleDescriptorHeap* h = tables[t].heap;
+        if (!h)
+            continue;
+        bool seen = false;
+        for (u32 i = 0; i < heap_count; i++) {
+            if (heaps[i] == h) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            if (heap_count < ARRAY_COUNT(heaps))
+                heaps[heap_count++] = h;
+            else
+                overflow = true;
+        }
+    }
+    DescriptorCopyBatch copy_batch = {};
+    PendingShowBatch psb = {};
+    ShowRecordBatch sb = {};
+    WindowCache wc = {};
+    for (u32 hi = 0; hi < heap_count; hi++) {
+        ConsoleDescriptorHeap* heap = heaps[hi];
+        for (u32 t = 0; t < count; t++) {
+            const ConsoleCommandList::TableUse& use = tables[t];
+            if (use.heap == heap)
+                mirror_range(heap, use.first, use.count, use.desktop_first, &copy_batch, &psb, &sb, &wc);
+        }
+        flush_copy_batch(&copy_batch, heap->desktop_type);
+        flush_pending_show(heap, &psb, &sb);
+        flush_show_batch(&sb, heap->desktop_type);
+    }
+    window_cache_reset(&wc);
+    if (overflow) {
+        for (u32 t = 0; t < count; t++) {
+            const ConsoleCommandList::TableUse& use = tables[t];
+            if (!use.heap)
+                continue;
+            bool done = false;
+            for (u32 hi = 0; hi < heap_count; hi++) {
+                if (heaps[hi] == use.heap) {
+                    done = true;
+                    break;
+                }
+            }
+            if (!done)
+                console_descriptor_mirror(use.heap, use.first, use.count, use.desktop_first);
+        }
     }
 }
 
