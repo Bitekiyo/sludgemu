@@ -528,6 +528,7 @@ struct ConsoleResource {
     u32 swizzle;                  // cached placed_target_swizzle(desc) for non-buffer resources
     struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
     ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
+    bool placed_listed;           // in that table: textures of placed views, and the title's sampled textures
 };
 
 void console_resource_init();

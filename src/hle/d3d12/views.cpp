@@ -1289,7 +1289,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         if (texture) {
             if (texture->placed_view)
                 note_view_mips(texture, d);
-            else // the title's render target there: read in the view's format, not the target's
+            else // the title's own texture there: read in the view's format (a render target's may differ)
                 d.Format = view_format;
             desktop = texture_srv(self, texture, &d);
         } else {

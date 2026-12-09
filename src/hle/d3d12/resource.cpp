@@ -29,6 +29,7 @@ static const GUID* const k_resource_iids[] = {&__uuidof(ID3D12Object),    &__uui
 
 static void resource_destroy(void* object);
 static void forget_placed_texture(ConsoleResource* r);
+static void list_title_texture(ConsoleResource* r);
 static bool written_texture(const ConsoleResource* r);
 static void add_written_texture(ConsoleResource* r);
 static void forget_written_texture(ConsoleResource* r);
@@ -771,9 +772,9 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
 
 static void resource_destroy(void* object) {
     ConsoleResource* r = (ConsoleResource*)object;
-    if (r->placed_view)
+    if (r->placed_listed)
         forget_placed_texture(r);
-    else if (written_texture(r))
+    if (!r->placed_view && written_texture(r))
         forget_written_texture(r);
     if (texture_sync_tracks(r->desc))
         texture_sync_remove(r);
@@ -1033,8 +1034,10 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
     if (written_texture(r)) {
         add_written_texture(r);
     } else if (texture_sync_tracks(r->desc)) {
-        if (console_bytes)
+        if (console_bytes) {
             shadow_written_textures(gpu_address, gpu_address + console_bytes);
+            list_title_texture(r);
+        }
     }
     // Memory a copied-into texture had holds this one now (buffers don't say so: titles place buffers over
     // whole pools to address them).
@@ -1367,6 +1370,31 @@ static bool placed_grow_locked() {
     return true;
 }
 
+// Adds a texture to the table, newest first in its chain: lookups find the latest texture made over the
+// memory. False if out of memory. g_placed.lock held.
+static bool list_placed_locked(ConsoleResource* r) {
+    if ((!g_placed.buckets || g_placed.count >= g_placed.bucket_mask + 1) && !placed_grow_locked() &&
+        !g_placed.buckets)
+        return false;
+    u32 b = placed_hash(r->gpu_address, g_placed.bucket_mask);
+    r->placed_next = g_placed.buckets[b];
+    g_placed.buckets[b] = r;
+    r->placed_listed = true;
+    g_placed.count++;
+    return true;
+}
+
+// The title's own texture that only the GPU reads joins the table: views of its memory in its description
+// show it rather than a texture of their own, which would hold a second copy of the same texels (the
+// title made the resource and views over the memory, or views of the same memory in other places).
+static void list_title_texture(ConsoleResource* r) {
+    AcquireSRWLockExclusive(&g_placed.lock);
+    bool listed = list_placed_locked(r);
+    ReleaseSRWLockExclusive(&g_placed.lock);
+    if (!listed)
+        LOG_W_ONCE("d3d12", "out of memory listing a texture for views of its memory; they get their own");
+}
+
 // Whether two descriptions lay out the same texture (the placement alignment doesn't matter). Layouts
 // compare by the swizzle they resolve to: a layout left to the runtime and the one it picks (as a
 // placement description reports it) are the same texture. Row-major ones also make row-major desktop
@@ -1389,6 +1417,7 @@ static void forget_placed_texture(ConsoleResource* r) {
             if (*link == r) {
                 *link = r->placed_next;
                 r->placed_next = nullptr;
+                r->placed_listed = false;
                 g_placed.count--;
                 break;
             }
@@ -1525,17 +1554,12 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
             texture_sync_mark_resource(best, TEX_MARK_PLACED, true);
         return best;
     }
-    if ((!g_placed.buckets || g_placed.count >= g_placed.bucket_mask + 1) && !placed_grow_locked() &&
-        !g_placed.buckets) {
+    if (!list_placed_locked(fresh)) {
         ReleaseSRWLockExclusive(&g_placed.lock);
         console_release(fresh);
         LOG_E("d3d12", "out of memory tracking textures of placed memory");
         return nullptr;
     }
-    u32 b = placed_hash(gpu_address, g_placed.bucket_mask);
-    fresh->placed_next = g_placed.buckets[b];
-    g_placed.buckets[b] = fresh;
-    g_placed.count++;
     ReleaseSRWLockExclusive(&g_placed.lock);
     return fresh;
 }
