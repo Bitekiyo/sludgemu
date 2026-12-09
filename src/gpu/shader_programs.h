@@ -42,6 +42,7 @@ struct ShaderProgram {
     ShaderBinary binary; // ready programs (dxil null after a shrink: see binary_lock)
     SRWLOCK binary_lock; // guards binary.dxil shrink/reload
     bool stored;         // binary is in the disk cache: dxil may be let go and reloaded
+    bool dxil_interned;  // binary.dxil is heap memory owned by the DXIL intern table (never a pack pointer)
     volatile s64 last_use_ms; // last pipeline creation needing the DXIL (GetTickCount64)
 
     // The translation inputs, kept until the program is built and kept in the code store
@@ -101,6 +102,11 @@ void shader_program_binary_unlock(ShaderProgram* p);
 // Lets go of retained DXIL of every ready program whose binary is on disk (post-warmup shrink):
 // variant creation reloads it from the cache on demand, with no translation repeated.
 void shader_programs_shrink_dxil();
+// Lets go of one program's retained DXIL (the shrink sweep's unit): intern-owned heap payloads are
+// reference-released, sole-owned heap payloads freed, and pack-borrowed pointers (dxil_borrowed)
+// only dropped — they lie in the mapped programs.pack and must never reach free(). Returns the
+// heap bytes actually freed; *had_dxil (when given) reports whether a payload was let go.
+u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil);
 void shader_wait_begin(ShaderWait* wait, bool dispatch);
 void shader_wait_end(ShaderWait* wait);
 

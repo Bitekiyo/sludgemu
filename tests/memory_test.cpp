@@ -2083,6 +2083,7 @@ void test_shader_translate();
 void test_console_pipeline();
 void test_shader_lanes();
 void test_shader_cache();
+void test_shader_dxil_shrink();
 void test_shader_schedule();
 void test_pipeline_book();
 void test_code_store();
@@ -2170,6 +2171,7 @@ int main(int argc, char** argv) {
     if (!cpu_only)
         test_shader_lanes();
     test_shader_cache();
+    test_shader_dxil_shrink();
     test_shader_schedule();
     test_pipeline_book();
     test_code_store();
