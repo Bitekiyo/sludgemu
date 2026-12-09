@@ -1860,6 +1860,12 @@ static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE t
 static void touch_entry_for_record(const ViewRecord* r, u32 epoch) {
     if (r && r->state == VIEW_RECORD_LIVE && r->key.resource)
         texture_sync_touch_desktop((ID3D12Resource*)(uintptr_t)r->key.resource, epoch);
+    if (r && r->state == VIEW_RECORD_LIVE && r->key.keeper) {
+        // Placed-cache LRU: a mirrored bind is a use of the kept texture, hot or not by creation.
+        ConsoleResource* kept = (ConsoleResource*)(uintptr_t)r->key.keeper;
+        if (kept->placed_view)
+            kept->placed_used_ms = GetTickCount64();
+    }
 }
 
 static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,

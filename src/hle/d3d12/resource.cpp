@@ -1399,6 +1399,7 @@ static struct {
     u32 count;
     SRWLOCK lock;
 } g_placed = {nullptr, 0, 0, SRWLOCK_INIT};
+static volatile LONG64 g_placed_created = 0; // fresh placed views listed (burst demand measure)
 
 static u32 placed_hash(u64 address, u32 mask) {
     return (u32)(((address >> 8) * 0x9E3779B97F4A7C15ull) >> 32) & mask;
@@ -1623,6 +1624,7 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     }
     ReleaseSRWLockExclusive(&g_placed.lock);
     fresh->placed_used_ms = GetTickCount64();
+    InterlockedIncrement64(&g_placed_created);
     return fresh;
 }
 
@@ -1733,17 +1735,30 @@ static void evict_placed_views_budget() {
     ReleaseSRWLockShared(&g_placed.lock);
     if (!vram_hot && 32768 >= count)
         return;
-    // One bounded sweep per 10 s: streaming titles recreate dropped views, and killing records in
-    // bulk floods the retire path, so this paces itself to the cache target instead of chasing it.
+    // Adaptive pace: at burst demand (cache far past target) sweep every 2 s with a drop budget
+    // matching creations since the last sweep (clamped), younger age filter; otherwise one gentle
+    // sweep per 10 s. Killing records in bulk floods the retire path, so budgets stay clamped and
+    // the age/LRU filters keep hot views (creation hits and mirrored binds stamp placed_used_ms).
     static volatile LONG64 last_sweep_ms = 0;
+    static volatile LONG64 last_sweep_created = 0;
     u64 now = GetTickCount64();
+    bool burst = count > 32768;
+    u64 interval_ms = burst ? 2000 : 10000;
+    u64 age_ms = burst ? 10000 : 60000;
     LONG64 last = *(const volatile LONG64*)&last_sweep_ms;
-    if (last && 10000 > now - (u64)last)
+    if (last && interval_ms > now - (u64)last)
         return;
     if (InterlockedCompareExchange64(&last_sweep_ms, (LONG64)now, last) != last)
         return;
+    u32 budget = 512;
+    if (burst) {
+        LONG64 created = *(const volatile LONG64*)&g_placed_created;
+        u64 delta = (u64)(created - *(const volatile LONG64*)&last_sweep_created);
+        InterlockedExchange64(&last_sweep_created, created);
+        budget = delta > 8192 ? 8192 : (delta > 512 ? (u32)delta : 512);
+    }
     u32 dropped_total = 0;
-    while (512 > dropped_total) {
+    while (budget > dropped_total) {
         AcquireSRWLockShared(&g_placed.lock);
         count = g_placed.count;
         if (dropped_total && 32768 >= count) {
@@ -1757,7 +1772,7 @@ static void evict_placed_views_budget() {
                 for (ConsoleResource* r = g_placed.buckets[b]; r; r = r->placed_next) {
                     if (!r->placed_view || r->host_written || !r->texture)
                         continue;
-                    if (r->placed_used_ms && 60000 > now - r->placed_used_ms)
+                    if (r->placed_used_ms && age_ms > now - r->placed_used_ms)
                         continue;
                     if (console_try_add_ref(r))
                         cand[n++] = r;
