@@ -11,7 +11,8 @@
 //   (magnitude, phase) instead.
 // - Convolution is uniformly partitioned overlap-save: the impulse response is a series of
 //   partitions, each the transform of one block of response zero-padded to two blocks, packed as
-//   above; stereo responses keep one series per channel.
+//   above; stereo responses keep one series per channel. A series can end in a block of hardware
+//   settings instead of a partition, marked by a NaN in its first float.
 
 #include <windows.h>
 #include <math.h>
@@ -59,6 +60,7 @@ enum DspType : u32 { DSP_CONVOLUTION = 1, DSP_FORWARD_FFT = 2, DSP_INVERSE_FFT =
 #define XDSP_E_NOT_ALL_HANDLES_DEACTIVATED MAKE_HRESULT(SEVERITY_ERROR, 0xAC8, 0x10A4)
 
 #define MAX_BLOCK    2048u
+#define RESPONSE_SETTINGS_MARKER 0xFFFFACE1u
 #define QUEUE_LENGTH 64u // commands in flight per stream
 
 // --- FFT -----------------------------------------------------------------------------------------
@@ -168,9 +170,10 @@ struct DspStream {
     // Convolution state, per channel: the last two input blocks, and the spectra of past windows
     // (a frequency-domain delay line with one slot per response partition).
     u32 partitions;
-    f32* history; // channels * 2 * block
-    f32* spectra; // channels * partitions * 2 * block
-    u32 newest;   // delay line slot of the latest window
+    f32* history;  // channels * 2 * block
+    f32* spectra;  // channels * partitions * 2 * block
+    f32* response; // response channels * partitions * 2 * block: titles may free theirs on activation
+    u32 newest;    // delay line slot of the latest window
     DspStream* next;
 };
 
@@ -220,8 +223,7 @@ static void convolve(DspStream* s, const DspCommand& c, Complex* scratch) {
         f32* spectra = s->spectra + (usize)ch * s->partitions * window;
         real_forward(history, window, spectra + (usize)s->newest * window, scratch);
 
-        const f32* response = s->params.impulse_response +
-                              (stereo_response ? (usize)ch * s->params.impulse_response_floats : 0);
+        const f32* response = s->response + (stereo_response ? (usize)ch * s->partitions * window : 0);
         memset(acc, 0, window * sizeof(f32));
         for (u32 p = 0; p < s->partitions; p++) {
             u32 slot = (s->newest + s->partitions - p) % s->partitions;
@@ -340,15 +342,26 @@ static HRESULT WINAPI XDspActivate(DspClient* c, const DspActivation* params, Ds
     if (params->type == DSP_CONVOLUTION) {
         u32 window = 2 * params->block_frames;
         s->partitions = params->impulse_response ? params->impulse_response_floats / window : 0;
+        const u32* words = (const u32*)params->impulse_response;
+        if (s->partitions && words[(usize)(s->partitions - 1) * window] == RESPONSE_SETTINGS_MARKER)
+            s->partitions--; // a settings block, not a partition
         if (s->partitions) {
+            u32 responses = (params->options & OPTION_STEREO_RESPONSE) && params->channels == 2 ? 2 : 1;
+            usize floats = (usize)s->partitions * window;
             s->history = (f32*)calloc((usize)params->channels * window, sizeof(f32));
-            s->spectra = (f32*)calloc((usize)params->channels * s->partitions * window, sizeof(f32));
-            if (!s->history || !s->spectra) {
+            s->spectra = (f32*)calloc(params->channels * floats, sizeof(f32));
+            s->response = (f32*)malloc(responses * floats * sizeof(f32));
+            if (!s->history || !s->spectra || !s->response) {
                 free(s->history);
                 free(s->spectra);
+                free(s->response);
                 free(s);
                 return E_OUTOFMEMORY;
             }
+            for (u32 r = 0; r < responses; r++)
+                memcpy(s->response + r * floats,
+                       params->impulse_response + (usize)r * params->impulse_response_floats,
+                       floats * sizeof(f32));
         }
         // The layout of converted impulse responses is inferred (see the top of the file); these
         // numbers show whether a title's responses fit it.
@@ -386,6 +399,7 @@ static HRESULT WINAPI XDspDeactivate(DspStream* s) {
     InterlockedDecrement(&s->client->active);
     free(s->history);
     free(s->spectra);
+    free(s->response);
     free(s);
     return S_OK;
 }

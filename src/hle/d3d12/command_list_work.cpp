@@ -67,7 +67,8 @@ static void skip_draw(ConsoleCommandList* self) {
 }
 
 // Sets a desktop pipeline and its signature on the list for a draw or dispatch, then the user data.
-static void bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12PipelineState* desktop,
+// False when a descriptor table has no shader-visible place: the work is skipped.
+static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12PipelineState* desktop,
                           ID3D12RootSignature* signature) {
     ListState& s = self->state;
     // Pipelines with inline samplers have a signature of their own; changing signatures drops the
@@ -86,6 +87,13 @@ static void bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         s.bound = desktop;
     }
     list_flush_user_data(self, graphics);
+    if (!self->table_unplaced)
+        return true;
+    if (graphics)
+        skip_draw(self);
+    else
+        self->skipped_draws++;
+    return false;
 }
 
 // The desktop pipeline and user data for a draw or dispatch, waiting for the pipeline to be made if
@@ -132,8 +140,7 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
             self->skipped_draws++;
         return false;
     }
-    bind_pipeline(self, graphics, desktop, signature);
-    return true;
+    return bind_pipeline(self, graphics, desktop, signature);
 }
 
 // Before a draw: the writes of target textures bound since the last draw are noted (target_writes.h).
@@ -170,11 +177,16 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         self->prof_counts[CL_PROF_PIPELINE]++;
     }
     if (a == PIPELINE_MADE) {
-        bind_pipeline(self, false, r.desktop, r.signature);
-        return DISPATCH_NOW;
+        return bind_pipeline(self, false, r.desktop, r.signature) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     }
     if (a == PIPELINE_BUILDING) {
         *deferred = deferred_dispatch_capture(self, r);
+        if (*deferred && self->table_unplaced) {
+            deferred_dispatch_release(*deferred);
+            *deferred = nullptr;
+            self->skipped_draws++;
+            return DISPATCH_SKIPPED;
+        }
         if (*deferred)
             return DISPATCH_DEFERRED;
         // Out of memory: waited for, as where the queue can't hold it.

@@ -26,6 +26,13 @@ struct FenceBlock {
 static SRWLOCK g_fence_lock = SRWLOCK_INIT;
 static FenceBlock* g_blocks[FENCE_MAX_BLOCKS];
 
+// GPU work the CPU releases reads what the CPU wrote before: tiled memory, and descriptors the title
+// wrote by memory after the work was submitted.
+static void release_cpu_writes() {
+    console_descriptor_sync_written();
+    gpu_page_tables_release();
+}
+
 static u64 fence_memory_attributes() {
     return xmem_d3d_attributes(XMEM_D3D_OBJECT_RESOURCE, XMEM_TYPE_GRAPHICS_CACHEABLE, FENCE_BLOCK_SIZE,
                                MEM_PAGE_SIZE, false);
@@ -196,7 +203,7 @@ static HRESULT WINAPI fence_signal(ConsoleFence* self, UINT64 value) {
               (unsigned long long)(uintptr_t)self->desktop, (unsigned long long)(uintptr_t)self->value,
               (unsigned long long)prev, (unsigned long long)value);
     *self->value = value;
-    gpu_page_tables_release(); // GPU work waiting for the value reads what the CPU wrote before
+    release_cpu_writes();
     return self->desktop->Signal(value);
 }
 
@@ -247,7 +254,7 @@ void console_counter_wait(u64 address, u64 value) {
             now = *(volatile u64*)address;
         }
         if (now > fence->GetCompletedValue()) {
-            gpu_page_tables_release();
+            release_cpu_writes();
             fence->Signal(now);
         }
         release_trap_locked(c, now);
@@ -262,7 +269,7 @@ static void on_counter_store(u64 base, u64) {
     if (c && c->address == base) {
         u64 value = *(volatile u64*)base;
         if (value > c->fence->GetCompletedValue()) {
-            gpu_page_tables_release(); // the GPU work it releases reads what the CPU wrote before
+            release_cpu_writes();
             c->fence->Signal(value);
         }
         release_trap_locked(c, value);
