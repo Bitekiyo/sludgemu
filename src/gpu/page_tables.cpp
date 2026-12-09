@@ -253,6 +253,11 @@ static struct {
 } g_pt = {SRWLOCK_INIT, SRWLOCK_INIT};
 
 static u32 s_download_before[GPU_TILE_SIZE / 4]; // under g_pt.download_lock
+static volatile long g_pt_demote_gen = 1;
+
+u32 gpu_page_tables_demote_generation() {
+    return (u32) * (const volatile long*)&g_pt_demote_gen;
+}
 
 // Busiest regions, a profiling report (hashed open addressing: only while profiling).
 static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
@@ -896,6 +901,8 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, boo
         }
     }
     if (ok && any_window) {
+        if (InterlockedIncrement(&g_pt_demote_gen) == 0)
+            InterlockedIncrement(&g_pt_demote_gen);
         static volatile long s_mix_logs = 0;
         if (InterlockedIncrement(&s_mix_logs) <= 8)
             LOG_W("gpu",

@@ -73,6 +73,9 @@ bool gpu_page_tables_any_writable_tile(u64 address, u64 size);
 // Lock-free check whether every page of [address, address + size) is already routed to PT_ENTRY_WINDOW.
 bool gpu_page_tables_is_window(u64 address, u64 size);
 
+// Monotonic generation incremented whenever a windowed page range is demoted into page-table tiles.
+u32 gpu_page_tables_demote_generation();
+
 // Routes title page `address` (window or tiles, as for any access) so that the address directory has it
 // from the next submission on: for pages only translated programs reach (gpu/address_directory.h). False if
 // it isn't graphics memory.

@@ -757,12 +757,15 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
         u64 dt1 = prof_now_qpc();
         prof_record(PROF_DESC_TICK, prof_qpc_to_us(dt1 - dt0), 0, "d3d12", "DescTick");
-        console_descriptor_sync_written();
-        u64 dt2 = prof_now_qpc();
-        prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(dt2 - dt1), 0, "d3d12", "DescSyncWritten");
+        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
+            console_descriptor_sync_written();
+            u64 dt2 = prof_now_qpc();
+            prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(dt2 - dt1), 0, "d3d12", "DescSyncWritten");
+        }
     } else {
         console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
-        console_descriptor_sync_written();
+        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
+            console_descriptor_sync_written();
     }
     if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && run_uploads_on_tile_queue(false))
         tile_uploads_done = true;
@@ -820,19 +823,12 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             b.after_generation = list->submitted_generation;
             b.after = list->submitted_number;
         }
-        if (exec_t0 && list->table_count) {
-            u64 dm0 = prof_now_qpc();
-            for (u32 t = 0; t < list->table_count; t++) {
-                const ConsoleCommandList::TableUse& use = list->tables[t];
-                console_descriptor_mirror(use.heap, use.first, use.count, use.desktop_first);
-            }
-            prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - dm0), list->table_count, "d3d12",
-                        "DescMirror");
-        } else {
-            for (u32 t = 0; t < list->table_count; t++) {
-                const ConsoleCommandList::TableUse& use = list->tables[t];
-                console_descriptor_mirror(use.heap, use.first, use.count, use.desktop_first);
-            }
+        if (list->table_count) {
+            u64 dm0 = exec_t0 ? prof_now_qpc() : 0;
+            console_descriptor_mirror_tables(list->tables, list->table_count);
+            if (dm0)
+                prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - dm0), list->table_count,
+                            "d3d12", "DescMirror");
         }
         u32 write_cursor = 0; // the list's first target texture write not handed on yet
         for (u32 s = 0; s < list->segment_count; s++) {
