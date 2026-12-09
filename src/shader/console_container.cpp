@@ -202,7 +202,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     out->code_size = (u32)code_size;
     out->wave32 = (read_u32(record + RECORD_FLAGS) & RECORD_FLAG_WAVE32) != 0;
     out->lds_bytes = read_u32(record + RECORD_LDS);
-    // The prior implementation's FSSM layout records VGPR usage. Round to the programmed RSRC1 allocation,
+    // The FSSM layout records VGPR usage. Round to the programmed RSRC1 allocation,
     // not the larger physical allocation unit of the SIMD.
     u32 used_vgprs = read_u32(record + RECORD_VGPRS) & 0x3FFu;
     u32 granule = out->wave32 ? 8u : 4u;

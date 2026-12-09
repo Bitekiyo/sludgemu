@@ -28,7 +28,7 @@ Runs console x64 binaries natively on Windows by reimplementing the console plat
 - **OS:** Windows 10 or 11 (x64)
 - **Toolchain:** Visual Studio 2026 (v18) with *Desktop development with C++* and *C++ Clang Compiler for Windows* (`clang-cl` / `lld-link`)
 - **Build Tools:** CMake 3.25+ and Ninja *(CMake 4.2+ if using the VS 2026 IDE preset)*
-- **Internet Access:** Needed on first configure to fetch dependencies (Agility SDK, DirectStorage, DXC, FidelityFX, libdeflate, Opus, addrlib)
+- **Internet Access:** Needed on first configure to fetch dependencies (Agility SDK, DirectStorage, DXC, FidelityFX, Streamline SDK headers, libdeflate, Opus, addrlib)
 
 ### Build & Test
 
@@ -68,7 +68,11 @@ sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 | `--frame-stats` | Log frame rate and worst frame time every second |
 | `--gpu-debug` | Enable the D3D12 debug layer |
 | `--gpu-warp` | Run on the WARP software rasterizer |
+| `--upscaler=fsr\|dlss` | Upscaler for the title's upscale calls (default `fsr`, AMD FidelityFX). `dlss` uses NVIDIA DLSS through Streamline on NVIDIA GPUs where it can take a call's inputs, FidelityFX otherwise; needs the Streamline runtime (see below) |
 | `--no-warm-pipelines` | Start the title without preparing recorded compute pipelines first |
+
+DLSS needs NVIDIA's signed Streamline runtime next to `sludgemu.exe`; the build doesn't ship it (see
+[third-party notices](THIRD_PARTY.md)).
 
 ### Output Paths
 
@@ -121,11 +125,6 @@ Bug reports and pull requests are welcome.
 ## Third-Party & Legal
 
 sludgemu is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE).
-
-Parts of sludgemu are ported from [the prior implementation](https://example.invalid/removed) and the
-[the prior layer](https://example.invalid/removed) layer it is based on (both GPL-3.0-or-later): game save
-storage (`src/hle/xgameruntime/game_save_store.cpp`) keeps their on-disk layout, so saves move between the
-layers unchanged. Thanks to their authors.
 
 The XMA decoder is derived from [FFmpeg](https://ffmpeg.org/) (**LGPL-2.1-or-later**). Build-time dependencies retain their respective licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).
 

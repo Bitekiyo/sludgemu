@@ -9,7 +9,7 @@
 #include "test.h"
 
 static void test_schedule_for_machine() {
-    // Three quarters of the logical processors, 2 to SHADER_MAX_WORKERS (the prior implementation's pipeline workers).
+    // Three quarters of the logical processors, 2 to SHADER_MAX_WORKERS.
     ShaderSchedule s = shader_schedule_for(20, GiB(32));
     CHECK(s.workers == 15);
     CHECK(s.compile_budget == GiB(2));

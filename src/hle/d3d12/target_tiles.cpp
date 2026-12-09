@@ -438,8 +438,8 @@ static void hold_key(const TargetTexture* t, u64 key, bool hold) {
 // Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
 // queue. A new texture's regions without contents are discarded. Lock held.
 // The key a texture of class `klass` names the tile of title memory `key` by: textures share a tile only
-// where they are of one class (one description from one place, gpu/tile_classes.h), as the prior implementation gives every
-// title texture memory of its own. Desktop drivers lay each description's texels out in their own way, so
+// where they are of one class (one description from one place, gpu/tile_classes.h). Desktop drivers
+// lay each description's texels out in their own way, so
 // the bytes one description leaves in a tile are garbage to another (whole tiles of NaN in a title's HDR
 // target, written through a tile another texture over the same pages had filled); the console's aliasing
 // of one memory by several descriptions can't be had by sharing tiles. A texture of another class over

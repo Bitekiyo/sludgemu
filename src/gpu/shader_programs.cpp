@@ -22,7 +22,7 @@
 
 // --- jobs --------------------------------------------------------------------------------------------
 
-// Two queues, as the prior implementation's pipeline maker has them (gpu/shader_schedule.h): what something asks for now
+// Two queues (gpu/shader_schedule.h): what something asks for now
 // (requested) and what was merely created (queued), each in its order; every worker takes requested work
 // first.
 #define JOB_CAPACITY 65536
@@ -76,7 +76,7 @@ struct Worker {
 // Requested work: what a draw or dispatch waits for, or a program a waiting thread needs, in the order
 // asked. Queued work: programs and pipelines titles created, and jobs behind them, in the order created; a
 // job continuing one already taken (a pipeline whose programs are built now, shader_program_then) goes
-// first, as the prior implementation makes a pipeline's programs and the pipeline in one job.
+// first: a pipeline's programs and the pipeline are made in one job.
 static JobRing g_requested;
 static JobRing g_queued;
 static ShaderJobHeap g_compiles; // translated programs waiting for memory to compile in, least HLSL first
@@ -141,7 +141,7 @@ static struct {
 
 // --- worker priority ---
 
-// Below the title's own threads (its loading and recording), as the prior implementation's workers: the title's work comes
+// Below the title's own threads (its loading and recording): the title's work comes
 // first on a busy machine, and the workers have the rest.
 static bool set_worker_priority(Worker& w) {
     return SetThreadPriority(w.thread, THREAD_PRIORITY_BELOW_NORMAL) != 0;

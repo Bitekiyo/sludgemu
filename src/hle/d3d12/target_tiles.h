@@ -9,8 +9,8 @@
 // memory. Textures of the same description from the same place (one class) share every tile, and so their
 // texels, as on console: a texture made again over its memory finds what it held. Textures of other
 // classes over the same memory don't share tiles: desktop drivers lay out each description's texels in
-// their own way, so one's bytes are garbage to another, and the prior implementation gives every title texture memory of its
-// own. (Console titles reuse render target memory across passes with textures of other descriptions;
+// their own way, so one's bytes are garbage to another. (Console titles reuse render target memory
+// across passes with textures of other descriptions;
 // what passes between them goes through views, hle/d3d12/placed_targets.h.) Tiles past the title memory's
 // last whole page (desktop layouts can be larger) and tiles of pages without memory are the texture's
 // own.

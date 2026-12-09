@@ -20,8 +20,7 @@
 // and '_' kept, every other byte "%XX"), cut to 100 characters, then '~' and the 64-bit FNV-1a hash
 // of the exact name.
 //
-// This is the layout other compatibility layers use (derived from the prior implementation, GPL-3.0-or-later), so saves
-// move between them by copying the folders. Folders of an older layout (a container folder named by
+// Saves move between layers by copying the folders. Folders of an older layout (a container folder named by
 // its encoded name, one file per blob named the same way, a `.display` file) are converted when a
 // provider opens.
 //

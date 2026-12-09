@@ -1197,7 +1197,7 @@ static void plan_lds_fences(IrTranslator& x, const u32* rpo, u32 reached) {
 // too, but the desktop doesn't. One lane sends that request, and what it dominates (the path for counts out
 // of range) runs in that lane alone: a group barrier there would hang the desktop GPU, where the console's
 // barrier counts waves, not places in the code. Those blocks' barriers are left out, and every barrier of a
-// mesh shader without LDS (as the prior implementation does). Without the memory, nothing is marked.
+// mesh shader without LDS. Without the memory, nothing is marked.
 static void plan_mesh_barriers(IrTranslator& x) {
     const Translator& t = x.t;
     const Program& p = t.program;

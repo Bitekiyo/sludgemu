@@ -1088,7 +1088,6 @@ static void vfloat(IrTranslator& x, const RdnaInst& in, IrVal value) {
 }
 
 IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
-    // Ported from the prior implementation (f16_bits).
     IrVal bits = x.as_u(f);
     IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
     IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
@@ -1300,9 +1299,9 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
 }
 
 // med3 of floats: the median, or with a NaN among them the minimum of the three (the host's minimum, like
-// the console's, skips NaNs). Ported from the prior implementation.
+// the console's, skips NaNs).
 // min/max of floats: as DXIL's FMin/FMax (a NaN gives the other operand), but -0 orders below +0, as on the
-// console, where the host may give either zero. Ported from the prior implementation.
+// console, where the host may give either zero.
 static IrVal min_max(IrTranslator& x, bool max, IrVal a, IrVal b) {
     IrVal r = max ? x.fmax(a, b) : x.fmin(a, b);
     IrVal ia = x.as_u(a), ib = x.as_u(b);
@@ -1321,7 +1320,6 @@ static IrVal med3_f32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
 // fract: x - floor(x), which on the console never reaches 1.0: where it would round to it (a tiny
 // negative x) the result is `below_one`, the largest value under 1.0 of the width. The compare is against
 // a threshold distinct from `below_one`, else drivers fold the select into a minimum that swallows NaNs.
-// Ported from the prior implementation.
 static IrVal fract(IrTranslator& x, IrVal v, f32 threshold, f32 below_one) {
     IrVal r = x.funary(DXOP_Frc, v);
     return x.sel(x.fcmp(IR_FCMP_OGE, r, x.kf(threshold)), x.kf(below_one), r);
@@ -1404,7 +1402,7 @@ static IrVal f32_to_u8(IrTranslator& x, const RdnaInst& in) {
 // round_even(x) is exact and within half a turn), so a large angle keeps its fraction where scaling to
 // radians first would round it away; a zero passes unreduced (the sine of -0 is -0). The sine of a half turn
 // and the cosine of a quarter turn are exactly zero on the console, where the host's function of the
-// rounded angle gives about 1e-7. Infinities and NaN give NaN. Ported from the prior implementation.
+// rounded angle gives about 1e-7. Infinities and NaN give NaN.
 static IrVal sin_rev(IrTranslator& x, DxilOpcode op, IrVal v) {
     IrVal turn = x.fsub(v, x.funary(DXOP_Round_ne, v));
     turn = x.sel(x.fcmp(IR_FCMP_OEQ, v, x.kf(0.0f)), v, turn);

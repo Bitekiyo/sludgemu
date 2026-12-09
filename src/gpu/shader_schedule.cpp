@@ -6,9 +6,9 @@
 
 ShaderSchedule shader_schedule_for(u32 logical_processors, u64 physical_memory) {
     ShaderSchedule s;
-    // Three quarters of the logical processors, 2 to 24 (the prior implementation's pipeline workers): a worker is busy for
+    // Three quarters of the logical processors, 2 to 24: a worker is busy for
     // the whole of a compile (the driver's compiler runs on the calling thread), and the driver's compiles
-    // run side by side well (in the prior implementation's measurements, eight at once took 1.24 times as long each).
+    // run side by side well (eight at once took 1.24 times as long each).
     if (logical_processors == 0)
         logical_processors = 4;
     s.workers = logical_processors * 3 / 4;

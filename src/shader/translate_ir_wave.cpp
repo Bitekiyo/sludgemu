@@ -70,7 +70,7 @@ static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
 }
 
 // AMD RDNA 2 ISA §12.13.1. The offset encodes one of four mappings within a group of 32.
-// A gfx1036 probe (the prior layer ) confirms the rotate pseudocode, not the worked examples.
+// gfx1036 hardware confirms the rotate pseudocode, not the worked examples.
 static IrVal swizzle_lane(IrTranslator& x, u32 offset, IrVal l) {
     if (offset >= 0xe000u) {
         u32 mask = offset & 31u;

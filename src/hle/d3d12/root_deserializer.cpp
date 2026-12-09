@@ -1,4 +1,3 @@
-// The prior implementation's root.rs identified the need to read host-serialized blobs from d3d12_xs.
 // Keep the GDKX IGraphicsUnknown header and IID even though the getter slots match desktop COM.
 #include "hle/d3d12/root_signature.h"
 

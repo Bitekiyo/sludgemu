@@ -1315,8 +1315,8 @@ static void emit_typed_heap_access(IrTranslator& x, const RdnaInst& in, bool rea
     }
 }
 
-// Match the descriptor's actual host format (see Kal0s-design's The prior implementation , GPL-3.0-or-later,
-// for the raw/typed validation mismatch). A typed R32 view takes element, not byte, coordinates.
+// Match the descriptor's actual host format (the raw/typed validation mismatch). A typed R32 view
+// takes element, not byte, coordinates.
 static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsrc, IrVal address) {
     IrModule* m = x.m;
     IrVal kind = shadow_kind_dword(x, rsrc);

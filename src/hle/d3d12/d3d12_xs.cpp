@@ -46,7 +46,7 @@ static const HleExport k_exports[] = {
     HLE_EXPORT_AS(console_serialize_root_signature, "D3D12SerializeRootSignature"),
     HLE_EXPORT_AS(console_create_root_deserializer, "D3D12CreateRootSignatureDeserializer"),
     HLE_EXPORT_AS(console_create_versioned_root_deserializer, "D3D12CreateVersionedRootSignatureDeserializer"),
-    // The prior implementation also handles this as a data import. The GDKX device IID matches desktop.
+    // The GDKX device IID matches desktop.
     HLE_EXPORT_AS(__uuidof(ID3D12Device), "IID_ID3D12Device"),
 };
 

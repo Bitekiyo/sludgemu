@@ -2,7 +2,7 @@
 // how much memory compiles may hold at once. Kept free of threads and Windows calls so the decisions can
 // be tested (tests/shader_schedule_test.cpp); gpu/shader_programs runs them.
 //
-// As the prior implementation's pipeline maker: three quarters of the logical processors make programs and pipelines, below
+// Three quarters of the logical processors make programs and pipelines, below
 // the title's threads in priority, and every one takes what something asks for now (requested work)
 // before what was merely created (queued work), each in its order. A worker is busy for the whole of a
 // compile, so the title's needs go first by order, not by holding workers back for them: workers held

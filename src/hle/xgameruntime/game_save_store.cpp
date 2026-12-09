@@ -1,5 +1,4 @@
-// Game saves on disk; see game_save_store.h. The layout and the recovery rules are those of the prior implementation's
-// XGameSave (GPL-3.0-or-later), which takes the recovery rule from the prior layer.
+// Game saves on disk; see game_save_store.h.
 
 #include "hle/xgameruntime/game_save_store.h"
 
@@ -45,7 +44,7 @@ static usize encode_name(const char* name, wchar_t* out, usize cap, usize max) {
                 break;
             out[n++] = (wchar_t)*p;
         } else {
-            // The cut may fall inside an escape, as the prior implementation's does: the hash keeps folders apart.
+            // The cut may fall inside an escape: the hash keeps folders apart.
             for (u32 i = 0; i < 3; i++) {
                 if (n + 1 > max || n + 2 > cap)
                     break;

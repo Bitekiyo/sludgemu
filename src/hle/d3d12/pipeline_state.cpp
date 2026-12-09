@@ -2821,7 +2821,7 @@ static void pipeline_created(ConsolePipelineState* pso) {
     found.count = known_find(pso->identity, found.outputs);
     if (!pso->compute && found.count < KNOWN_PER_PIPELINE)
         found.count = add_book_outputs(pso->identity, found.outputs, found.count);
-    // Compute pipelines have one variant (no outputs): queued at creation, as the prior implementation queues every pipeline,
+    // Compute pipelines have one variant (no outputs): queued at creation,
     // so the first dispatch, which waits until its pipeline is made, doesn't also wait for the driver's
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
     // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
