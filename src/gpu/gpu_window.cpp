@@ -26,6 +26,7 @@ struct PrivateWindow {
     u64 base;
     u64 end;
     ID3D12Resource* buffer;
+    u64 replaced_at_ms; // when a larger window replaced this one (retire age gate below)
 };
 
 struct WindowList {
@@ -151,9 +152,14 @@ static const Window* find_window(u64 address) {
 
 // Replaced windows pin their pages until the mapping changes, and sequential growth of one
 // window leaves a quadratic trail of them (every earlier size). Keep only a bounded tail: older
-// ones retire through the same fence-deferred release mapping changes already use, which is safe
-// once their recordings have been submitted (the retire point is the last submission).
+// ones retire through the same fence-deferred release mapping changes already use. The fence
+// point covers what was submitted, but a recorded-not-yet-submitted list may still reference the
+// old buffer's addresses (descriptors re-resolve at show time, lists bake theirs at record time),
+// so retirements also wait until the window is 5 s old — lists submit promptly in practice; past
+// 1 GiB retained the cap wins anyway, since pinning gigabytes is worse.
 #define REPLACED_WINDOWS_MAX_BYTES MiB(256)
+#define REPLACED_WINDOWS_HARD_BYTES MiB(1024)
+#define REPLACED_WINDOW_MIN_AGE_MS 5000
 static void keep_replaced(const Window& w) {
     if (g_windows.replaced_count == g_windows.replaced_capacity) {
         u32 capacity = g_windows.replaced_capacity ? g_windows.replaced_capacity * 2 : 16;
@@ -163,13 +169,19 @@ static void keep_replaced(const Window& w) {
         g_windows.replaced = grown;
         g_windows.replaced_capacity = capacity;
     }
-    g_windows.replaced[g_windows.replaced_count++] = {w.base, w.end, w.buffer};
+    u64 now = GetTickCount64();
+    g_windows.replaced[g_windows.replaced_count++] = {w.base, w.end, w.buffer, now};
     g_windows.replaced_bytes += w.end - w.base;
     while (g_windows.replaced_bytes > REPLACED_WINDOWS_MAX_BYTES && g_windows.replaced_count > 1) {
         PrivateWindow& oldest = g_windows.replaced[0];
+        bool old_enough = now - oldest.replaced_at_ms >= REPLACED_WINDOW_MIN_AGE_MS;
+        if (!old_enough &&
+            REPLACED_WINDOWS_HARD_BYTES >= g_windows.replaced_bytes)
+            break;
         g_windows.replaced_bytes -= oldest.end - oldest.base;
         gpu_retire(oldest.buffer);
-        memmove(&g_windows.replaced[0], &g_windows.replaced[1], (g_windows.replaced_count - 1) * sizeof(PrivateWindow));
+        memmove(&g_windows.replaced[0], &g_windows.replaced[1],
+                (g_windows.replaced_count - 1) * sizeof(PrivateWindow));
         g_windows.replaced_count--;
     }
 }
