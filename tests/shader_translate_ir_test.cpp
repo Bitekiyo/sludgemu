@@ -1451,15 +1451,14 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_mul_legacy_sq, sizeof(k_mul_legacy_sq), w32, true, &desc, &out, &dump));
     CHECK(count(dump, "fmul") == 1 && count(dump, "select") == 0 && count(dump, "fcmp") == 0);
 
-    // 2. v_mul_legacy_f32 v4, 2.0, v0 (unknown v0 may be -0.0): keeps single fcmp + select, drops redundant
-    // or.
+    // 2. v_mul_legacy_f32 v4, 2.0, v0: legacy multiplies are plain multiplies (see mul_legacy).
     static const u32 k_mul_legacy_const[] = {
         0x0e0800f4, // v_mul_legacy_f32_e32 v4, 2.0, v0
         STORE_V4,
         END,
     };
     CHECK(translate_with(ir, k_mul_legacy_const, sizeof(k_mul_legacy_const), w32, true, &desc, &out, &dump));
-    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 1 && count(dump, "select") == 1);
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 0 && count(dump, "select") == 0);
 
     // 3. v_mad_legacy_f32 v4, v0, 2.0, 1.0: c=1.0 is never -0.0, so fadd(fmul(v0, 2.0), 1.0) is bit-exact!
     static const u32 k_mad_legacy_const[] = {
@@ -1491,7 +1490,7 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_med3_clamp, sizeof(k_med3_clamp), w32, true, &desc, &out, &dump));
     CHECK(count(dump, "select") == 0 && count(dump, "icmp") == 0);
 
-    // 6. v_mul_legacy_f32 v4, v0, v1 (two unknown VGPRs): keeps two independent zero compares + or i1.
+    // 6. v_mul_legacy_f32 v4, v0, v1 (two unknown VGPRs): a plain multiply too.
     ShaderInfo w32_2 = w32;
     w32_2.threads[0] = 16;
     w32_2.threads[1] = 2;
@@ -1502,8 +1501,7 @@ void test_shader_translate_ir() {
         END,
     };
     CHECK(translate_with(ir, k_mul_legacy_two, sizeof(k_mul_legacy_two), w32_2, true, &desc, &out, &dump));
-    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 2 && count(dump, "select") == 1 &&
-          count(dump, "or i1") == 1);
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 0 && count(dump, "select") == 0);
 
     // 7. uitofp(v0) * 0.5 retains NEVER_INF | NONNEG, so multiplying by uitofp(v1) collapses to plain fmul.
     static const u32 k_mul_legacy_scaled_u32[] = {
