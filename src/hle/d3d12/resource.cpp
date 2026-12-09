@@ -1582,6 +1582,7 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         // memory holds what was there before them (texture_sync_host_written).
         if (!best->host_written)
             texture_sync_mark_resource(best, TEX_MARK_PLACED, true);
+        best->placed_used_ms = GetTickCount64();
         return best;
     }
 
@@ -1611,6 +1612,7 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         console_release(fresh);
         if (!best->host_written)
             texture_sync_mark_resource(best, TEX_MARK_PLACED, true);
+        best->placed_used_ms = GetTickCount64();
         return best;
     }
     if (!list_placed_locked(fresh)) {
@@ -1620,6 +1622,7 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         return nullptr;
     }
     ReleaseSRWLockExclusive(&g_placed.lock);
+    fresh->placed_used_ms = GetTickCount64();
     return fresh;
 }
 
@@ -1715,7 +1718,83 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
     ReleaseSRWLockExclusive(&g_textures.lock);
 }
 
+// Placed views accumulate by the tens of thousands while streaming (one cache entry per viewed
+// texture), and their records pin the desktop textures. Under memory pressure the least recently
+// used ones go: unlisted, their view records killed (slots resolve to null views until the title
+// remakes the view, which streaming titles do every frame), then released. Contents stay in title
+// memory, so a later view recreates and re-uploads them. GPU-written placed textures are skipped:
+// their contents live only in the desktop texture.
+static void evict_placed_views_budget() {
+    GpuVideoMemory vm = {};
+    bool vram_hot =
+        gpu_video_memory(&vm) && vm.local_budget && vm.local_usage > vm.local_budget * 82 / 100;
+    AcquireSRWLockShared(&g_placed.lock);
+    u32 count = g_placed.count;
+    ReleaseSRWLockShared(&g_placed.lock);
+    if (!vram_hot && 32768 >= count)
+        return;
+    // One bounded sweep per 10 s: streaming titles recreate dropped views, and killing records in
+    // bulk floods the retire path, so this paces itself to the cache target instead of chasing it.
+    static volatile LONG64 last_sweep_ms = 0;
+    u64 now = GetTickCount64();
+    LONG64 last = *(const volatile LONG64*)&last_sweep_ms;
+    if (last && 10000 > now - (u64)last)
+        return;
+    if (InterlockedCompareExchange64(&last_sweep_ms, (LONG64)now, last) != last)
+        return;
+    u32 dropped_total = 0;
+    while (512 > dropped_total) {
+        AcquireSRWLockShared(&g_placed.lock);
+        count = g_placed.count;
+        if (dropped_total && 32768 >= count) {
+            ReleaseSRWLockShared(&g_placed.lock);
+            break;
+        }
+        ConsoleResource* cand[4096];
+        u32 n = 0;
+        if (g_placed.buckets) {
+            for (u32 b = 0; b != g_placed.bucket_mask + 1 && n != ARRAY_COUNT(cand); b++) {
+                for (ConsoleResource* r = g_placed.buckets[b]; r; r = r->placed_next) {
+                    if (!r->placed_view || r->host_written || !r->texture)
+                        continue;
+                    if (r->placed_used_ms && 60000 > now - r->placed_used_ms)
+                        continue;
+                    if (console_try_add_ref(r))
+                        cand[n++] = r;
+                    if (n == ARRAY_COUNT(cand))
+                        break;
+                }
+            }
+        }
+        ReleaseSRWLockShared(&g_placed.lock);
+        if (!n)
+            break;
+        u32 pinned = n > 256 ? 256 : n;
+        for (u32 i = 0; i != pinned; i++) {
+            u32 oldest = i;
+            for (u32 j = i + 1; j != n; j++)
+                if (cand[oldest]->placed_used_ms > cand[j]->placed_used_ms)
+                    oldest = j;
+            ConsoleResource* tmp = cand[i];
+            cand[i] = cand[oldest];
+            cand[oldest] = tmp;
+        }
+        for (u32 i = pinned; i != n; i++)
+            console_release(cand[i]);
+        for (u32 i = 0; i != pinned; i++)
+            forget_placed_texture(cand[i]);
+        descriptor_records_forget_keepers(cand, pinned);
+        for (u32 i = 0; i != pinned; i++)
+            console_release(cand[i]);
+        dropped_total += pinned;
+    }
+    if (dropped_total)
+        LOG_W("d3d12",
+              "placed-view cache: dropped %u least-recently-used textures under memory pressure (%u were listed)",
+              dropped_total, count);
+}
 void console_memory_check() {
+    evict_placed_views_budget();
     u64 tiles = 0, tile_heaps = 0;
     gpu_tile_usage(&tiles, &tile_heaps);
     AcquireSRWLockExclusive(&g_textures.lock);
