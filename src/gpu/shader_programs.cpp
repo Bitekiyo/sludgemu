@@ -762,7 +762,8 @@ static bool intern_dxil(ShaderBinary& b) {
     AcquireSRWLockExclusive(&g_dxil_intern_lock);
     u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
     u32 tombstone = DXIL_INTERN_SIZE;
-    for (;;) {
+    u32 probes = 0; // bounded: a table of only tombstones/live entries has no empty slot to stop at
+    while (probes++ != DXIL_INTERN_SIZE) {
         DxilIntern& e = g_dxil_intern[slot];
         if (!e.dxil) {
             if (g_dxil_intern_count < DXIL_INTERN_MAX) {
@@ -808,7 +809,8 @@ static bool intern_release(const void* ptr, usize size) {
     u64 hash = dxil_hash(ptr, size);
     AcquireSRWLockExclusive(&g_dxil_intern_lock);
     u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
-    while (g_dxil_intern[slot].dxil) {
+    u32 probes = 0; // bounded like intern_dxil: a full cycle without a match means not interned
+    while (g_dxil_intern[slot].dxil && probes++ != DXIL_INTERN_SIZE) {
         DxilIntern& e = g_dxil_intern[slot];
         if (e.dxil != DXIL_INTERN_TOMBSTONE && e.dxil == ptr) {
             bool last = --e.refs == 0;
