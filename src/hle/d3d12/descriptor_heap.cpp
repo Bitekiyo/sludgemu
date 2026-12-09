@@ -1986,7 +1986,7 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
                 if (pr && pr->hash == hash && pr->key.bits[0] == key.bits[0] &&
                     pr->key.resource == key.resource && memcmp(&pr->key, &key, sizeof(ViewKey)) == 0) {
                     u32 prev_gen = (u32)(prev_raw >> 32);
-                    if (pr->generation == prev_gen && pr->state == VIEW_RECORD_LIVE &&
+                    if (view_record_generation(pr) == prev_gen && pr->state == VIEW_RECORD_LIVE &&
                         *(const volatile u64*)&heap->records[index] == prev_id) {
                         id = prev_id;
                         raw_id = prev_raw;
