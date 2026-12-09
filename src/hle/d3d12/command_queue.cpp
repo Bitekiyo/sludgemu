@@ -867,8 +867,8 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                     }
                 }
                 b.lists[b.count++] = seg.list;
-                gpu_window_segment_submitted(seg.seq);
             }
+            gpu_window_segment_submitted(seg.seq); // unclosed parts are dropped: they never execute
             // In submission order, its writes own their tiles from here on.
             if (list->target_write_count) {
                 u64 tp0 = exec_t0 ? prof_now_qpc() : 0;

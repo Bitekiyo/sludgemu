@@ -717,6 +717,8 @@ static void release_segment_refs(ConsoleCommandList* self) {
             deferred_dispatch_release(seg.deferred);
         seg.fence = nullptr;
         seg.deferred = nullptr;
+        gpu_window_segment_submitted(seg.seq); // reset/destroyed: will never execute now
+        seg.seq = 0;
     }
 }
 
