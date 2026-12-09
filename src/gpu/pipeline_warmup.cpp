@@ -33,7 +33,7 @@
 #define WARM_TITLE_WAIT_MS           (180 * 1000)
 #define WARM_COMMIT_HEADROOM         GiB(3) // keep 3 GiB RAM & commit free before starting another helper
 #define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
-#define WARM_MEMORY_PER_HELPER_HEAVY GiB(2)
+#define WARM_MEMORY_PER_HELPER_HEAVY MiB(512) // typical rises are tens-to-hundreds of MiB; the 3 GiB commit cap stops the rare monsters
 #define WARM_MEMORY_PER_HELPER_LIGHT GiB(1)
 
 // What became of one phase's pipelines.
@@ -829,8 +829,9 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
     if (light_count && light_threads > (light_count + light_procs - 1) / light_procs)
         light_threads = (light_count + light_procs - 1) / light_procs;
 
-    // Heavy tier: 2-3 isolated single-threaded helpers for >= 128 KiB DXIL or >= 1 s shaders.
-    u32 heavy_procs = schedule.workers < 3 ? schedule.workers : 3;
+    // Heavy tier: one isolated single-threaded helper per shader worker for >= 128 KiB DXIL or >= 1 s
+    // shaders (the spare-memory guard below keeps the count honest on small machines).
+    u32 heavy_procs = schedule.workers;
     if (spare_phys / WARM_MEMORY_PER_HELPER_HEAVY < heavy_procs)
         heavy_procs = (u32)(spare_phys / WARM_MEMORY_PER_HELPER_HEAVY);
     if (heavy_procs == 0)
