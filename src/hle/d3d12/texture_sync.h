@@ -71,6 +71,11 @@ void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason,
 // the submitting work runs.
 void texture_sync_touch_resource(ConsoleResource* r, u32 epoch);
 
+// Forced cold tile eviction for allocation recovery: frees up to `need_bytes` of untouched tiles
+// at once and returns their pool tiles immediately. Takes g_sync.lock internally; callers must not
+// hold it (or any lock taken after it). True if anything was let go.
+bool texture_sync_evict_now(u64 need_bytes);
+
 // A copy or resolve into `r` (a texture this keeps, texture_sync_tracks) was recorded. On console the copy
 // writes the texture's memory; here it writes the desktop texture only, so from then on nothing refills the
 // texture from title memory, which still holds what was there before the copy: marks of its memory (CPU

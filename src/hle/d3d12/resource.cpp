@@ -547,6 +547,10 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
     D3D12_BARRIER_LAYOUT layout = console_texture_layout(
         r, r->initial_layout == D3D12_BARRIER_LAYOUT_UNDEFINED ? D3D12_BARRIER_LAYOUT_COMMON
                                                                : r->initial_layout);
+    u32 cast_count;
+    const DXGI_FORMAT* casts = texture_casts(r->desc, &cast_count);
+    HRESULT hr = E_INVALIDARG;
+    for (int attempt = 0; attempt != 2; attempt++) {
     texture = create_small_texture(r, desc, layout);
     if (!texture)
         texture = create_reserved_texture(r, desc, layout);
@@ -563,9 +567,7 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
     }
     // The clear value only tells the driver which clears are fast; desktop is stricter about its format
     // (never typeless), so do without one it refuses (see k_create_attempts).
-    u32 cast_count;
-    const DXGI_FORMAT* casts = texture_casts(r->desc, &cast_count);
-    HRESULT hr = E_INVALIDARG;
+    hr = E_INVALIDARG;
     CreateAttempt made = {};
     for (u32 i = 0; i < ARRAY_COUNT(k_create_attempts) && hr == E_INVALIDARG; i++) {
         const CreateAttempt& a = k_create_attempts[i];
@@ -580,15 +582,21 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
         LOG_W_ONCE("d3d12", "texture clear value format %d refused; creating textures without it",
                    r->clear_value.Format);
     if (FAILED(hr)) {
-        LOG_E("d3d12",
-              "cannot create the desktop texture for 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, "
-              "flags 0x%x): 0x%08lx",
-              r->gpu_address, r->desc.Dimension, r->desc.Width, r->desc.Height, r->desc.DepthOrArraySize,
-              r->desc.MipLevels, r->desc.Format, r->desc.Flags, (unsigned long)hr);
-        static volatile long reported = 0;
-        if (hr == E_OUTOFMEMORY && log_once_flag(&reported))
-            g_texture_out_of_memory = true; // reported by the next check (locks are held here)
-        return nullptr;
+        if (hr == E_OUTOFMEMORY && !attempt) {
+            // Allocation recovery: the driver refused for lack of VRAM. Let go of cold tiles and
+            // retry the whole sequence once (slots/reserved may fit then; bound views re-upload
+            // on next bind). r->lock is dropped around the eviction, which takes g_sync.lock: no
+            // path may hold g_sync.lock and then wait on this lock (uploads read r->texture
+            // lock-free), and another thread may have created the texture meanwhile (rechecked).
+            ReleaseSRWLockExclusive(&r->lock);
+            bool freed = texture_sync_evict_now(MiB(256));
+            AcquireSRWLockExclusive(&r->lock);
+            if (freed && !r->texture) {
+                texture = nullptr;
+                continue;
+            }
+        }
+        break;
     }
     note_created(r, made, casts);
     note_srgb_typeless(r);
@@ -597,6 +605,16 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
                  r->placed_view ? "texture of placed memory" : "texture", r->gpu_address, r->desc.Dimension,
                  r->desc.Width, r->desc.Height, r->desc.DepthOrArraySize, r->desc.Format);
     return texture;
+    }
+    LOG_E("d3d12",
+          "cannot create the desktop texture for 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, "
+          "flags 0x%x): 0x%08lx",
+          r->gpu_address, r->desc.Dimension, r->desc.Width, r->desc.Height, r->desc.DepthOrArraySize,
+          r->desc.MipLevels, r->desc.Format, r->desc.Flags, (unsigned long)hr);
+    static volatile long reported = 0;
+    if (hr == E_OUTOFMEMORY && log_once_flag(&reported))
+        g_texture_out_of_memory = true; // reported by the next check (locks are held here)
+    return nullptr;
 }
 
 // --- depth twins ---------------------------------------------------------------------------------------

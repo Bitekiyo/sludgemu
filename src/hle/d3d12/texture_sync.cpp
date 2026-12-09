@@ -2796,26 +2796,26 @@ void texture_sync_touch_resource(ConsoleResource* r, u32 epoch) {
     }
 }
 
-static bool evict_cold_tiles_locked() {
+static bool evict_cold_tiles_locked(u64 need_override, bool force) {
     u64 now = GetTickCount64();
     LONG64 last = g_sync.evict_check_ms;
-    if (last && 1000 > now - (u64)last)
+    if (!force && last && 1000 > now - (u64)last)
         return false;
     if (InterlockedCompareExchange64(&g_sync.evict_check_ms, (LONG64)now, last) != last)
         return false;
-    if (5000 > now - g_sync.cold_evict_ms)
+    if (!force && 5000 > now - g_sync.cold_evict_ms)
         return false;
     GpuVideoMemory vm = {};
     if (!gpu_video_memory(&vm) || !vm.local_budget)
         return false;
     u64 pool_used = 0, pool_reserved = 0;
     gpu_tile_usage(&pool_used, &pool_reserved);
-    if (MiB(3072) >= pool_used)
+    if (!force && MiB(3072) >= pool_used)
         return false;
     const u64 other = vm.local_usage > pool_reserved ? vm.local_usage - pool_reserved : 0;
-    u64 need = 0;
+    u64 need = force ? need_override : 0;
     u64 avail_phys = 0, commit_used = 0, commit_limit = 0;
-    if (pool_reserved + other > vm.local_budget * 88 / 100) {
+    if (!force && pool_reserved + other > vm.local_budget * 88 / 100) {
         u64 target_pool = vm.local_budget * 84 / 100 > other ? vm.local_budget * 84 / 100 - other : 0;
         if (pool_used > target_pool)
             need = pool_used - target_pool;
@@ -2923,6 +2923,18 @@ static bool evict_cold_tiles_locked() {
     return evicted_entries != 0;
 }
 
+// Forced cold eviction for allocation recovery: lets go up to `need_bytes` of untouched tiles now
+// (all the usual triggers/cooldowns bypassed, age filter kept) and counts the tile changes so the
+// pool tiles are back at once. Callers must not hold locks eviction inverts (see resource.cpp).
+bool texture_sync_evict_now(u64 need_bytes) {
+    AcquireSRWLockExclusive(&g_sync.lock);
+    bool freed = evict_cold_tiles_locked(need_bytes, true);
+    if (freed)
+        submit_tile_changes();
+    ReleaseSRWLockExclusive(&g_sync.lock);
+    return freed;
+}
+
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
                          bool* all_drained) {
@@ -2952,7 +2964,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    evict_cold_tiles_locked();
+    evict_cold_tiles_locked(0, false);
     u64 ts3 = prof ? prof_now_qpc() : 0;
     bool used_pt = false;
     bool hit_limit = false;
