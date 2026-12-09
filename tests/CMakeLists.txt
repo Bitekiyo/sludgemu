@@ -13,6 +13,7 @@ add_executable(sludgemu_tests
     shader_mesh_test.cpp
     shader_graphics_test.cpp
     shader_cache_test.cpp
+    shader_dxil_shrink_test.cpp
     shader_schedule_test.cpp
     pipeline_book_test.cpp
     code_store_test.cpp
@@ -53,6 +54,8 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/shader_programs.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/shader_build.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/code_store.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_schedule.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_book.cpp
@@ -97,6 +100,8 @@ sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane_take.hlsl cs_main cs
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl cs_main cs_6_0 indirect_test_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl ms_main ms_6_5 indirect_test_ms)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_test_vs)
-target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi)
+target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_BINARY_DIR}/src)
+target_sources(sludgemu_tests PRIVATE ${PROJECT_BINARY_DIR}/src/generated/shader_translator_hash.h)
+add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h for shader_programs.cpp
+target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization)
 add_test(NAME memory COMMAND sludgemu_tests)
