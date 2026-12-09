@@ -430,6 +430,8 @@ struct ConsoleCommandList {
     } table_seen[LIST_TABLE_SEEN_CAP];
     u32 table_seen_gen;
     u32 relocation_gen;
+    // The last user data built has a table with no shader-visible place: the work using it is skipped.
+    bool table_unplaced;
     u32 target_layout_capacity;
 };
 

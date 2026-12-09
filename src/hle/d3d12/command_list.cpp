@@ -343,7 +343,10 @@ static u32 resolve_root_table(ConsoleCommandList* self, const ConsoleRootSignatu
         if (dump_notes && !p.sampler_table && frame_dump_armed())
             note_dump_table(self, heap, (u32)v, extent);
     } else {
+        // The work using it is skipped (table_unplaced): any other slot gives its program descriptors
+        // that aren't its own, which can hang the GPU.
         LOG_W_ONCE("d3d12", "descriptor table at slot %llu has no shader-visible place", v);
+        self->table_unplaced = true;
         desktop_first = 0;
     }
     return desktop_first *
@@ -366,6 +369,7 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
     const RootArgs& args = graphics ? self->state.graphics : self->state.compute;
     const ConsoleRootSignature* rs = args.signature;
     out->valid = rs && rs->desktop;
+    self->table_unplaced = false;
     out->image_dwords = 0;
     out->view_count = 0;
     if (!out->valid)
@@ -437,6 +441,7 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
     ListState& s = self->state;
     const RootArgs& args = graphics ? s.graphics : s.compute;
     const ConsoleRootSignature* rs = args.signature;
+    self->table_unplaced = false;
     if (!rs || !rs->desktop || !s.user_data_dirty[g])
         return;
     u64 dirty = s.root_dirty_mask[g];
@@ -546,6 +551,10 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
                 memcpy(emitted.views, u.views, (usize)u.view_count * sizeof(UserData::View));
         }
         s.emitted_table_pso[g] = s.pipeline;
+    }
+    if (self->table_unplaced) { // placed again for the next work
+        s.user_data_dirty[g] = true;
+        s.root_dirty_mask[g] = ~0ull;
     }
     if (t0) {
         self->prof_ticks[CL_PROF_USER_DATA] += prof_now_qpc() - t0;
