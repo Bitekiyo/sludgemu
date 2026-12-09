@@ -551,10 +551,19 @@ static void mesh_pixel_shader_hlsl(const DxilSignature& outputs, Text* hlsl) {
                   k_types[e.cols], i, e.name, e.semantic_index);
     }
     hlsl->put("};\nfloat4 main(Input input) : SV_Target0 {\n    float4 r = 0.0f;\n");
-    for (u32 i = 0; i < outputs.count; i++)
-        if (outputs.elements[i].kind != DXIL_SEM_CLIP_DISTANCE &&
-            outputs.elements[i].kind != DXIL_SEM_CULL_DISTANCE)
+    for (u32 i = 0; i != outputs.count; i++) {
+        const DxilSigElement& e = outputs.elements[i];
+        if (e.kind == DXIL_SEM_CLIP_DISTANCE || e.kind == DXIL_SEM_CULL_DISTANCE)
+            continue;
+        if (e.cols >= 4)
             hlsl->put("    r += input.v%u;\n", i);
+        else if (e.cols == 3)
+            hlsl->put("    r += float4(input.v%u, 0.0f);\n", i);
+        else if (e.cols == 2)
+            hlsl->put("    r += float4(input.v%u, 0.0f, 0.0f);\n", i);
+        else
+            hlsl->put("    r += float4(input.v%u, 0.0f, 0.0f, 0.0f);\n", i);
+    }
     hlsl->put("    return r;\n}\n");
 }
 
@@ -1489,4 +1498,383 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
         return 1;
     }
     return dxil_all(sources, o, target);
+}
+// --- mesh dispatch benchmark ----------------------------------------------------------------------
+
+// shader_tool mesh-bench dir key groups reps [fill]
+// Translates one mesh program, dispatches it (with a synthetic pixel shader reading all outputs)
+// over zero/pattern-filled buffers, and times each dispatch. fill: 0 zeroed, 1 all-ones bytes,
+// 2 ramp bytes. A dispatch taking seconds here is the one hanging the emulator at the streaming
+// peak; run under an external timeout.
+int mesh_bench_command(int argc, char** argv, const ShaderTarget& target) {
+    if (argc != 6 && argc != 7) {
+        fprintf(stderr, "usage: shader_tool mesh-bench dir key groups reps [fill 0|1|2]\n");
+        return 1;
+    }
+    const char* dir = argv[2];
+    const char* key = argv[3];
+    u32 groups = (u32)atoi(argv[4]);
+    u32 reps = (u32)atoi(argv[5]);
+    u32 fill = argc == 7 ? (u32)atoi(argv[6]) : 0;
+    if (!groups || !reps)
+        return 1;
+    full_speed();
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s", dir, key);
+    ShaderInfo info;
+    u8* bin = nullptr;
+    u32 size = 0;
+    if (!load_program(path, &info, &bin, &size) || info.stage != SHADER_MESH) {
+        fprintf(stderr, "mesh-bench: %s is not a mesh dump\n", path);
+        free(bin);
+        return 1;
+    }
+    IrModule* ir = ir_create();
+    DxilLowering* lowering = dxil_lowering_create();
+    TranslatedShader out = {};
+    IrShaderDesc desc;
+    bool translated = shader_translate_ir(bin, size, info, target, ir, &desc, &out);
+    DxilBytes code;
+    code.size = 0;
+    char error[256] = {};
+    bool lowered = translated &&
+                   dxil_from_ir(lowering, ir, desc.desc, DXIL_HASH_BYPASS, &code, error, sizeof(error));
+    free(bin);
+    if (!lowered) {
+        fprintf(stderr, "mesh-bench: translation/lowering failed: %s\n", translated ? error : out.error);
+        return 1;
+    }
+    desc.desc.resources = desc.resources;
+    desc.desc.outputs.elements = desc.outputs;
+    ID3D12Device* device = create_device();
+    if (!device) {
+        fprintf(stderr, "mesh-bench: no device\n");
+        return 1;
+    }
+    DxcCreateInstanceProc create_compiler = dxc_entry(L"dxcompiler.dll");
+    IDxcCompiler3* compiler = nullptr;
+    if (!create_compiler || FAILED(create_compiler(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
+        fprintf(stderr, "mesh-bench: dxcompiler.dll missing\n");
+        release_com(device);
+        return 1;
+    }
+    Text source = {};
+    mesh_pixel_shader_hlsl(desc.desc.outputs, &source);
+    IDxcBlob* ps = nullptr;
+    char ps_error[160];
+    bool ps_ok = dxc_compile(compiler, source, &ps, ps_error, sizeof(ps_error), SHADER_PIXEL);
+    source.release();
+    ID3D12RootSignature* rs = program_root_signature(device, info, out);
+    if (!ps_ok || !rs) {
+        fprintf(stderr, "mesh-bench: %s\n", ps_ok ? "no root signature" : ps_error);
+        release_com(ps);
+        release_com(rs);
+        release_com(compiler);
+        release_com(device);
+        return 1;
+    }
+    ID3D12Device2* device2 = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device2)))) {
+        struct alignas(void*) RootSub {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+            ID3D12RootSignature* root;
+        };
+        struct alignas(void*) ShaderSub {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+            D3D12_SHADER_BYTECODE code;
+        };
+        struct alignas(void*) TargetsSub {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+            D3D12_RT_FORMAT_ARRAY formats;
+        };
+        struct Stream {
+            RootSub root;
+            ShaderSub ms;
+            ShaderSub ps;
+            TargetsSub targets;
+        } stream = {};
+        stream.root = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs};
+        stream.ms = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, {code.data, code.size}};
+        stream.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {ps->GetBufferPointer(), ps->GetBufferSize()}};
+        stream.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+        stream.targets.formats.NumRenderTargets = 1;
+        stream.targets.formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(stream), &stream};
+        device2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso));
+        release_com(device2);
+    }
+    if (!pso) {
+        fprintf(stderr, "mesh-bench: pipeline creation refused\n");
+        release_com(ps);
+        release_com(rs);
+        release_com(compiler);
+        release_com(device);
+        return 1;
+    }
+    const u64 buf_bytes = 4ull * 1024 * 1024;
+    ID3D12Resource* buffers[8] = {};
+    ID3D12Resource* staging = nullptr;
+    {
+        D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = buf_bytes;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        u8* mapped = nullptr;
+        if (FAILED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&staging))) ||
+            FAILED(staging->Map(0, nullptr, (void**)&mapped))) {
+            fprintf(stderr, "mesh-bench: staging buffer failed\n");
+            release_com(pso);
+            release_com(ps);
+            release_com(rs);
+            release_com(compiler);
+            release_com(device);
+            return 1;
+        }
+        if (fill == 1)
+            memset(mapped, 0xFF, (size_t)buf_bytes);
+        else if (fill == 2)
+            for (u64 i = 0; i != buf_bytes; i++)
+                mapped[i] = (u8)(i * 37u + (i >> 8));
+        staging->Unmap(0, nullptr);
+        D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for (u32 b = 0; b != 8; b++) {
+            if (FAILED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&buffers[b])))) {
+                fprintf(stderr, "mesh-bench: data buffer %u failed\n", b);
+                release_com(staging);
+                release_com(pso);
+                release_com(ps);
+                release_com(rs);
+                release_com(compiler);
+                release_com(device);
+                return 1;
+            }
+        }
+    }
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    {
+        D3D12_COMMAND_QUEUE_DESC qd = {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            fprintf(stderr, "mesh-bench: queue/fence failed\n");
+            release_com(queue);
+            release_com(fence);
+            release_com(staging);
+            release_com(pso);
+            release_com(ps);
+            release_com(rs);
+            release_com(compiler);
+            release_com(device);
+            return 1;
+        }
+    }
+    {
+        ID3D12CommandAllocator* calloc2 = nullptr;
+        ID3D12GraphicsCommandList* clist = nullptr;
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&calloc2));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, calloc2, nullptr, IID_PPV_ARGS(&clist));
+        for (u32 b = 0; b != 8; b++)
+            clist->CopyBufferRegion(buffers[b], 0, staging, 0, buf_bytes);
+        for (u32 b = 0; b != 8; b++) {
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.Transition.pResource = buffers[b];
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            clist->ResourceBarrier(1, &barrier);
+        }
+        clist->Close();
+        ID3D12CommandList* copy_lists[1] = {clist};
+        queue->ExecuteCommandLists(1, copy_lists);
+        queue->Signal(fence, 1);
+        fence->SetEventOnCompletion(1, event);
+        WaitForSingleObject(event, INFINITE);
+        release_com(clist);
+        release_com(calloc2);
+    }
+    ID3D12DescriptorHeap* heap = nullptr;
+    ID3D12DescriptorHeap* sampler_heap = nullptr;
+    ID3D12DescriptorHeap* rtv_heap = nullptr;
+    ID3D12Resource* rt = nullptr;
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = 1024;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        hd.NumDescriptors = 64;
+        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&sampler_heap));
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 1;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap));
+        D3D12_HEAP_PROPERTIES rp = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = 64;
+        rd.Height = 64;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE cv = {};
+        cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        cv.Color[3] = 1.0f;
+        device->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        &cv, IID_PPV_ARGS(&rt));
+        if (!heap || !sampler_heap || !rtv_heap || !rt) {
+            fprintf(stderr, "mesh-bench: heap/rt creation failed heap=%p samp=%p rtv=%p rt=%p\n", (void*)heap,
+                    (void*)sampler_heap, (void*)rtv_heap, (void*)rt);
+            release_com(heap);
+            release_com(sampler_heap);
+            release_com(rtv_heap);
+            release_com(rt);
+            release_com(queue);
+            release_com(fence);
+            release_com(staging);
+            release_com(pso);
+            release_com(ps);
+            release_com(rs);
+            release_com(compiler);
+            release_com(device);
+            return 1;
+        }
+        device->CreateRenderTargetView(rt, nullptr, rtv_heap->GetCPUDescriptorHandleForHeapStart());
+        u32 stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        for (u32 i = 0; i != 1024; i++) {
+            D3D12_CPU_DESCRIPTOR_HANDLE at = {cpu.ptr + (UINT64)i * stride};
+            ID3D12Resource* buf = buffers[i & 7];
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = DXGI_FORMAT_R32_TYPELESS;
+            sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Buffer.NumElements = (UINT64)(buf_bytes / 4);
+            sd.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            if (i >= 512) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+                ud.Format = DXGI_FORMAT_R32_TYPELESS;
+                ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                ud.Buffer.NumElements = (UINT64)(buf_bytes / 4);
+                ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                device->CreateUnorderedAccessView(buf, nullptr, &ud, at);
+            } else {
+                device->CreateShaderResourceView(buf, &sd, at);
+            }
+        }
+        u32 sstride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        D3D12_CPU_DESCRIPTOR_HANDLE scpu = sampler_heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SAMPLER_DESC samp = {};
+        samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samp.MaxLOD = 3.4028235f;
+        for (u32 i = 0; i != 64; i++) {
+            D3D12_CPU_DESCRIPTOR_HANDLE at = {scpu.ptr + (UINT64)i * sstride};
+            device->CreateSampler(&samp, at);
+        }
+    }
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList8* list = nullptr;
+    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    {
+        ID3D12CommandList* plain = nullptr;
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso, IID_PPV_ARGS(&plain));
+        if (plain)
+            plain->QueryInterface(IID_PPV_ARGS(&list));
+        release_com(plain);
+    }
+    if (!list) {
+        release_com(alloc);
+        release_com(rt);
+        release_com(rtv_heap);
+        release_com(sampler_heap);
+        release_com(heap);
+        release_com(queue);
+        release_com(fence);
+        release_com(staging);
+        release_com(pso);
+        release_com(ps);
+        release_com(rs);
+        release_com(compiler);
+        release_com(device);
+        return 1;
+    }
+    {
+        ID3D12DescriptorHeap* heaps[2] = {heap, sampler_heap};
+        list->SetDescriptorHeaps(2, heaps);
+        list->SetGraphicsRootSignature(rs);
+        u32 user_dwords = (info.user_sgprs + 3u) & ~3u;
+        u32 idx = 0;
+        static const u32 zeros[16] = {};
+        if (user_dwords)
+            list->SetGraphicsRoot32BitConstants(idx++, user_dwords, zeros, 0);
+        for (u32 i = 0; i != info.parameter_count; i++) {
+            const UserDataParameter& u = info.parameters[i];
+            if (u.kind == USER_DATA_ROOT_CBV || u.kind == USER_DATA_ROOT_SRV)
+                list->SetGraphicsRootShaderResourceView(idx++, buffers[0]->GetGPUVirtualAddress());
+            else if (u.kind == USER_DATA_ROOT_UAV)
+                list->SetGraphicsRootUnorderedAccessView(idx++, buffers[1]->GetGPUVirtualAddress());
+        }
+        list->SetGraphicsRootShaderResourceView(idx++, buffers[2]->GetGPUVirtualAddress());
+        list->SetGraphicsRootUnorderedAccessView(idx++, buffers[3]->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(idx++, buffers[3]->GetGPUVirtualAddress());
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->DispatchMesh(groups, 1, 1);
+        list->Close();
+    }
+    printf("mesh-bench %s groups=%u reps=%u fill=%u dxil=%u bytes\n", key, groups, reps, fill,
+           (unsigned)code.size);
+    fflush(stdout);
+    u64 value = 1; // 1 was the staging copy above
+    for (u32 r = 0; r != reps; r++) {
+        ID3D12CommandList* lists[1] = {list};
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        queue->ExecuteCommandLists(1, lists);
+        queue->Signal(fence, ++value);
+        fence->SetEventOnCompletion(value, event);
+        WaitForSingleObject(event, INFINITE);
+        QueryPerformanceCounter(&t1);
+        LARGE_INTEGER freq;
+        QueryPerformanceFrequency(&freq);
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        printf("rep %u: %.3f ms\n", r, ms);
+        fflush(stdout);
+    }
+    release_com(list);
+    release_com(alloc);
+    release_com(rt);
+    release_com(rtv_heap);
+    release_com(sampler_heap);
+    release_com(heap);
+    CloseHandle(event);
+    release_com(fence);
+    release_com(queue);
+    for (u32 b = 0; b != 8; b++)
+        release_com(buffers[b]);
+    release_com(staging);
+    release_com(pso);
+    release_com(ps);
+    release_com(rs);
+    release_com(compiler);
+    release_com(device);
+    return 0;
 }

@@ -65,6 +65,7 @@
 static ShaderTarget g_target = {32, 32, true, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
+int mesh_bench_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
 int lane_diff_command(int argc, char** argv);                            // shader_tool_lanes.cpp
 
 static u8* read_file(const char* path, u32* size) {
@@ -1455,6 +1456,8 @@ int main(int argc, char** argv) {
         return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
     if (argc >= 3 && strcmp(argv[1], "lane-diff") == 0)
         return lane_diff_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "mesh-bench") == 0)
+        return mesh_bench_command(argc, argv, g_target);
     if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0)
         return dxil_all_command(argc, argv, g_target);
     fprintf(stderr,
