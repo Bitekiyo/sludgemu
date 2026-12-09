@@ -6,6 +6,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/page_tables.h"
 
 // Translations: title address ranges the GPU reaches through a window, sorted by title address and
 // never overlapping. Dropping one frees nothing: windows live on their own terms (see below).
@@ -123,6 +124,10 @@ void gpu_window_segment_submitted(u64 seq) {
 bool gpu_window_segments_before_submitted(u64 begun_at) {
     LONG64 min_out = g_seg_min_outstanding;
     return min_out == 0 || (u64)min_out > begun_at;
+}
+
+bool gpu_window_segments_sealed_through(u64 begun_at) {
+    return (u64)g_seg_sealed >= begun_at;
 }
 
 u64 gpu_window_segments_begun() {
@@ -373,6 +378,7 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
         InterlockedExchangePointer((void* volatile*)&g_chunk_windows, arr);
     }
     ChunkWindow* w = arr ? &arr[chunk] : nullptr;
+    bool opened = false;
     if (w && !w->buffer && open) {
         ID3D12Heap* heap = nullptr;
         HRESULT hr =
@@ -386,6 +392,7 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
                 gpu_set_name(buf, "window over physical memory chunk %u", chunk);
                 InterlockedExchangePointer((void* volatile*)&w->buffer, buf);
                 InterlockedIncrement(&g_chunk_window_count);
+                opened = true;
             }
         } else if (!heap_open_failed(hr)) {
             gpu_device_lost(hr);
@@ -394,6 +401,8 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
         }
     }
     ReleaseSRWLockExclusive(&g_chunk_lock);
+    if (opened)
+        gpu_page_tables_convert_chunk(chunk); // lock dropped: conversion takes the page tables lock
     return w && w->buffer ? w : nullptr;
 }
 

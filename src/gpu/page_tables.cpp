@@ -46,6 +46,7 @@ enum UnitFlags {
     UNIT_FRESH = 1 << 7,     // its tile holds nothing written yet
     UNIT_RETURNING = 1 << 8, // nothing maps its tile, which is taken: copied back, then freed (see Return)
     UNIT_GPU_LOCAL = 1 << 9, // MEM_RANGE_GPU_LOCAL (write-combined graphics memory)
+    UNIT_CONVERTING = 8192,
     UNIT_ROUTE_SHIFT = 10,
     UNIT_ROUTE_MASK = 7u << 10,
 };
@@ -144,6 +145,7 @@ struct Return {
     u32 tile;
     u32 point; // in g_pt.return_points: the GPU work that may have written it
     u32 slot;  // in the readback buffer while its batch is copied, else RETURN_NO_SLOT
+    u64 begun_at; // conversion only: segment snapshot gating release (0: ordinary return)
 };
 
 // Lists recorded for the page tables' queue, reused once the GPU is done with them.
@@ -2155,6 +2157,78 @@ static void release_unmapped() {
     }
 }
 
+// Chunk windows that opened since the last flush, awaiting tile-to-window conversion. chunk_window
+// can run under g_pt.lock (PT translate holds it while translating), so conversion itself is
+// deferred to lock-free flush entry; this queue takes only its own lock.
+static SRWLOCK g_convert_lock = SRWLOCK_INIT;
+static u32 g_convert_chunks[4096];
+static u32 g_convert_count = 0;
+
+static void convert_chunk_now(u32 chunk);
+
+void gpu_page_tables_convert_chunk(u32 chunk) {
+    AcquireSRWLockExclusive(&g_convert_lock);
+    for (u32 i = 0; i != g_convert_count; i++)
+        if (g_convert_chunks[i] == chunk) {
+            ReleaseSRWLockExclusive(&g_convert_lock);
+            return;
+        }
+    if (g_convert_count != 4096)
+        g_convert_chunks[g_convert_count++] = chunk;
+    ReleaseSRWLockExclusive(&g_convert_lock);
+}
+
+static void drain_convert_chunks() {
+    u32 pending[4096];
+    AcquireSRWLockExclusive(&g_convert_lock);
+    u32 n = g_convert_count;
+    memcpy(pending, g_convert_chunks, n * sizeof(u32));
+    g_convert_count = 0;
+    ReleaseSRWLockExclusive(&g_convert_lock);
+    for (u32 i = 0; i != n; i++)
+        convert_chunk_now(pending[i]);
+}
+
+// A chunk window just opened over physical memory: frame tiles in it duplicate what the window
+// now serves from host memory. Queue each for copy-back (taken ones, batched by the returns
+// machinery) and release only once every segment begun before this call has sealed and submitted
+// (gpu_window_segments_before_submitted in review_returns), so no recorded list, bundles included
+// through their parents, still references the tile VA when it unmaps. Chunk windows once opened
+// stay open, so the conversion is permanent. Runs from drain_convert_chunks at flush entry (no
+// locks held); takes g_pt.lock only.
+static void convert_chunk_now(u32 chunk) {
+    u64 begun_at = gpu_window_segments_begun();
+    AcquireSRWLockExclusive(&g_pt.lock);
+    GpuRetirePoint point = {};
+    bool have_point = false;
+    u32 converted = 0;
+    for (u32 id = 0; id != g_pt.frame_count; id++) {
+        Unit& u = g_pt.frames[id];
+        if (u.tile == GPU_NO_TILE || (u.flags & (UNIT_RETURNING | UNIT_CONVERTING)))
+            continue;
+        u64 key = FRAME_KEY | id;
+        u8* host = host_page(&u, key, false);
+        u32 ch = 0;
+        u64 off = 0;
+        if (!host || !mem_linear_location(host, &ch, &off) || ch != chunk)
+            continue;
+        if ((u.flags & UNIT_TAKEN) && !g_pt.return_buffer)
+            continue; // no way back to title memory: the tile stays with its frame (logged at init)
+        if (!have_point) {
+            gpu_retire_point(&point);
+            g_pt.return_points.push(point);
+            have_point = true;
+        }
+        u.flags |= UNIT_RETURNING | UNIT_CONVERTING;
+        g_pt.returns.push({key, u.tile, g_pt.return_points.count - 1, RETURN_NO_SLOT, begun_at});
+        converted++;
+    }
+    ReleaseSRWLockExclusive(&g_pt.lock);
+    if (converted)
+        LOG_I("gpu", "page tables: chunk %u window opened, %u frame tiles converting to window backing", chunk,
+              converted);
+}
+
 // Goes through the returns: those mapped again meanwhile stay tiles; those whose title memory became
 // current meanwhile (the CPU reached the page, see on_taken, or a device wrote it) are freed; so are
 // those of a batch now copied, once the copy is written into title memory. Page tables lock held.
@@ -2172,7 +2246,13 @@ static void review_returns() {
         Unit* u = unit_of(r.key);
         if (!u || u->tile != r.tile || !(u->flags & UNIT_RETURNING))
             continue; // gone with its memory meanwhile
-        if (page_entries_refs(&g_pt.entries, r.tile)) {
+        if ((u->flags & UNIT_CONVERTING) &&
+            (!gpu_window_segments_sealed_through(r.begun_at) ||
+             !gpu_window_segments_before_submitted(r.begun_at))) {
+            g_pt.returns.items[kept++] = r; // recorded lists may still reference the tile VA
+            continue;
+        }
+        if (!(u->flags & UNIT_CONVERTING) && page_entries_refs(&g_pt.entries, r.tile)) {
             // Mapped again: the tile stays the GPU's copy, kept in step as before.
             u->flags &= ~UNIT_RETURNING;
             list_unit(u, r.key);
@@ -2513,6 +2593,7 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
 static u64 flush(bool poll = true) {
     if (poll)
         mem_poll_device_writes(); // writes finished since go up now
+    drain_convert_chunks(); // chunk windows opened since: convert their tiles (no lock held here)
     u64 now_ms = GetTickCount64();
     Counters now, then;
     HotRegion hot_up[HOT_BUCKETS];

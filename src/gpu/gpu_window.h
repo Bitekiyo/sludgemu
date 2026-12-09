@@ -76,6 +76,9 @@ void gpu_window_recording_segment(bool* flag);
 // Snapshot of segments begun so far; pair with gpu_window_segments_before_submitted.
 u64 gpu_window_segments_begun();
 bool gpu_window_segments_before_submitted(u64 begun_at);
+// True once every segment begun at or before `begun_at` has also sealed (paired with
+// gpu_window_segments_before_submitted, closes the still-recording race for lifetime decisions).
+bool gpu_window_segments_sealed_through(u64 begun_at);
 
 // Changes whenever title mappings under translated addresses change (never 0): views made of
 // addresses translated before a change may show memory the title no longer maps there.

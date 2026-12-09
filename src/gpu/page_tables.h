@@ -93,5 +93,11 @@ struct PageTableUsage {
 };
 void gpu_page_tables_usage(PageTableUsage* out);
 
+// A chunk window just opened over physical memory chunk `chunk`: tile-backed frame pages in it are
+// now duplicative (the window serves the same host pages). Enqueues their copy-back and, once every
+// recording segment begun before this call has sealed and submitted (so no recorded list still
+// references the tile VAs, bundles included via their parents), frees their tiles at a later flush.
+void gpu_page_tables_convert_chunk(u32 chunk);
+
 // Non-blocking diagnostic dump of GPU page-table submission and fence state (for fatal crash logs).
 void gpu_page_tables_dump();
