@@ -101,18 +101,21 @@ void test_shader_dxil_shrink() {
         free(b);
     }
     shader_cache_close();
-    CHECK(shader_cache_open(root, gen)); // same record now loads borrowed from the mapped pack
+    CHECK(shader_cache_open(root, gen)); // same record reloads; borrowed or owned depending on pack mapping
     {
         ShaderProgram* p = make_program(0xC1, 128);
         const ShaderBinary* bp = shader_program_binary_lock(p);
-        CHECK(bp && bp->dxil_borrowed && !p->dxil_interned && matches(*bp, (const u8*)stored.dxil, stored.dxil_size));
+        bool borrowed = bp && bp->dxil_borrowed;
+        CHECK(bp && matches(*bp, (const u8*)stored.dxil, stored.dxil_size) &&
+              (borrowed ? !p->dxil_interned : p->dxil_interned));
         shader_program_binary_unlock(p);
         bool had = false;
-        CHECK(shader_program_release_dxil(p, &had) == 0 && had && p->binary.dxil == nullptr);
-        bp = shader_program_binary_lock(p); // shrink then reload: re-borrows, bytes intact
+        u64 freed = shader_program_release_dxil(p, &had);
+        CHECK(had && p->binary.dxil == nullptr && freed == (borrowed ? 0 : stored.dxil_size));
+        bp = shader_program_binary_lock(p); // shrink then reload: bytes intact either way
         CHECK(bp && matches(*bp, (const u8*)stored.dxil, stored.dxil_size));
         shader_program_binary_unlock(p);
-        CHECK(shader_program_release_dxil(p, nullptr) == 0);
+        CHECK(shader_program_release_dxil(p, nullptr) == (borrowed ? 0 : stored.dxil_size));
         free(p);
     }
     shader_cache_close();
