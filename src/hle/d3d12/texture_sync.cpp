@@ -3015,8 +3015,18 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     u64 total = 0, staged_total = 0;
     bool copied = false;
     // Backlog-scaled budget: at burst marking rates the fixed 32 MiB leaves thousands of textures
-    // waiting several submissions (visible pop-in); with a deep backlog, spend up to 4x this pass.
-    u64 budget = g_sync.dirty_list_count > 512 ? UPLOAD_BUDGET * 4 : UPLOAD_BUDGET;
+    // waiting several submissions (visible pop-in); with a deep backlog, spend what the upload
+    // rings have free (up to 4x), so the pass ends by capacity, not by an arbitrary byte count.
+    u64 budget = UPLOAD_BUDGET;
+    u64 staged_budget = UPLOAD_BUDGET;
+    if (g_sync.dirty_list_count > 512) {
+        u64 free_scratch = gpu_ring_free(scratch);
+        u64 free_staging = gpu_ring_free(staging);
+        budget = free_scratch > UPLOAD_BUDGET * 4 ? UPLOAD_BUDGET * 4
+                                                  : (free_scratch > UPLOAD_BUDGET ? free_scratch : UPLOAD_BUDGET);
+        staged_budget = free_staging > UPLOAD_BUDGET * 4 ? UPLOAD_BUDGET * 4
+                                                       : (free_staging > UPLOAD_BUDGET ? free_staging : UPLOAD_BUDGET);
+    }
 
     // Linear textures the GPU can copy from title memory are copied now; the others are detiled on
     // the GPU within the budget, and the rest wait for the next submission.
@@ -3024,7 +3034,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     for (u32 idx = 0; idx < g_sync.dirty_list_count; idx++) {
         bool sources_full = sources->count + 4 >= TEXTURE_UPLOAD_SOURCES;
         bool budget_full =
-            load_count == MAX_UPLOADS || (load_count && (total >= budget || staged_total >= budget));
+            load_count == MAX_UPLOADS || (load_count && (total >= budget || staged_total >= staged_budget));
         if ((sources_full && !g_sync.dirty_linear) ||
             (budget_full && !g_sync.dirty_linear && !g_sync.dirty_urgent)) {
             if (hit_limit)
@@ -3045,7 +3055,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         // its submission at the latest, and refills after it are refused, so it doesn't wait for the budget.
         bool urgent = e.resource->host_written;
         bool full = load_count == MAX_UPLOADS || copy_count + subresources > ARRAY_COUNT(s_copies) ||
-                    (!urgent && load_count && (total >= budget || staged_total >= budget));
+                    (!urgent && load_count && (total >= budget || staged_total >= staged_budget));
         if (full && !e.linear) {
             if (hit_limit)
                 *hit_limit = true;

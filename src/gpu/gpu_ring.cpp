@@ -132,6 +132,14 @@ static bool create(GpuRing* r, u64 size) {
     return true;
 }
 
+u64 gpu_ring_free(GpuRing* r) {
+    if (!r->buffer)
+        return 0;
+    ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
+    u64 in_use = ring_space_in_use(&r->space);
+    return r->space.size > in_use ? r->space.size - in_use : 0;
+}
+
 bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     if (!r->buffer) {
         u64 least = ALIGN_UP(bytes, MiB(1));

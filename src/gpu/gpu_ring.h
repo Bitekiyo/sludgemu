@@ -26,6 +26,10 @@ struct GpuRing {
 // a reference until their work is submitted). Fails, logged, without memory.
 bool gpu_ring_alloc(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
 
+// Bytes of the ring's current buffer not held by regions the GPU has not finished with (after
+// reclaiming completed submissions): how much more can be handed out before growing or waiting.
+u64 gpu_ring_free(GpuRing* ring);
+
 // The regions handed out since the last call are used by submission `number` of the ring's queue.
 void gpu_ring_submitted(GpuRing* ring, u64 number);
 
