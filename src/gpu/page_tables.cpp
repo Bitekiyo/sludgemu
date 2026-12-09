@@ -1820,7 +1820,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                 // Copy title memory into the cached snapshot first, then stage from the snapshot so we
                 // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
                 memcpy((u8*)snapshot + offset, up.host + offset, size);
-                memcpy(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
+                mem_copy_wc(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
                 list->CopyBufferRegion(pool, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
                 g_pt.counters.changed_dwords += size / 4;
@@ -1831,7 +1831,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             continue;
         }
         if (up.host && staged) {
-            memcpy(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
+            mem_copy_wc(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
             if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
                 run_bytes += GPU_TILE_SIZE;
             } else {

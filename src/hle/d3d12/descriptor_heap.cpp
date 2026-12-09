@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX2__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #include "common/log.h"
 #include "common/profile.h"
@@ -493,7 +496,31 @@ void console_descriptor_copy_bytes(const DescriptorSlot& dest, const DescriptorS
     }
 }
 
+// Serializes console_descriptor_sync_written() across concurrent command queues so a secondary queue
+// cannot observe written_pending == 0 and submit GPU work before an in-flight mirror pass finishes.
+static SRWLOCK g_sync_written_lock = SRWLOCK_INIT;
+static volatile long g_sync_written_in_flight = 0;
+
 void console_descriptor_sync_written() {
+    // Lock-free fast path when no heap has pending writes and no other queue is mid-mirror.
+    // Check heap->written_pending BEFORE g_sync_written_in_flight: a mirroring thread increments
+    // g_sync_written_in_flight (full fence) before clearing written_pending, so if we miss its
+    // written_pending we are guaranteed to see g_sync_written_in_flight != 0 until mirroring completes.
+    bool any_pending = false;
+    AcquireSRWLockShared(&g_heaps.lock);
+    for (u32 i = 0; i < g_heaps.count; i++) {
+        ConsoleDescriptorHeap* heap = g_heaps.by_console[i].heap;
+        if (heap->written && heap->written_pending) {
+            any_pending = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_heaps.lock);
+    if (!any_pending && InterlockedCompareExchange(&g_sync_written_in_flight, 0, 0) == 0)
+        return;
+
+    AcquireSRWLockExclusive(&g_sync_written_lock);
+    InterlockedIncrement(&g_sync_written_in_flight);
     // The heaps with written chunks, each held while its chunks are mirrored (no registry lock then).
     ConsoleDescriptorHeap* pending[8];
     u32 count = 0;
@@ -509,7 +536,7 @@ void console_descriptor_sync_written() {
         InterlockedExchange(&heap->written_pending, 0);
         u32 per_chunk = HEAP_WATCH_CHUNK / heap->stride;
         long faulted_n = 0;
-        u32 dirty_chunks[256];
+        u32 dirty_chunks[512];
         u32 dirty_n = 0;
         DescriptorCopyBatch copy_batch = {};
         PendingShowBatch psb = {};
@@ -575,6 +602,8 @@ void console_descriptor_sync_written() {
             }
         }
     }
+    InterlockedDecrement(&g_sync_written_in_flight);
+    ReleaseSRWLockExclusive(&g_sync_written_lock);
 }
 
 static void unregister_heap(ConsoleDescriptorHeap* heap) {
@@ -1967,9 +1996,15 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
         u32 i = first + k, d = desktop_first + k;
         const u8* live = heap->memory + (u64)i * heap->stride;
         if (fast_res) {
+            ConsoleDescriptorHeap::NativeView* seen = &heap->native[d];
+#if defined(__AVX2__) || defined(_M_X64)
+            if (k + 8 < count) {
+                _mm_prefetch((const char*)(live + 256), _MM_HINT_T0);
+                _mm_prefetch((const char*)(seen + 4), _MM_HINT_T0);
+            }
+#endif
             u64 q[4];
             memcpy(q, live, 32);
-            ConsoleDescriptorHeap::NativeView* seen = &heap->native[d];
             enum : u8 { FAST_ZERO, FAST_REC, FAST_CBV, FAST_DATA } kind;
             u32 tw = 0;
             u64 fp = 0, cbv_addr = 0, cbv_recs = 0;
