@@ -251,6 +251,7 @@ struct PadScriptEvent {
     u32 button_mask;
     bool left_trigger;
     bool right_trigger;
+    f32 lx, ly, rx, ry; // stick deflections (LSU/LSD/LSL/LSR/RSU/RSD/RSL/RSR tokens)
     bool logged;
     char name[8];
 };
@@ -332,6 +333,22 @@ static bool parse_button_token(const char* name, PadScriptEvent* ev) {
         ev->left_trigger = true;
     } else if (_stricmp(name, "RT") == 0) {
         ev->right_trigger = true;
+    } else if (_stricmp(name, "LSU") == 0) {
+        ev->ly = 1.0f;
+    } else if (_stricmp(name, "LSD") == 0) {
+        ev->ly = -1.0f;
+    } else if (_stricmp(name, "LSL") == 0) {
+        ev->lx = -1.0f;
+    } else if (_stricmp(name, "LSR") == 0) {
+        ev->lx = 1.0f;
+    } else if (_stricmp(name, "RSU") == 0) {
+        ev->ry = 1.0f;
+    } else if (_stricmp(name, "RSD") == 0) {
+        ev->ry = -1.0f;
+    } else if (_stricmp(name, "RSL") == 0) {
+        ev->rx = -1.0f;
+    } else if (_stricmp(name, "RSR") == 0) {
+        ev->rx = 1.0f;
     } else {
         return false;
     }
@@ -453,6 +470,10 @@ static GiGamepadState sample_live_gamepad_state() {
                     s.left_trigger = 1.0f;
                 if (ev.right_trigger)
                     s.right_trigger = 1.0f;
+                s.left_thumbstick_x += ev.lx;
+                s.left_thumbstick_y += ev.ly;
+                s.right_thumbstick_x += ev.rx;
+                s.right_thumbstick_y += ev.ry;
                 if (!ev.logged) {
                     ev.logged = true;
                     LOG_I("input", "pad script: pressing %s at %llu ms (hold %llu ms)", ev.name, elapsed,
