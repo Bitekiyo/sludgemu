@@ -278,8 +278,9 @@ struct BufferView {
     DXGI_FORMAT format;
     u64 first_element;
     u32 element_count;
-    bool raw;        // set for views desktop can't show too: their null views are raw ones
-    bool page_table; // backed by a permanent page-table segment buffer (no AddRef/Release needed)
+    bool raw;       // set for views desktop can't show too: their null views are raw ones
+    bool permanent; // backed by a permanent page-table segment or physical chunk window (no AddRef/Release
+                    // needed)
 };
 
 static bool fill_raw_buffer_view(u64 base, u64 offset, u64 bytes, BufferView* v) {
@@ -326,8 +327,7 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     // the rest isn't translated, so that a longer range (an unbounded one) still gets the part it can show.
     const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
     GpuAddress a;
-    bool page_table = false;
-    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a, &page_table)) {
+    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a)) {
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
@@ -351,7 +351,7 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         v.element_count = num_elements;
     }
     v.buffer = a.buffer;
-    v.page_table = page_table;
+    v.permanent = a.permanent;
     if (sub_t0)
         prof_add_view_sub(1, prof_now_qpc() - sub_t0);
     return v;
@@ -367,7 +367,7 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
     DXGI_FORMAT format = v.buffer ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
     u64 first = v.buffer ? v.first_element : 0;
     u32 count = v.buffer ? v.element_count : 0;
-    u32 perm_flag = (v.buffer && v.page_table) ? VIEW_KEY_PERMANENT_RES : 0u;
+    u32 perm_flag = (v.buffer && v.permanent) ? VIEW_KEY_PERMANENT_RES : 0u;
     key->resource = (u64)v.buffer;
     if (kind == SHADOW_VIEW_SRV) {
         static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= VIEW_KEY_DESC_BYTES,

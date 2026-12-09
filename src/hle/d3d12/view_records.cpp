@@ -250,25 +250,21 @@ static void unreserve_locked(ViewRecords* t, u32 index) {
 
 u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* reserved) {
     *reserved = VIEW_RECORD_NONE;
-    // Found records take their reference under the shared lock: records die under the exclusive one.
-    // Reading insert_seq under the shared lock before find() lets view_records_insert() skip its
-    // second find() whenever no record was inserted into this shard in the meantime.
-    AcquireSRWLockShared(&t->lock);
-    u32 seq_before = t->insert_seq;
+    // Across 256 shards, find() misses on the majority of calls: taking the exclusive lock once avoids a
+    // second lock roundtrip (shared -> unlock -> exclusive) on every miss.
+    AcquireSRWLockExclusive(&t->lock);
     u32 index = find(t, key, hash);
-    u64 id = 0;
     if (index != VIEW_RECORD_NONE) {
         ViewRecord* r = view_record_at(t, index);
         InterlockedIncrement(&r->refs);
         // Taken again, it starts a fresh grace period: a title copy of the slot made just before the slot is
         // written again isn't mirrored yet.
         touch(t, r);
-        id = record_id(index, r->generation);
-    }
-    ReleaseSRWLockShared(&t->lock);
-    if (id)
+        u64 id = record_id(index, r->generation);
+        ReleaseSRWLockExclusive(&t->lock);
         return id;
-    AcquireSRWLockExclusive(&t->lock);
+    }
+    u32 seq_before = t->insert_seq;
     u32 idx = reserve(t);
     if (idx != VIEW_RECORD_NONE)
         view_record_at(t, idx)->died = seq_before;

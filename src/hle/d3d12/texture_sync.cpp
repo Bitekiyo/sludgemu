@@ -43,6 +43,7 @@ struct SyncEntry {
     u8 last_mark_reason;
     u8 strip_count;       // > 0: watched in (1 << strip_shift)-byte strips under TEX_STRIP_WATCH_CLIENT
     u8 strip_shift;       // power-of-two strip size shift when strip_count > 0
+    u8 full_strip_streak; // consecutive uploads dirtying >= 90% of strips (demotes to whole watch at 4)
     u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
     SyncEntry* pool_next; // freelist link when pooled
 };
@@ -77,6 +78,7 @@ struct SyncStats {
 struct HotTex {
     u64 start;
     u64 size;
+    u64 staged_bytes;
     u32 count;
     u32 width;
     u32 height;
@@ -86,6 +88,7 @@ struct HotTex {
     u8 reserved;
     u8 linear;
     u8 reason;
+    u8 dir_fail; // plan_copy_from_title_memory failure reason: 1=dim 2=fmt 3=lay 4=win 5=aln 6=tex
 };
 
 struct HotMark {
@@ -498,7 +501,7 @@ static const char* mark_reason_name(u8 r) {
     return r < TEX_MARK_REASON_COUNT ? k_names[r] : "?";
 }
 
-static void note_hot_up_locked(const SyncEntry& e) {
+static void note_hot_up_locked(const SyncEntry& e, u64 staged_bytes = 0, u8 dir_fail = 0) {
     if (!prof_enabled())
         return;
     u32 empty = HOT_TEX_BUCKETS;
@@ -506,8 +509,11 @@ static void note_hot_up_locked(const SyncEntry& e) {
         if (g_sync.hot_up[i].count) {
             if (g_sync.hot_up[i].start == e.start) {
                 g_sync.hot_up[i].count++;
+                g_sync.hot_up[i].staged_bytes += staged_bytes;
                 g_sync.hot_up[i].reason = e.last_mark_reason;
                 g_sync.hot_up[i].view_first_mip = e.resource->view_first_mip;
+                if (dir_fail)
+                    g_sync.hot_up[i].dir_fail = dir_fail;
                 return;
             }
         } else if (empty == HOT_TEX_BUCKETS) {
@@ -518,6 +524,7 @@ static void note_hot_up_locked(const SyncEntry& e) {
         const D3D12_RESOURCE_DESC1& d = e.resource->desc;
         g_sync.hot_up[empty] = {e.start,
                                 e.end - e.start,
+                                staged_bytes,
                                 1,
                                 (u32)d.Width,
                                 d.Height,
@@ -526,7 +533,8 @@ static void note_hot_up_locked(const SyncEntry& e) {
                                 e.resource->view_first_mip,
                                 (u8)(e.resource->reserved ? 1 : 0),
                                 (u8)(e.linear ? 1 : 0),
-                                e.last_mark_reason};
+                                e.last_mark_reason,
+                                dir_fail};
     }
 }
 
@@ -655,6 +663,39 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
                 off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
         }
         LOG_I("d3d12", "texture sync top up: %s", buf);
+    }
+
+    u32 stop[4] = {};
+    u32 sn = 0;
+    for (u32 i = 0; i < HOT_TEX_BUCKETS; i++) {
+        if (!s.hot_up[i].staged_bytes)
+            continue;
+        u32 pos = sn;
+        while (pos > 0 && s.hot_up[i].staged_bytes > s.hot_up[stop[pos - 1]].staged_bytes) {
+            if (pos < 4)
+                stop[pos] = stop[pos - 1];
+            pos--;
+        }
+        if (pos < 4) {
+            stop[pos] = i;
+            if (sn < 4)
+                sn++;
+        }
+    }
+    if (sn) {
+        char buf[768];
+        int off = 0;
+        for (u32 k = 0; k < sn && off < (int)sizeof(buf) - 1; k++) {
+            const HotTex& h = s.hot_up[stop[k]];
+            int w = snprintf(buf + off, sizeof(buf) - (usize)off,
+                             "%s0x%llx(cnt=%u %ux%u %lluK stg=%lluM m=%u lin=%u df=%u r=%s)", k ? " " : "",
+                             (unsigned long long)h.start, h.count, h.width, h.height,
+                             (unsigned long long)(h.size >> 10), (unsigned long long)(h.staged_bytes >> 20),
+                             (u32)h.mips, (u32)h.linear, (u32)h.dir_fail, mark_reason_name(h.reason));
+            if (w > 0)
+                off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
+        }
+        LOG_I("d3d12", "texture sync top staged: %s", buf);
     }
 
     u32 mtop[4] = {};
@@ -853,7 +894,7 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         u8 strip_shift = 0;
         u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
         *e = {item.start, item.end, item.resource,    false,  item.linear, nullptr, nullptr, false,
-              nullptr,    false,    (u8)TEX_MARK_ADD, strips, strip_shift, ~0ull,   nullptr};
+              nullptr,    false,    (u8)TEX_MARK_ADD, strips, strip_shift, 0,       ~0ull,   nullptr};
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
             LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
@@ -1554,39 +1595,44 @@ struct DirectLinearLoad {
 // window (batched later so all direct-linear copies in a submission share pre/post barriers).
 static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUploadSources* sources,
                                         bool* used_pt, DirectLinearLoad* out, LinearMipCopy* mips_buf,
-                                        u32 mips_cap, u32* mips_count) {
+                                        u32 mips_cap, u32* mips_count, u8* fail_reason = nullptr) {
+    auto fail = [&](u8 code) -> bool {
+        if (fail_reason)
+            *fail_reason = code;
+        return false;
+    };
     const D3D12_RESOURCE_DESC1& d = r->desc;
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || d.DepthOrArraySize != 1)
-        return false;
+        return fail(1);
     FormatInfo console = format_info(d.Format);
     FormatInfo desktop = format_info(format_desktop_resource(d.Format));
     if (!console.bytes_per_element || console.bytes_per_element != desktop.bytes_per_element ||
         console.block_width != desktop.block_width)
-        return false;
+        return fail(2);
     ConsoleTextureDesc t = layout_desc(d);
     ConsoleTextureLayout layout;
     if (!console_texture_layout(t, &layout) || layout.plane_count != 1)
-        return false;
+        return fail(3);
     const ConsolePlaneLayout& p = layout.planes[0];
     u32 num_mips = layout.mip_levels > r->first_mip ? layout.mip_levels - r->first_mip : 0;
     if (!num_mips || *mips_count + num_mips > mips_cap)
-        return false;
+        return fail(3);
     bool unrestricted = unrestricted_copy_pitch();
     GpuAddress window;
     bool is_pt = false;
     if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false))
-        return false; // not one block of memory for the GPU
+        return fail(4); // not one block of memory for the GPU
     for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
         u64 at = window.offset + p.base_offset + p.mips[m].offset;
         if (p.mips[m].swizzle_mode != 0 ||
             (!unrestricted && (at % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT ||
                                p.mips[m].pitch_bytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)))
-            return false;
+            return fail(5);
     }
     u64 unused;
     ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
     if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES)
-        return false;
+        return fail(6);
     if (is_pt) {
         if (used_pt)
             *used_pt = true;
@@ -2441,6 +2487,7 @@ struct Load {
     u32 first, count;         // in s_copies
     bool linear_direct;       // staged straight into staging ring with desktop row pitch (skip scratch/untile)
     bool all_mapped;          // every page of [e.start, e.end) is mapped (allows direct memcpy row loop)
+    u8 dir_fail;              // plan_copy_from_title_memory failure reason for staged linear loads
     u64 dirty_strips;         // preserved dirty strip mask for ring-alloc rollback
 };
 
@@ -2554,8 +2601,71 @@ static void submit_tile_changes() {
     g_sync.removed_count = 0;
 }
 
+struct DemotedStrip {
+    u64 start;
+    u64 size;
+    u8 count;
+    u8 shift;
+};
+
+static u32 popcount64(u64 x) {
+    u32 n = 0;
+    while (x) {
+        x &= x - 1;
+        n++;
+    }
+    return n;
+}
+
+static void unwatch_demoted_strips(const DemotedStrip* items, u32 count) {
+    for (u32 i = 0; i < count; i++) {
+        u64 strip_size = 1ull << items[i].shift;
+        for (u32 s = 0; s < items[i].count; s++) {
+            u64 off = (u64)s << items[i].shift;
+            u64 len = items[i].size - off;
+            if (len > strip_size)
+                len = strip_size;
+            mem_unwatch_writes((const void*)(items[i].start + off), len, TEX_STRIP_WATCH_CLIENT);
+        }
+    }
+}
+
+static void maybe_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips, DemotedStrip* demoted,
+                                       u32* demoted_count, u32 demoted_cap) {
+    if (!e.loaded || !e.strip_count || !demoted || !demoted_count || *demoted_count >= demoted_cap)
+        return;
+    u64 all_mask = e.strip_count >= 64 ? ~0ull : ((1ull << e.strip_count) - 1ull);
+    u32 dirty_n =
+        (*entry_dirty_strips == ~0ull) ? (u32)e.strip_count : popcount64(*entry_dirty_strips & all_mask);
+    if (dirty_n * 10u < (u32)e.strip_count * 9u) {
+        e.full_strip_streak = 0;
+        return;
+    }
+    if (++e.full_strip_streak < 4u)
+        return;
+    u8 old_cnt = e.strip_count;
+    u8 old_shift = e.strip_shift;
+    u64 span = e.end - e.start;
+    strip_entries_remove(e.resource);
+    e.strip_count = 0;
+    e.strip_shift = 0;
+    e.dirty_strips = ~0ull;
+    e.full_strip_streak = 0;
+    *entry_dirty_strips = ~0ull;
+    bool shared = false;
+    sync_span_index_for_each_at_start(&g_sync.span_index, e.start, [&](const SyncSpanItem& it) {
+        const SyncEntry* o = (const SyncEntry*)it.payload;
+        if (o != &e && o->end - e.start == span && o->strip_count == old_cnt && o->strip_shift == old_shift)
+            shared = true;
+    });
+    if (!shared)
+        demoted[(*demoted_count)++] = {e.start, span, old_cnt, old_shift};
+}
+
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging, bool* used_pt = nullptr, bool* hit_limit = nullptr);
+                           GpuRing* staging, bool* used_pt = nullptr, bool* hit_limit = nullptr,
+                           DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
+                           u32 demoted_cap = 0);
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
@@ -2565,12 +2675,15 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
         !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending)
         return false;
     u64 ref_base = 0, ref_size = 0;
+    DemotedStrip demoted[16];
+    u32 demoted_n = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     src_set_reset_locked(sources);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr, nullptr);
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr, nullptr, demoted,
+                                                   &demoted_n, ARRAY_COUNT(demoted));
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -2581,6 +2694,8 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     SyncReportSnapshot snap;
     bool do_report = snapshot_sync_stats_locked(&snap);
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (demoted_n)
+        unwatch_demoted_strips(demoted, demoted_n);
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     if (do_report)
         log_sync_stats(snap);
@@ -2609,6 +2724,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
         return false;
     }
     u64 ref_base = 0, ref_size = 0;
+    DemotedStrip demoted[16];
+    u32 demoted_n = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     src_set_reset_locked(sources);
     u64 ts2 = prof ? prof_now_qpc() : 0;
@@ -2618,7 +2735,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     u64 ts3 = prof ? prof_now_qpc() : 0;
     bool used_pt = false;
     bool hit_limit = false;
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt, &hit_limit);
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt, &hit_limit,
+                                                   demoted, &demoted_n, ARRAY_COUNT(demoted));
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
@@ -2644,6 +2762,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     if (all_drained)
         *all_drained = (!hit_limit && g_sync.removed_count == 0 && (!g_sync.pending_count || !unmaps_due()));
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (demoted_n)
+        unwatch_demoted_strips(demoted, demoted_n);
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     if (do_report)
         log_sync_stats(snap);
@@ -2660,7 +2780,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
 // Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
 // Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging, bool* used_pt, bool* hit_limit) {
+                           GpuRing* staging, bool* used_pt, bool* hit_limit, DemotedStrip* demoted_out,
+                           u32* demoted_count, u32 demoted_cap) {
     if (hit_limit)
         *hit_limit = false;
     bool prof = prof_enabled();
@@ -2741,6 +2862,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (traced)
             trace_contents(full ? "loading (or deferred)" : "loading", e);
         u64 entry_dirty_strips = e.dirty_strips;
+        u8 dir_fail = 0;
         if (mapped && e.linear) {
             if (direct_linear_count == MAX_UPLOADS ||
                 direct_linear_mip_count + subresources > ARRAY_COUNT(s_linear_mips)) {
@@ -2748,14 +2870,15 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 direct_linear_count = 0;
                 direct_linear_mip_count = 0;
             }
-            if (plan_copy_from_title_memory(e.resource, e.end - e.start, sources, used_pt,
-                                            &direct_linear[direct_linear_count], s_linear_mips,
-                                            ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count)) {
+            if (plan_copy_from_title_memory(
+                    e.resource, e.end - e.start, sources, used_pt, &direct_linear[direct_linear_count],
+                    s_linear_mips, ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count, &dir_fail)) {
                 direct_linear_count++;
                 if (prof)
                     scan_map += prof_now_qpc() - t_map;
                 if (traced)
                     LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
+                maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count, demoted_cap);
                 push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
                 clear_entry_dirty_locked(e);
                 e.loaded = true;
@@ -2781,8 +2904,10 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             g_sync.dirty_list[kept++] = e.resource;
             continue; // no room left: with the next submission
         }
-        if (any_mapped)
+        if (any_mapped) {
+            maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count, demoted_cap);
             push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
+        }
         clear_entry_dirty_locked(e);
         if (!any_mapped && !zero_fill) {
             // Nothing to read yet: pages arrive with a later mapping, which marks it again. Tiles of
@@ -2821,9 +2946,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 keep_source(sources, texture);
                 if (zero_fill)
                     InterlockedIncrement(&g_sync.zero_filled);
-                loads[load_count++] = {
-                    &e,        texture, 0,      lin_start,         0, lin_end - lin_start, copy_count,
-                    lin_count, true,    mapped, entry_dirty_strips};
+                loads[load_count++] = {&e,         texture,   0,    lin_start, 0,        lin_end - lin_start,
+                                       copy_count, lin_count, true, mapped,    dir_fail, entry_dirty_strips};
                 copy_count += lin_count;
                 staged_total = lin_end;
                 continue;
@@ -2885,15 +3009,16 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 g_sync.stats.direct_win_loads++;
             }
             keep_source(sources, window.buffer);
-            loads[load_count++] = {
-                &e,    texture, window.desktop_address, NOT_STAGED, 0, e.end - e.start, copy_count, count,
-                false, mapped,  entry_dirty_strips};
+            loads[load_count++] = {&e,         texture, window.desktop_address,
+                                   NOT_STAGED, 0,       e.end - e.start,
+                                   copy_count, count,   false,
+                                   mapped,     0,       entry_dirty_strips};
         } else {
             u64 span_start, span_end;
             staged_span(e, &s_copies[copy_count], count, &span_start, &span_end);
             u64 st_off = ALIGN_UP(staged_total, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-            loads[load_count++] = {&e,         texture, 0,     st_off, span_start,        span_end,
-                                   copy_count, count,   false, mapped, entry_dirty_strips};
+            loads[load_count++] = {&e,         texture, 0,     st_off, span_start, span_end,
+                                   copy_count, count,   false, mapped, dir_fail,   entry_dirty_strips};
             staged_total = ALIGN_UP(st_off + (span_end - span_start), (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         }
         copy_count += count;
@@ -2966,7 +3091,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         else
             g_sync.stats.direct_bytes += span_bytes;
         g_sync.stats.uploads_by_reason[ld.entry->last_mark_reason]++;
-        note_hot_up_locked(*ld.entry);
+        note_hot_up_locked(*ld.entry, ld.staged != NOT_STAGED ? span_bytes : 0, ld.dir_fail);
     }
     if (total)
         keep_source(sources, scratch->buffer);

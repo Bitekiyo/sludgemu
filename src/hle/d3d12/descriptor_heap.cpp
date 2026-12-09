@@ -228,6 +228,7 @@ struct WindowCacheEntry {
     u64 desktop_address;
     ID3D12Resource* buffer;
     u32 gen;
+    bool permanent;
 };
 
 struct WindowCache {
@@ -241,12 +242,14 @@ static void window_cache_reset(WindowCache* wc) {
         return;
     for (u32 i = 0; i < wc->count; i++) {
         if (wc->entries[i].buffer) {
-            wc->entries[i].buffer->Release();
+            if (!wc->entries[i].permanent)
+                wc->entries[i].buffer->Release();
             wc->entries[i].buffer = nullptr;
         }
         wc->entries[i].base = 0;
         wc->entries[i].end = 0;
         wc->entries[i].gen = 0;
+        wc->entries[i].permanent = false;
     }
     wc->count = 0;
     wc->evict = 0;
@@ -662,6 +665,9 @@ struct alignas(64) RecordTable {
 #define RESOURCE_RECORD_SHARDS 256u
 #define RECORD_SHARD_SHIFT     24u
 #define RECORD_SHARD_MASK      0xFFu
+static_assert((RESOURCE_RECORD_SHARDS & (RESOURCE_RECORD_SHARDS - 1)) == 0 &&
+                  RESOURCE_RECORD_SHARDS <= RECORD_SHARD_MASK + 1,
+              "shard count must be power of two within mask");
 static_assert((u64)VIEW_RECORD_MAX_CHUNKS * VIEW_RECORD_CHUNK <= (1ull << RECORD_SHARD_SHIFT),
               "record shard bits must not overlap view record indices");
 static_assert(((u64)RECORD_SHARD_MASK << RECORD_SHARD_SHIFT) <= 0xFFFFFFFFull,
@@ -682,7 +688,7 @@ static RecordTable* record_table_for_hash(D3D12_DESCRIPTOR_HEAP_TYPE type, u32 h
         *shard_out = 0;
         return &g_sampler_records;
     }
-    u32 shard = (hash >> RECORD_SHARD_SHIFT) & RECORD_SHARD_MASK;
+    u32 shard = (hash >> RECORD_SHARD_SHIFT) & (RESOURCE_RECORD_SHARDS - 1);
     *shard_out = shard;
     return &g_resource_records[shard];
 }
@@ -698,7 +704,7 @@ static RecordTable* record_table_for_id(D3D12_DESCRIPTOR_HEAP_TYPE type, u64 id,
         *raw_id_out = id;
         return &g_sampler_records;
     }
-    u32 shard = (u32)((id >> RECORD_SHARD_SHIFT) & RECORD_SHARD_MASK);
+    u32 shard = (u32)((id >> RECORD_SHARD_SHIFT) & (RESOURCE_RECORD_SHARDS - 1));
     *raw_id_out = id & ~((u64)RECORD_SHARD_MASK << RECORD_SHARD_SHIFT);
     return &g_resource_records[shard];
 }
@@ -1409,7 +1415,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     memcpy(&t0, console + 16, 8);
     memcpy(&t1, console + 24, 8);
     if (seen && seen->generation == generation && seen->address == address && seen->records == records) {
-        // The slot holds this view (other writes of the slot reset `seen`); write WC shadow tail only on change.
+        // The slot holds this view (other writes of the slot reset `seen`); write shadow tail only on change.
         if (seen->tail[0] != t0 || seen->tail[1] != t1) {
             write_shadow_tail(heap, desktop_index, console);
             seen->tail[0] = t0;
@@ -1436,6 +1442,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         w.offset = e.buffer_offset + (address - e.base);
                         w.desktop_address = e.desktop_address + (address - e.base);
                         w.available = e.end - address;
+                        w.permanent = e.permanent;
                         have_window = true;
                         if (k > 0) {
                             WindowCacheEntry tmp = e;
@@ -1453,7 +1460,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                     u32 slot_idx = wc->count < WINDOW_CACHE_ENTRIES
                                        ? wc->count++
                                        : (wc->evict++ & (WINDOW_CACHE_ENTRIES - 1));
-                    if (wc->entries[slot_idx].buffer)
+                    if (wc->entries[slot_idx].buffer && !wc->entries[slot_idx].permanent)
                         wc->entries[slot_idx].buffer->Release();
                     WindowCacheEntry ne = {};
                     ne.base = wbase;
@@ -1463,6 +1470,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                     ne.buffer = w.buffer;
                     ne.gen =
                         (gen_before == generation && gpu_window_generation() == generation) ? generation : 0;
+                    ne.permanent = w.permanent;
                     wc->entries[slot_idx] = ne;
                     if (slot_idx > 0) {
                         WindowCacheEntry tmp = wc->entries[slot_idx];
@@ -1578,8 +1586,8 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     bool same = seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD;
-    if (same && rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 4u) {
-        // Touched within the last 4 epochs (<=1.0 s; grace is 16 epochs = 4.0 s): guaranteed live, skip
+    if (same && rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u) {
+        // Touched within the last 8 epochs (<=2.0 s; grace is 16 epochs = 4.0 s): guaranteed live, skip
         // ViewRecord lookup.
         if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
             u64 t0, t1;
@@ -1668,11 +1676,10 @@ static u64 slot_fingerprint(const u8* console) {
 // such bytes), and its bytes in the shadow (written when they change). Titles keep data in table slots and
 // leave slots zeroed; a descriptor the title put together itself in a form we don't decode reads as null
 // too, which the warning points out.
-static bool mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
-                             DescriptorCopyBatch* batch = nullptr, PendingShowBatch* psb = nullptr,
-                             ShowRecordBatch* sb = nullptr) {
+static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
+                                u64 fingerprint, DescriptorCopyBatch* batch = nullptr,
+                                PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
-    u64 fingerprint = heap->shadow_cpu ? slot_fingerprint(console) : 0; // sampler heaps have no shadow
     bool null_view = seen && seen->generation && seen->records == SEEN_DATA;
     if (null_view && seen->address == fingerprint)
         return false;
@@ -1699,6 +1706,13 @@ static bool mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_
         seen->epoch = 0;
     }
     return true;
+}
+
+static bool mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
+                             DescriptorCopyBatch* batch = nullptr, PendingShowBatch* psb = nullptr,
+                             ShowRecordBatch* sb = nullptr) {
+    u64 fingerprint = heap->shadow_cpu ? slot_fingerprint(console) : 0; // sampler heaps have no shadow
+    return mirror_data_slot_fp(heap, slot, desktop_index, console, fingerprint, batch, psb, sb);
 }
 
 void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& key) {
@@ -1952,41 +1966,71 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
     for (u32 k = 0; k < count; k++) {
         u32 i = first + k, d = desktop_first + k;
         const u8* live = heap->memory + (u64)i * heap->stride;
-        u64 q[4];
         if (fast_res) {
+            u64 q[4];
             memcpy(q, live, 32);
             ConsoleDescriptorHeap::NativeView* seen = &heap->native[d];
+            enum : u8 { FAST_ZERO, FAST_REC, FAST_CBV, FAST_DATA } kind;
+            u32 tw = 0;
+            u64 fp = 0, cbv_addr = 0, cbv_recs = 0;
             if ((q[0] | q[1] | q[2] | q[3]) == 0) {
                 if (seen->generation && seen->records == SEEN_DATA && seen->address == k_zero_slot_fp)
                     continue;
-            } else if ((u32)q[0] == DESCRIPTOR_MARKER_MAGIC) {
-                u32 tw = (u32)(q[0] >> 32);
-                if ((tw & 0xFF) == (u32)heap->desktop_type && (tw & DESCRIPTOR_MARKER_RECORD) &&
-                    seen->generation && seen->records == SEEN_RECORD && seen->address == q[1]) {
-                    u32 shard = (u32)((q[1] >> RECORD_SHARD_SHIFT) & RECORD_SHARD_MASK);
+                kind = FAST_ZERO;
+                fp = k_zero_slot_fp;
+            } else if ((q[0] >> 48) == NATIVE_CBV_STRIDE_BITS && (q[1] >> 32) == NATIVE_CBV_FORMAT_BITS) {
+                cbv_addr = q[0] & NATIVE_CBV_ADDRESS_MASK;
+                cbv_recs = (u32)q[1];
+                if (seen->generation == window_gen && seen->address == cbv_addr &&
+                    seen->records == cbv_recs && seen->tail[0] == q[2] && seen->tail[1] == q[3])
+                    continue;
+                kind = FAST_CBV;
+            } else if ((u32)q[0] == DESCRIPTOR_MARKER_MAGIC &&
+                       ((tw = (u32)(q[0] >> 32)) & 0xFF) == (u32)heap->desktop_type &&
+                       (tw & DESCRIPTOR_MARKER_RECORD)) {
+                if (seen->generation && seen->records == SEEN_RECORD && seen->address == q[1]) {
+                    u32 shard = (u32)((q[1] >> RECORD_SHARD_SHIFT) & (RESOURCE_RECORD_SHARDS - 1));
                     u32 rec_epoch = *(const volatile u32*)&g_resource_records[shard].records.epoch;
-                    if (rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 4u &&
+                    if (rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u &&
                         ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3])))
                         continue;
                 }
-            } else if ((q[0] >> 48) == NATIVE_CBV_STRIDE_BITS && (q[1] >> 32) == NATIVE_CBV_FORMAT_BITS) {
-                if (seen->generation == window_gen && seen->address == (q[0] & NATIVE_CBV_ADDRESS_MASK) &&
-                    seen->records == (u32)q[1] && seen->tail[0] == q[2] && seen->tail[1] == q[3])
+                kind = FAST_REC;
+            } else {
+                fp = slot_fingerprint_q(q);
+                if (seen->generation && seen->records == SEEN_DATA && seen->address == fp)
                     continue;
-            } else if (seen->generation && seen->records == SEEN_DATA &&
-                       seen->address == slot_fingerprint_q(q)) {
-                continue;
+                kind = FAST_DATA;
             }
+            bool did_write;
+            if (kind == FAST_CBV) {
+                did_write = mirror_native_constant_buffer(heap, d, (const u8*)q, cbv_addr, cbv_recs,
+                                                          window_gen, psb, sb, use_wc);
+            } else if (kind == FAST_REC) {
+                did_write = mirror_record_view(heap, i, d, (const u8*)q, tw, q[1], use_batch, psb, sb);
+            } else {
+                did_write = mirror_data_slot_fp(heap, i, d, (const u8*)q, fp, use_batch, psb, sb);
+            }
+            if (!did_write || memcmp(q, live, 32) == 0)
+                continue;
+            flush_copy_batch(use_batch, heap->desktop_type);
+            flush_pending_show(heap, psb, sb);
+            for (u32 round = 1; round < 4; round++) {
+                u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
+                memcpy(console, live, 32);
+                bool w = mirror_slot(heap, i, d, console, window_gen, use_batch, psb, sb, use_wc);
+                if (!w || memcmp(console, live, 32) == 0)
+                    break;
+                flush_copy_batch(use_batch, heap->desktop_type);
+                flush_pending_show(heap, psb, sb);
+            }
+            continue;
         }
         for (u32 round = 0; round < 4; round++) {
             u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
-            if (fast_res && round == 0) {
-                memcpy(console, q, 32);
-            } else {
-                if (bytes < CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
-                    memset(console + bytes, 0, CONSOLE_DESCRIPTOR_SIZE_RESOURCE - bytes);
-                memcpy(console, live, bytes);
-            }
+            if (bytes < CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
+                memset(console + bytes, 0, CONSOLE_DESCRIPTOR_SIZE_RESOURCE - bytes);
+            memcpy(console, live, bytes);
             bool did_write = mirror_slot(heap, i, d, console, window_gen, use_batch, psb, sb, use_wc);
             if (!did_write || memcmp(console, live, bytes) == 0)
                 break;

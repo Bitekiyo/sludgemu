@@ -476,6 +476,22 @@ static void reset_snapshot_reads(ConsoleCommandList* self) {
 
 // --- legacy barriers ---------------------------------------------------------------------------------
 
+static D3D12_BARRIER_SYNC merge_barrier_sync(D3D12_BARRIER_SYNC a, D3D12_BARRIER_SYNC b) {
+    if (a == D3D12_BARRIER_SYNC_ALL || b == D3D12_BARRIER_SYNC_ALL)
+        return D3D12_BARRIER_SYNC_ALL;
+    return (D3D12_BARRIER_SYNC)((u32)a | (u32)b);
+}
+
+static D3D12_BARRIER_ACCESS merge_barrier_access(D3D12_BARRIER_ACCESS a, D3D12_BARRIER_ACCESS b) {
+    if (a == D3D12_BARRIER_ACCESS_NO_ACCESS)
+        return b;
+    if (b == D3D12_BARRIER_ACCESS_NO_ACCESS)
+        return a;
+    if (a == D3D12_BARRIER_ACCESS_COMMON || b == D3D12_BARRIER_ACCESS_COMMON)
+        return D3D12_BARRIER_ACCESS_COMMON;
+    return (D3D12_BARRIER_ACCESS)((u32)a | (u32)b);
+}
+
 struct BarrierBatch {
     ConsoleCommandList* self;
     D3D12_BUFFER_BARRIER buffers[BARRIER_BATCH];
@@ -521,9 +537,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         return false;
     }
     if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        if (b->buffer_count == BARRIER_BATCH)
-            flush(b);
-        D3D12_BUFFER_BARRIER& o = b->buffers[b->buffer_count++];
+        D3D12_BUFFER_BARRIER o;
         o.SyncBefore = D3D12_BARRIER_SYNC_ALL;
         o.SyncAfter = D3D12_BARRIER_SYNC_ALL;
         o.AccessBefore = with_buffer_view_reads(narrowed_access(t.StateBefore, k_buffer_access));
@@ -533,6 +547,18 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         o.pResource = desktop;
         o.Offset = 0; // buffer barriers always cover the whole buffer
         o.Size = UINT64_MAX;
+        for (u32 j = 0; j < b->buffer_count; j++) {
+            if (b->buffers[j].pResource == desktop) {
+                b->buffers[j].SyncBefore = merge_barrier_sync(b->buffers[j].SyncBefore, o.SyncBefore);
+                b->buffers[j].SyncAfter = merge_barrier_sync(b->buffers[j].SyncAfter, o.SyncAfter);
+                b->buffers[j].AccessBefore = merge_barrier_access(b->buffers[j].AccessBefore, o.AccessBefore);
+                b->buffers[j].AccessAfter = merge_barrier_access(b->buffers[j].AccessAfter, o.AccessAfter);
+                return false;
+            }
+        }
+        if (b->buffer_count == BARRIER_BATCH)
+            flush(b);
+        b->buffers[b->buffer_count++] = o;
         return false;
     }
     // Room for the entry barriers of a possible twin copy.
@@ -596,22 +622,6 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
 }
 
 // --- enhanced barriers -------------------------------------------------------------------------------
-
-static D3D12_BARRIER_SYNC merge_barrier_sync(D3D12_BARRIER_SYNC a, D3D12_BARRIER_SYNC b) {
-    if (a == D3D12_BARRIER_SYNC_ALL || b == D3D12_BARRIER_SYNC_ALL)
-        return D3D12_BARRIER_SYNC_ALL;
-    return (D3D12_BARRIER_SYNC)((u32)a | (u32)b);
-}
-
-static D3D12_BARRIER_ACCESS merge_barrier_access(D3D12_BARRIER_ACCESS a, D3D12_BARRIER_ACCESS b) {
-    if (a == D3D12_BARRIER_ACCESS_NO_ACCESS)
-        return b;
-    if (b == D3D12_BARRIER_ACCESS_NO_ACCESS)
-        return a;
-    if (a == D3D12_BARRIER_ACCESS_COMMON || b == D3D12_BARRIER_ACCESS_COMMON)
-        return D3D12_BARRIER_ACCESS_COMMON;
-    return (D3D12_BARRIER_ACCESS)((u32)a | (u32)b);
-}
 
 struct EnhancedBarrierBatch {
     D3D12_GLOBAL_BARRIER globals[BARRIER_BATCH];
