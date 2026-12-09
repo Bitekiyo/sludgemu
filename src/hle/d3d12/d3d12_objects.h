@@ -648,6 +648,8 @@ bool console_translate_gpu_address(u64 address, u64 size, GpuAccess access, u64*
 // gpu_window_translate). For values the CPU polls.
 bool console_translate_coherent(u64 address, u64 size, u64* desktop_address);
 
+struct HeapSlotLock;
+
 // A descriptor heap. Console descriptors live in title memory and handles are plain addresses into
 // it (CPU and GPU handles alike), which title code steps through with the console descriptor sizes.
 // RTV/DSV heaps keep a CPU-only desktop heap (`cpu`); CBV_SRV_UAV and SAMPLER heaps back their views in
@@ -699,6 +701,9 @@ struct ConsoleDescriptorHeap {
     // copy that named it, as console descriptors keep their memory reachable for as long as they sit in a
     // heap. Allocated with the first one.
     volatile u64* shown;
+    // Striped locks serializing shader-visible slot updates (visible, shown, native, shadow_cpu) per
+    // 512-slot desktop stripe. Non-null whenever `visible != nullptr`.
+    HeapSlotLock* slot_locks;
     // Shader-visible resource heaps: the descriptor shadow translated shaders read descriptor bits
     // and view kinds from (see translate.h), a record per shader-visible slot, written with the slot.
     // In system memory (an upload heap, persistently mapped): reads are few and cached.
