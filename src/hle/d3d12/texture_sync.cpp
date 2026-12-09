@@ -2640,10 +2640,10 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                 if (defer_unmap(texture, g, tiles, point)) {
                     g.unmap_pending = true;
                 } else {
-                    LOG_E_ONCE("d3d12", "out of memory deferring tile unmappings; work still running may "
-                                        "read zeros from such textures");
-                    add_group(texture, &s_unmap_batch, nullptr, g, tiles);
-                    add_freed(tiles, g.count); // mapped until the unmapping runs
+                    // No room to defer to: leave the tiles mapped and retry next pass rather than
+                    // unmapping under recorded-but-unsubmitted work (stale reads, not lost ones).
+                    LOG_E_ONCE("d3d12", "out of memory deferring tile unmappings; they retry next pass");
+                    continue;
                 }
                 for (u32 k = 0; k < g.count; k++)
                     tiles[k] = GPU_NO_TILE;
@@ -2717,8 +2717,7 @@ static u64 unmap_evict_candidates_locked(u32 n, u64 need, bool cold_mode, u32* e
             if (defer_unmap(texture, g, tiles, point)) {
                 g.unmap_pending = true;
             } else {
-                add_group(texture, &s_unmap_batch, nullptr, g, tiles);
-                add_freed(tiles, g.count); // mapped until the unmapping runs
+                continue; // no room to defer to: retry next eviction pass, tiles stay mapped
             }
             for (u32 k = 0; k < g.count; k++)
                 tiles[k] = GPU_NO_TILE;
@@ -2950,17 +2949,29 @@ static void retire_tiles(ID3D12Resource* texture, TextureTiles* t) {
 // Unmaps the tiles of removed textures on the tile queue; the textures go once that is counted
 // (submit_tile_changes). Sync lock held.
 static void unmap_removed() {
-    for (long i = 0; i < g_sync.removed_count; i++) {
+    GpuRetirePoint point = {};
+    bool point_taken = false;
+    for (long i = 0; i != g_sync.removed_count; i++) {
         RemovedTexture& r = g_sync.removed[i];
         if (!r.tiles)
             continue; // unmapped already
-        for (u32 k = 0; k < r.tiles->group_count; k++) {
+        for (u32 k = 0; k != r.tiles->group_count; k++) {
             TileGroup& g = r.tiles->groups[k];
             if (!g.mapped)
                 continue;
             u32* tiles = &r.tiles->tiles[g.first];
-            add_group(r.texture, &s_unmap_batch, nullptr, g, tiles);
-            add_freed(tiles, g.count);
+            if (!point_taken) {
+                gpu_retire_point(&point);
+                point_taken = true;
+            }
+            if (defer_unmap(r.texture, g, tiles, point))
+                g.unmap_pending = true;
+            else {
+                add_group(r.texture, &s_unmap_batch, nullptr, g, tiles);
+                add_freed(tiles, g.count); // mapped until the unmapping runs
+            }
+            for (u32 m = 0; m != g.count; m++)
+                tiles[m] = GPU_NO_TILE;
             g.mapped = false;
         }
         flush_tiles(r.texture, &s_unmap_batch);
