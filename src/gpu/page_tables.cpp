@@ -2232,8 +2232,19 @@ static void convert_chunk_now(u32 chunk) {
 // Goes through the returns: those mapped again meanwhile stay tiles; those whose title memory became
 // current meanwhile (the CPU reached the page, see on_taken, or a device wrote it) are freed; so are
 // those of a batch now copied, once the copy is written into title memory. Page tables lock held.
+
+// A readback submission is publishable only when the fence confirms it. On device removal
+// GetCompletedValue returns UINT64_MAX, which passes a >= check but confirms nothing: the readback
+// buffer still holds the previous page's contents. Callers hold g_pt.lock (on_taken, review_returns
+// via flush); gpu_queue_completed takes only the shared submit lock, so this is safe under it.
+static bool readback_completed(u64 submission) {
+    if (!submission)
+        return false;
+    u64 completed = gpu_queue_completed(g_pt.slot);
+    return completed != UINT64_MAX && completed >= submission;
+}
 static void review_returns() {
-    bool done = g_pt.return_submission && gpu_queue_completed(g_pt.slot) >= g_pt.return_submission;
+    bool done = readback_completed(g_pt.return_submission);
     // With no returns left, a batch still being copied feeds nobody: the next batch's copies run after it
     // on the same queue.
     if (done || !g_pt.returns.count)
@@ -2441,8 +2452,16 @@ static void flush_locked() {
         copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
         returned = recording ? record_returns(l.list) : 0;
         copied = copied || returned;
-        if (recording)
-            l.list->Close();
+        if (recording && FAILED(l.list->Close())) {
+            // An unclosed list must not execute (its returns would keep slots pointing at a batch that
+            // never ran): unassign the batch and submit nothing from this list.
+            if (!gpu_device_lost(gpu_device()->GetDeviceRemovedReason()))
+                LOG_E("gpu", "cannot close page table work; it is not submitted");
+            for (u32 i = 0; i != returned; i++)
+                g_pt.returns.items[i].slot = RETURN_NO_SLOT;
+            returned = 0;
+            copied = false;
+        }
     }
     u64 pt_t2 = prof ? prof_now_qpc() : 0;
     if (prof) {
@@ -2804,34 +2823,54 @@ static void on_taken(const void* addr) {
     u64 src = 0;
     ID3D12Resource* pool = pool_tile(tile, &src);
     g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, pool, src, GPU_TILE_SIZE);
-    g_pt.download.list->Close();
-    ID3D12CommandList* lists[] = {g_pt.download.list};
-    u64 sub = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
-    g_pt.download.submission = sub;
+    HRESULT close_hr = g_pt.download.list->Close();
+    u64 sub = 0;
+    if (SUCCEEDED(close_hr)) {
+        ID3D12CommandList* lists[] = {g_pt.download.list};
+        sub = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
+        g_pt.download.submission = sub;
+    }
     // Waited for under the lock: a submission meanwhile would find the unit still taken and leave it alone
     // (no take point), then the page would go back to the CPU without that work's writes.
-    gpu_queue_wait(g_pt.slot, sub);
+    if (sub)
+        gpu_queue_wait(g_pt.slot, sub);
+    // The fence must confirm this submission before the readback buffer is merged into title memory:
+    // on device removal it reads UINT64_MAX (which a >= check mistakes for done) while the buffer
+    // still holds the previous page's contents, and merging those into this page hands the CPU
+    // another page's data. Unconfirmed copies publish nothing, like a failed begin_list above.
+    bool published = SUCCEEDED(close_hr) && readback_completed(sub);
     u = unit_of(key);
     u16 give_mask = 0xFFFFu;
     if (u && u->tile == tile && (u->flags & UNIT_TAKEN)) {
         u16 taken_mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
         give_mask = taken_mask;
-        u8* cur_host = host ? host_page(u, key, false) : nullptr;
-        if (cur_host) {
-            merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
-                              taken_mask);
-            if (u32* snapshot = unit_snapshot(u))
-                memcpy(snapshot, g_pt.readback_mapped, GPU_TILE_SIZE);
+        if (published) {
+            u8* cur_host = host ? host_page(u, key, false) : nullptr;
+            if (cur_host) {
+                merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
+                                  taken_mask);
+                if (u32* snapshot = unit_snapshot(u))
+                    memcpy(snapshot, g_pt.readback_mapped, GPU_TILE_SIZE);
+            } else {
+                drop_snapshot(u);
+            }
         } else {
+            static u32 failures = 0;
+            if (failures++ == 0)
+                LOG_E("gpu", "a GPU-written page at 0x%llx can't be copied back (close 0x%08lx, fence %llu/%llu); "
+                             "the CPU reads it as it was",
+                      va, (unsigned long)close_hr, gpu_queue_completed(g_pt.slot), sub);
             drop_snapshot(u);
         }
         u->flags &= ~UNIT_TAKEN;
         u->taken_4k = 0;
         list_unit(u, key); // taken again at the next submission
-        u32 dl_route = (u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
-        g_pt.counters.downloads++;
-        g_pt.counters.downloads_by_route[dl_route]++;
-        hot_note(g_pt.hot_dl, va, key, dl_route, fault_wait_ms);
+        if (published) {
+            u32 dl_route = (u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
+            g_pt.counters.downloads++;
+            g_pt.counters.downloads_by_route[dl_route]++;
+            hot_note(g_pt.hot_dl, va, key, dl_route, fault_wait_ms);
+        }
     }
     if (!u || !(u->flags & UNIT_TAKEN))
         give_subpages(va, give_mask);
