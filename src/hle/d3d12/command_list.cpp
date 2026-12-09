@@ -731,6 +731,8 @@ static void close_segment(ConsoleCommandList* self) {
     gpu_dred_close_list(self->desktop);
     HRESULT hr = self->desktop->Close();
     seg.closed = SUCCEEDED(hr);
+    if (seg.closed)
+        gpu_window_segment_sealed(seg.seq);
     if (FAILED(hr) && !gpu_device_lost(hr)) {
         static volatile long logged = 0;
         if (log_once_flag(&logged))

@@ -63,6 +63,7 @@ void gpu_window_replaced_stats(u32* count, u64* lazy_bytes, u64* nonlazy_bytes);
 // recording starts; submitted() marks it handed to a queue. Replaced windows retire only once
 // every segment begun before their replacement has been submitted (and their fence point passed).
 u64 gpu_window_segment_begun();
+void gpu_window_segment_sealed(u64 seq); // segment closed: its baked window references are fixed now
 void gpu_window_segment_submitted(u64 seq);
 
 // Changes whenever title mappings under translated addresses change (never 0): views made of

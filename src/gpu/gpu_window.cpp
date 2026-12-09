@@ -150,15 +150,18 @@ static const Window* find_window(u64 address) {
         return &g_windows.list.entries[at - 1];
     return nullptr;
 }
-// Recording segments and replaced windows: a segment begun before a window was replaced may
+// Recording segments and replaced windows: a segment closed before a window was replaced may
 // have baked the old buffer's addresses into its desktop list, so replacements retire only once
-// every such segment has been submitted (plus the fence point). Segments carry sequence numbers
-// from 1; the bitmap tracks outstanding ones and is published only after its bit is set, so the
-// watermark scan never mistakes an unpublished segment for a submitted one.
+// every such sealed segment has been submitted (plus the fence point). Segments carry sequence
+// numbers from 1 assigned at begin; the bitmap tracks sealed (closed, not yet submitted) ones
+// and a segment is published as sealed only after its bit is set, so the watermark scan never
+// mistakes an unpublished segment for a submitted one. Still-open segments do not block: dormant
+// pooled lists begun at startup would otherwise pin the watermark forever, and an open segment's
+// later recordings resolve current translations anyway.
 #define SEGMENT_BITS 65536u
 static volatile LONG64 g_seg_begun = 0;
-static volatile LONG64 g_seg_published = 0;
-static volatile LONG64 g_seg_min_outstanding = 0; // smallest begun-not-submitted seq, 0: none
+static volatile LONG64 g_seg_sealed = 0; // segments published as sealed (bitmap set)
+static volatile LONG64 g_seg_min_outstanding = 0; // smallest sealed-not-submitted seq, 0: none
 static volatile LONG64 g_seg_bits[SEGMENT_BITS / 64];
 
 static u64 segment_bit(u64 seq) {
@@ -173,16 +176,20 @@ static bool segment_outstanding(u64 seq) {
 }
 
 u64 gpu_window_segment_begun() {
-    u64 seq = (u64)InterlockedIncrement64(&g_seg_begun);
+    return (u64)InterlockedIncrement64(&g_seg_begun);
+}
+
+void gpu_window_segment_sealed(u64 seq) {
+    if (!seq)
+        return;
     InterlockedOr64(&g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)], (LONG64)segment_bit(seq));
-    InterlockedIncrement64(&g_seg_published);
+    InterlockedIncrement64(&g_seg_sealed);
     LONG64 cur = g_seg_min_outstanding;
     while (cur == 0 || cur > (LONG64)seq) {
         if (InterlockedCompareExchange64(&g_seg_min_outstanding, (LONG64)seq, cur) == cur)
             break;
         cur = g_seg_min_outstanding;
     }
-    return seq;
 }
 
 void gpu_window_segment_submitted(u64 seq) {
@@ -194,11 +201,11 @@ void gpu_window_segment_submitted(u64 seq) {
         LONG64 cur = g_seg_min_outstanding;
         if (cur == 0 || (u64)cur != seq)
             return;
-        u64 published = (u64)g_seg_published;
+        u64 sealed = (u64)g_seg_sealed;
         u64 nxt = (u64)cur + 1;
-        while (published >= nxt && !segment_outstanding(nxt))
+        while (sealed >= nxt && !segment_outstanding(nxt))
             nxt++;
-        LONG64 want = published >= nxt ? (LONG64)nxt : 0;
+        LONG64 want = sealed >= nxt ? (LONG64)nxt : 0;
         if (InterlockedCompareExchange64(&g_seg_min_outstanding, want, cur) == cur)
             return;
     }
