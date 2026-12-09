@@ -1578,7 +1578,28 @@ static IrVal perm_byte(IrTranslator& x, IrVal hi, IrVal lo, IrVal sel) {
                  x.sel(x.icmp(IR_ICMP_ULT, sel, x.k(12)), sign, constant));
 }
 
+// A constant selector that moves whole aligned 16-bit halves (bytes 2k and 2k + 1 of one source, in
+// order) packs those halves: built as such, the halves stay visible to the packed math reading them.
+static bool perm_halves(IrTranslator& x, IrVal hi, IrVal lo, IrVal s, IrVal* out) {
+    u64 sel;
+    if (!ir_const_value(x.m, s, &sel))
+        return false;
+    IrVal half[2];
+    for (u32 h = 0; h < 2; h++) {
+        u32 b0 = (u32)(sel >> (16 * h)) & 0xFFu, b1 = (u32)(sel >> (16 * h + 8)) & 0xFFu;
+        if (b0 >= 8 || (b0 & 1) || b1 != b0 + 1)
+            return false;
+        IrVal src = b0 < 4 ? lo : hi;
+        half[h] = (b0 & 2) ? x.lshri(src, 16u) : x.band(src, x.k(0xFFFFu));
+    }
+    *out = x.bor(half[0], x.shli(half[1], 16u));
+    return true;
+}
+
 static IrVal perm_b32(IrTranslator& x, IrVal hi, IrVal lo, IrVal s) {
+    IrVal packed;
+    if (perm_halves(x, hi, lo, s, &packed))
+        return packed;
     IrVal r = perm_byte(x, hi, lo, s);
     for (u32 i = 1; i < 4; i++)
         r = x.bor(r, x.shli(perm_byte(x, hi, lo, x.lshri(s, 8 * i)), 8 * i));
