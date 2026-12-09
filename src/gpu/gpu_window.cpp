@@ -49,6 +49,86 @@ static struct {
     WindowSnapshot* retired_head;
 } g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, SRWLOCK_INIT, nullptr};
 
+// Recording segments (see gpu_window.h): sequence numbers from 1 assigned at segment begin; the
+// bitmap tracks sealed (closed, not yet submitted) ones, and a segment is published as sealed only
+// after its bit is set, so the watermark scan never mistakes an unpublished segment for a submitted
+// one. Still-open segments do not block (see the header).
+#define SEGMENT_BITS 65536u
+static volatile LONG64 g_seg_begun = 0;
+static volatile LONG64 g_seg_sealed = 0; // segments published as sealed (bitmap set)
+static volatile LONG64 g_seg_min_outstanding = 0; // smallest sealed-not-submitted seq, 0: none
+static volatile LONG64 g_seg_bits[SEGMENT_BITS / 64];
+static DWORD g_seg_tls = TLS_OUT_OF_INDEXES; // per-thread recording segment flag (see gpu_window.h)
+
+void gpu_window_recording_segment(bool* flag) {
+    if (g_seg_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue(g_seg_tls, flag);
+}
+
+static void note_window_reference() {
+    if (g_seg_tls == TLS_OUT_OF_INDEXES)
+        return;
+    bool* flag = (bool*)TlsGetValue(g_seg_tls);
+    if (flag)
+        *flag = true;
+}
+
+static u64 segment_bit(u64 seq) {
+    u64 bit = 1;
+    for (u32 b = 0; b != (seq & 63); b++)
+        bit *= 2;
+    return bit;
+}
+
+static bool segment_outstanding(u64 seq) {
+    return (g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)] >> (seq & 63)) & 1;
+}
+
+u64 gpu_window_segment_begun() {
+    return (u64)InterlockedIncrement64(&g_seg_begun);
+}
+
+void gpu_window_segment_sealed(u64 seq) {
+    if (!seq)
+        return;
+    InterlockedOr64(&g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)], (LONG64)segment_bit(seq));
+    InterlockedIncrement64(&g_seg_sealed);
+    LONG64 cur = g_seg_min_outstanding;
+    while (cur == 0 || cur > (LONG64)seq) {
+        if (InterlockedCompareExchange64(&g_seg_min_outstanding, (LONG64)seq, cur) == cur)
+            break;
+        cur = g_seg_min_outstanding;
+    }
+}
+
+void gpu_window_segment_submitted(u64 seq) {
+    if (!seq)
+        return;
+    InterlockedAnd64(&g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)],
+                     (LONG64)~segment_bit(seq));
+    for (;;) {
+        LONG64 cur = g_seg_min_outstanding;
+        if (cur == 0 || (u64)cur != seq)
+            return;
+        u64 sealed = (u64)g_seg_sealed;
+        u64 nxt = (u64)cur + 1;
+        while (sealed >= nxt && !segment_outstanding(nxt))
+            nxt++;
+        LONG64 want = sealed >= nxt ? (LONG64)nxt : 0;
+        if (InterlockedCompareExchange64(&g_seg_min_outstanding, want, cur) == cur)
+            return;
+    }
+}
+
+bool gpu_window_segments_before_submitted(u64 begun_at) {
+    LONG64 min_out = g_seg_min_outstanding;
+    return min_out == 0 || (u64)min_out > begun_at;
+}
+
+u64 gpu_window_segments_begun() {
+    return (u64)g_seg_begun;
+}
+
 // Readers find windows in the published snapshot without the lock: they count themselves in while they
 // look (snap_enter/snap_leave), and replaced snapshots are freed once no reader is in, which then can't
 // hold one (a reader counting in afterwards loads the newer snapshot). Sharded across 64 cache-line-padded
@@ -337,6 +417,7 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
 }
 
 static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool bind, GpuAddress* out) {
+    note_window_reference();
     if (size == 0)
         size = 1;
     u32 snap_slot;
@@ -439,6 +520,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
 
 bool gpu_window_find(u64 address, GpuAddress* out) {
     u32 snap_slot;
+    note_window_reference();
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* w = snap ? snapshot_find_window(snap, address) : nullptr;
     if (w)
@@ -449,6 +531,7 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
 
 bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out) {
     u32 snap_slot;
+    note_window_reference();
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
     if (!sw) {
@@ -825,4 +908,5 @@ static void on_mapping_changed(const u8* base, u64 size) {
 
 void gpu_window_init() {
     mem_add_mapping_listener(on_mapping_changed);
+    g_seg_tls = TlsAlloc();
 }

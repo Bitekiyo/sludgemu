@@ -58,6 +58,24 @@ bool gpu_window_overlaps(u64 address, u64 size);
 // gpu_window.cpp).
 void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced);
 void gpu_window_replaced_stats(u32* count, u64* lazy_bytes, u64* nonlazy_bytes);
+// Recording-segment lifetime: a recorded command segment may have baked desktop addresses (window
+// buffers, page-table tile VAs) that later remapping would invalidate. begun() stamps a segment
+// when its recording starts; sealed() publishes it closed (its baked references are fixed now);
+// submitted() marks it handed to a queue. Lifetime decisions that retire baked references (window
+// replacement, tile-to-window conversion) may proceed once every sealed segment begun at or
+// before a snapshot has been submitted (gpu_window_segments_before_submitted). Still-open segments
+// do not block: dormant pooled lists would pin the watermark forever, and their later recordings
+// resolve current translations anyway.
+u64 gpu_window_segment_begun();
+void gpu_window_segment_sealed(u64 seq);
+void gpu_window_segment_submitted(u64 seq);
+// Sets the calling thread's recording-segment flag (the segment recording on this thread, or
+// nullptr): window resolutions on this thread mark it, so only segments that actually baked window
+// references need sealing for lifetime purposes.
+void gpu_window_recording_segment(bool* flag);
+// Snapshot of segments begun so far; pair with gpu_window_segments_before_submitted.
+u64 gpu_window_segments_begun();
+bool gpu_window_segments_before_submitted(u64 begun_at);
 
 // Changes whenever title mappings under translated addresses change (never 0): views made of
 // addresses translated before a change may show memory the title no longer maps there.
