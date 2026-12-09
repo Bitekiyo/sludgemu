@@ -1067,10 +1067,10 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
     const ShaderBinary* firstp = shader_program_binary_lock(pso->programs[0]);
     const ShaderBinary* psp = pso->programs[1] ? shader_program_binary_lock(pso->programs[1]) : nullptr;
     if (!firstp || (pso->programs[1] && !psp)) {
-        if (psp)
+        // binary_lock returns with the lock held even on failure: release both unconditionally.
+        if (pso->programs[1])
             shader_program_binary_unlock(pso->programs[1]);
-        if (firstp)
-            shader_program_binary_unlock(pso->programs[0]);
+        shader_program_binary_unlock(pso->programs[0]);
         *result = E_OUTOFMEMORY; // must be rebuilt (or its DXIL reload failed): build_variant retries
         return nullptr;
     }
@@ -1514,8 +1514,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                     const ShaderBinary* db = shader_program_binary_lock(pso->programs[0]);
                     if (db && db->dxil)
                         dump_failed_pso_blob(key, "cs", pso->programs[0]->key, db->dxil, db->dxil_size);
-                    if (db)
-                        shader_program_binary_unlock(pso->programs[0]);
+                    shader_program_binary_unlock(pso->programs[0]); // held even when db is nullptr
                 }
                 u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
                 warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
