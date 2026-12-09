@@ -238,8 +238,14 @@ static void keep_replaced(const Window& w) {
         PrivateWindow& oldest = g_windows.replaced[0];
         bool safe = segments_before_submitted(oldest.begun_at) &&
                     gpu_retire_point_reached(oldest.point);
-        if (!safe && REPLACED_WINDOWS_HARD_BYTES >= g_windows.replaced_bytes)
+        if (!safe && REPLACED_WINDOWS_HARD_BYTES >= g_windows.replaced_bytes) {
+            LOG_W_ONCE("gpu",
+                       "replaced-window retire blocked: begun_at %llu min_outstanding %lld fence_reached %d replaced %llu MiB",
+                       (unsigned long long)oldest.begun_at, (long long)g_seg_min_outstanding,
+                       gpu_retire_point_reached(oldest.point) ? 1 : 0,
+                       (unsigned long long)(g_windows.replaced_bytes >> 20));
             break;
+        }
         g_windows.replaced_bytes -= oldest.end - oldest.base;
         gpu_retire(oldest.buffer);
         memmove(&g_windows.replaced[0], &g_windows.replaced[1],

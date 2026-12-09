@@ -700,7 +700,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.fence = nullptr;
     seg.deferred = nullptr;
     seg.closed = false;
-    seg.seq = gpu_window_segment_begun();
+    seg.seq = self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE ? 0 : gpu_window_segment_begun(); // bundles execute inline in parents, never through the queue loop
     self->desktop = seg.list;
     self->segment_count = index + 1;
     return S_OK;
