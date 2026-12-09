@@ -375,6 +375,7 @@ void prof_add_view_sample(bool is_copy, u64 ticks) {
     }
     if (is_copy) {
         slot->view_copy_ticks += ticks;
+        slot->total_view_copy_ticks += ticks;
         if (++slot->view_copy_count >= 256) {
             prof_add_batch(PROF_VIEW_COPY, slot->view_copy_count, prof_qpc_to_us(slot->view_copy_ticks));
             slot->view_copy_count = 0;
@@ -382,6 +383,7 @@ void prof_add_view_sample(bool is_copy, u64 ticks) {
         }
     } else {
         slot->view_create_ticks += ticks;
+        slot->total_view_create_ticks += ticks;
         if (++slot->view_create_count >= 256) {
             prof_add_batch(PROF_VIEW_CREATE, slot->view_create_count, prof_qpc_to_us(slot->view_create_ticks));
             slot->view_create_count = 0;
@@ -766,6 +768,52 @@ void prof_dump_summary(const char* reason) {
         else
             LOG_I("prof", "  %-20s count=%6lld total=%8.1f ms avg=%6.2f ms max=%7.1f ms", k_stat_names[i],
                   (long long)c, tot_ms, avg_ms, mx_ms);
+    }
+    {
+        struct ThreadViewStat {
+            DWORD tid;
+            char name[32];
+            u64 create_ticks;
+            u64 copy_ticks;
+        };
+        ThreadViewStat top[8] = {};
+        u32 top_n = 0;
+        AcquireSRWLockShared(&g_thread_lock);
+        for (u32 i = 0; i < g_thread_count; i++) {
+            u64 ct = g_threads[i].total_view_create_ticks;
+            u64 cp = g_threads[i].total_view_copy_ticks;
+            u64 tot = ct + cp;
+            if (!tot)
+                continue;
+            u32 pos = top_n;
+            while (pos > 0 && tot > top[pos - 1].create_ticks + top[pos - 1].copy_ticks) {
+                if (pos < ARRAY_COUNT(top))
+                    top[pos] = top[pos - 1];
+                pos--;
+            }
+            if (pos < ARRAY_COUNT(top)) {
+                top[pos].tid = g_threads[i].tid;
+                str_copy(top[pos].name, sizeof(top[pos].name), g_threads[i].name);
+                top[pos].create_ticks = ct;
+                top[pos].copy_ticks = cp;
+                if (top_n < ARRAY_COUNT(top))
+                    top_n++;
+            }
+        }
+        ReleaseSRWLockShared(&g_thread_lock);
+        if (top_n) {
+            char buf[768];
+            int off = 0;
+            for (u32 i = 0; i < top_n && off < (int)sizeof(buf) - 1; i++) {
+                f64 cr_ms = (f64)prof_qpc_to_us(top[i].create_ticks) / 1000.0;
+                f64 cp_ms = (f64)prof_qpc_to_us(top[i].copy_ticks) / 1000.0;
+                int w = snprintf(buf + off, sizeof(buf) - (usize)off, "%sTID=%lu(%s):%.1f/%.1fms",
+                                 i ? " " : "", (unsigned long)top[i].tid, top[i].name, cr_ms, cp_ms);
+                if (w > 0)
+                    off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
+            }
+            LOG_I("prof", "  view_create/copy by thread: %s", buf);
+        }
     }
     write_trace_json();
     LOG_I("prof", "==== end profiler summary ====");

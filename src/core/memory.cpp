@@ -1077,6 +1077,34 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
             u64 run_end = r.offset + r.len;
             u64 row = off / src_pitch;
             u64 col = off % src_pitch;
+            if (col == 0 && row < rows && run_end - off >= src_pitch) {
+                u64 full_rows = (run_end - off) / src_pitch;
+                if (full_rows > (u64)rows - row)
+                    full_rows = (u64)rows - row;
+                u8* d = dst + row * dst_pitch;
+                if (r.kind == COPY_RUN_COPY) {
+                    const u8* s = start_ptr + off;
+                    for (u64 i_row = 0; i_row < full_rows; i_row++) {
+                        memcpy(d, s, row_bytes);
+                        d += dst_pitch;
+                        s += src_pitch;
+                    }
+                } else if (r.kind == COPY_RUN_ZERO) {
+                    for (u64 i_row = 0; i_row < full_rows; i_row++) {
+                        memset(d, 0, row_bytes);
+                        d += dst_pitch;
+                    }
+                } else {
+                    const u8* s = r.frame + (off - r.offset);
+                    for (u64 i_row = 0; i_row < full_rows; i_row++) {
+                        memcpy(d, s, row_bytes);
+                        d += dst_pitch;
+                        s += src_pitch;
+                    }
+                }
+                row += full_rows;
+                off += full_rows * src_pitch;
+            }
             while (off < run_end && row < rows) {
                 if (col >= row_bytes) {
                     u64 skip = src_pitch - col;

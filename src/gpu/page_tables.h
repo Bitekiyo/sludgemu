@@ -22,6 +22,7 @@ struct GpuAddress {
     u64 offset;          // of the translated address within `buffer`
     u64 desktop_address; // desktop GPU address of the same memory
     u64 available;       // bytes from there the same translation reaches (at least the size asked for)
+    bool permanent; // true if `buffer` lives for the process (page-table segment or physical chunk window)
 };
 
 enum GpuAccess {

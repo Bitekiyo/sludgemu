@@ -691,6 +691,7 @@ static void fill_address(u32 index, u64 address, GpuAddress* out) {
     out->offset = offset;
     out->desktop_address = s.desktop_address + offset;
     out->available = PT_SEGMENT_SIZE - offset;
+    out->permanent = true;
 }
 
 // Whether the page tables serve page `entry` for `access` as they are.
@@ -840,6 +841,7 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, boo
         out->offset = offset;
         out->desktop_address = s.desktop_address + offset;
         out->available = PT_SEGMENT_SIZE - offset;
+        out->permanent = true;
         if (out_page_table)
             *out_page_table = true;
         return true;
