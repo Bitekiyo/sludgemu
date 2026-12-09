@@ -117,6 +117,7 @@ struct PendingUnmap {
     u32 count;
     u32 first; // its tiles in g_sync.pending_tiles
     GpuRetirePoint point;
+    u64 begun_at; // segments begun when deferred: unmap waits for those to submit too
     bool cancelled; // the group was mapped again first: the new mapping replaced these tiles
     bool issued;    // unmapped on the tile queue: goes once that is counted
 };
@@ -2476,6 +2477,7 @@ static bool defer_unmap(ID3D12Resource* texture, const TileGroup& g, const u32* 
     p.count = g.count;
     p.first = g_sync.pending_tiles_count;
     p.point = point;
+    p.begun_at = gpu_window_segments_begun();
     p.cancelled = p.issued = false;
     memcpy(g_sync.pending_tiles + p.first, tiles, g.count * sizeof(u32));
     g_sync.pending_tiles_count += g.count;
@@ -2523,6 +2525,8 @@ static void issue_unmaps() {
             continue;
         if (!gpu_retire_point_reached(p.point))
             break; // (later points aren't either)
+        if (!gpu_window_segments_before_submitted(p.begun_at))
+            break; // a list recorded before this unmap was deferred may still reference these tiles
         if (batched && batched != p.texture)
             flush_tiles(batched, b); // batches hold one texture
         batched = p.texture;

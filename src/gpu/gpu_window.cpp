@@ -225,9 +225,13 @@ void gpu_window_segment_submitted(u64 seq) {
     }
 }
 
-static bool segments_before_submitted(u64 begun_at) {
+bool gpu_window_segments_before_submitted(u64 begun_at) {
     LONG64 min_out = g_seg_min_outstanding;
     return min_out == 0 || (u64)min_out > begun_at;
+}
+
+u64 gpu_window_segments_begun() {
+    return (u64)g_seg_begun;
 }
 
 // Replaced windows pin their pages until the mapping changes, and sequential growth of one
@@ -257,7 +261,7 @@ static void keep_replaced(const Window& w) {
     g_windows.replaced_bytes += w.end - w.base;
     while (g_windows.replaced_bytes > REPLACED_WINDOWS_MAX_BYTES && g_windows.replaced_count > 1) {
         PrivateWindow& oldest = g_windows.replaced[0];
-        bool safe = segments_before_submitted(oldest.begun_at) &&
+        bool safe = gpu_window_segments_before_submitted(oldest.begun_at) &&
                     gpu_retire_point_reached(oldest.point);
         if (!safe && REPLACED_WINDOWS_HARD_BYTES >= g_windows.replaced_bytes) {
             LOG_W_ONCE("gpu",
