@@ -701,6 +701,8 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.deferred = nullptr;
     seg.closed = false;
     seg.seq = self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE ? 0 : gpu_window_segment_begun(); // bundles execute inline in parents, never through the queue loop
+    seg.recorded_window = false;
+    gpu_window_recording_segment(&seg.recorded_window);
     self->desktop = seg.list;
     self->segment_count = index + 1;
     return S_OK;
@@ -731,8 +733,9 @@ static void close_segment(ConsoleCommandList* self) {
     gpu_dred_close_list(self->desktop);
     HRESULT hr = self->desktop->Close();
     seg.closed = SUCCEEDED(hr);
-    if (seg.closed)
+    if (seg.closed && seg.recorded_window)
         gpu_window_segment_sealed(seg.seq);
+    gpu_window_recording_segment(nullptr);
     if (FAILED(hr) && !gpu_device_lost(hr)) {
         static volatile long logged = 0;
         if (log_once_flag(&logged))

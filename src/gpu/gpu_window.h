@@ -65,6 +65,10 @@ void gpu_window_replaced_stats(u32* count, u64* lazy_bytes, u64* nonlazy_bytes);
 u64 gpu_window_segment_begun();
 void gpu_window_segment_sealed(u64 seq); // segment closed: its baked window references are fixed now
 void gpu_window_segment_submitted(u64 seq);
+// Sets the calling thread's recording-segment flag (recorded_window of the segment recording on
+// this thread, or nullptr): window resolutions on this thread mark it, so only segments that
+// actually baked window references block replaced-window retirement.
+void gpu_window_recording_segment(bool* flag);
 
 // Changes whenever title mappings under translated addresses change (never 0): views made of
 // addresses translated before a change may show memory the title no longer maps there.

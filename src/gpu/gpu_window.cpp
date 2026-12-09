@@ -163,6 +163,20 @@ static volatile LONG64 g_seg_begun = 0;
 static volatile LONG64 g_seg_sealed = 0; // segments published as sealed (bitmap set)
 static volatile LONG64 g_seg_min_outstanding = 0; // smallest sealed-not-submitted seq, 0: none
 static volatile LONG64 g_seg_bits[SEGMENT_BITS / 64];
+static DWORD g_seg_tls = TLS_OUT_OF_INDEXES; // per-thread recording segment flag (see gpu_window.h)
+
+void gpu_window_recording_segment(bool* flag) {
+    if (g_seg_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue(g_seg_tls, flag);
+}
+
+static void note_window_reference() {
+    if (g_seg_tls == TLS_OUT_OF_INDEXES)
+        return;
+    bool* flag = (bool*)TlsGetValue(g_seg_tls);
+    if (flag)
+        *flag = true;
+}
 
 static u64 segment_bit(u64 seq) {
     u64 bit = 1;
@@ -438,6 +452,7 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
 }
 
 static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool bind, GpuAddress* out) {
+    note_window_reference();
     if (size == 0)
         size = 1;
     u32 snap_slot;
@@ -539,6 +554,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
 }
 
 bool gpu_window_find(u64 address, GpuAddress* out) {
+    note_window_reference();
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* w = snap ? snapshot_find_window(snap, address) : nullptr;
@@ -549,6 +565,7 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
 }
 
 bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out) {
+    note_window_reference();
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
@@ -926,5 +943,6 @@ static void on_mapping_changed(const u8* base, u64 size) {
 }
 
 void gpu_window_init() {
+    g_seg_tls = TlsAlloc();
     mem_add_mapping_listener(on_mapping_changed);
 }
