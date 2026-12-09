@@ -2778,6 +2778,7 @@ static int evict_candidate_cmp(const void* a, const void* b) {
     return ca->last_use > cb->last_use ? 1 : (ca->last_use != cb->last_use ? -1 : 0);
 }
 
+static volatile LONG64 s_rewakes = 0; // binds that woke let-go tiles (eviction log)
 void texture_sync_touch_resource(ConsoleResource* r, u32 epoch) {
     if (!r)
         return;
@@ -2789,8 +2790,10 @@ void texture_sync_touch_resource(ConsoleResource* r, u32 epoch) {
         e->last_use_ms = GetTickCount64();
     }
     if (e->tiles && *(const volatile long*)&e->tiles->cold_evicted &&
-        InterlockedExchange(&e->tiles->cold_evicted, 0) != 0)
+        InterlockedExchange(&e->tiles->cold_evicted, 0) != 0) {
         g_mark_res_inbox.push({r, TEX_MARK_OTHER, false});
+        InterlockedIncrement64(&s_rewakes);
+    }
 }
 
 static bool evict_cold_tiles_locked() {
@@ -2912,11 +2915,11 @@ static bool evict_cold_tiles_locked() {
     g_sync.cold_evict_ms = now;
     if (evicted_entries)
         LOG_I("d3d12",
-              "cold tile eviction (VRAM %llu of %llu MiB, RAM %llu MiB free, commit %llu/%llu MiB): %u textures let go, %llu MiB freed (pool %llu MiB)",
+              "cold tile eviction (VRAM %llu of %llu MiB, RAM %llu MiB free, commit %llu/%llu MiB): %u textures let go, %llu MiB freed (pool %llu MiB, rewakes %lld)",
               (unsigned long long)(vm.local_usage >> 20), (unsigned long long)(vm.local_budget >> 20),
               (unsigned long long)(avail_phys >> 20), (unsigned long long)(commit_used >> 20),
               (unsigned long long)(commit_limit >> 20), evicted_entries,
-              (unsigned long long)(freed >> 20), (unsigned long long)(pool_used >> 20));
+              (unsigned long long)(freed >> 20), (unsigned long long)(pool_used >> 20), (long long)s_rewakes);
     return evicted_entries != 0;
 }
 
