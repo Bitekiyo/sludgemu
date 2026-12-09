@@ -19,6 +19,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/gpu.h"
 #include "core/vfs.h"
 #include "hle/dstorage/bcpack.h"
 #include "hle/hle.h"
@@ -943,12 +944,15 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
     return hr;
 }
 
-// Streaming pace under host RAM pressure: decompressing at full rate while the title's working
+// Streaming pace under memory pressure: decompressing at full rate while the title's working
 // set pages (and the GPU stalls behind upload faults) is what wedges the device at the streaming
-// peak on 16 GiB hosts. Decoders wait briefly when available RAM is low; the wait is capped so a
-// genuinely exhausted host still makes progress (and the title's own timeouts stay out of it).
+// peak on 16 GiB hosts, and the same wedge arrives from the other side when VRAM fills (whole
+// textures keep arriving while host RAM is still free). Decoders wait briefly while available
+// RAM is under 1 GiB or local VRAM usage passes 84% of budget; the wait is capped so a genuinely
+// exhausted host still makes progress (and the title's own timeouts stay out of it).
 static void dstorage_memory_gate() {
     static volatile LONG64 avail_mib = 8192;
+    static volatile LONG64 vram_permille = 0;
     static volatile LONG64 checked_ms = 0;
     u64 now = GetTickCount64();
     if (now - (u64)checked_ms >= 250) {
@@ -957,15 +961,24 @@ static void dstorage_memory_gate() {
             MEMORYSTATUSEX ms = {sizeof(ms)};
             u64 avail = GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 68719476736ull;
             InterlockedExchange64(&avail_mib, (LONG64)(avail >> 20));
+            GpuVideoMemory vm = {};
+            u64 permille = 0;
+            if (gpu_video_memory(&vm) && vm.local_budget)
+                permille = vm.local_usage * 1000 / vm.local_budget;
+            InterlockedExchange64(&vram_permille, (LONG64)permille);
         }
     }
-    if ((u64)avail_mib >= 1024)
+    if ((u64)avail_mib >= 1024 && 840 > (u64)vram_permille)
         return;
     u64 deadline = now + 2000;
     while (deadline > GetTickCount64()) {
         Sleep(10);
         MEMORYSTATUSEX ms = {sizeof(ms)};
-        if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys >= 1342177280ull)
+        GpuVideoMemory vm = {};
+        u64 permille = 0;
+        if (gpu_video_memory(&vm) && vm.local_budget)
+            permille = vm.local_usage * 1000 / vm.local_budget;
+        if ((!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys >= 1342177280ull) && 800 >= permille)
             return;
     }
 }
