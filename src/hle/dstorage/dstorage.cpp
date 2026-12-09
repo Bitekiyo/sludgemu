@@ -943,6 +943,33 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
     return hr;
 }
 
+// Streaming pace under host RAM pressure: decompressing at full rate while the title's working
+// set pages (and the GPU stalls behind upload faults) is what wedges the device at the streaming
+// peak on 16 GiB hosts. Decoders wait briefly when available RAM is low; the wait is capped so a
+// genuinely exhausted host still makes progress (and the title's own timeouts stay out of it).
+static void dstorage_memory_gate() {
+    static volatile LONG64 avail_mib = 8192;
+    static volatile LONG64 checked_ms = 0;
+    u64 now = GetTickCount64();
+    if (now - (u64)checked_ms >= 250) {
+        LONG64 prev = InterlockedCompareExchange64(&checked_ms, (LONG64)now, (LONG64)checked_ms);
+        if (prev == (LONG64)checked_ms || now - (u64)prev >= 250) {
+            MEMORYSTATUSEX ms = {sizeof(ms)};
+            u64 avail = GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 68719476736ull;
+            InterlockedExchange64(&avail_mib, (LONG64)(avail >> 20));
+        }
+    }
+    if ((u64)avail_mib >= 1024)
+        return;
+    u64 deadline = now + 2000;
+    while (deadline > GetTickCount64()) {
+        Sleep(10);
+        MEMORYSTATUSEX ms = {sizeof(ms)};
+        if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys >= 1342177280ull)
+            return;
+    }
+}
+
 static DWORD WINAPI decoder_thread(void*) {
     Decoder decoder = {libdeflate_alloc_decompressor(), nullptr, 0};
     if (!decoder.inflater)
@@ -953,6 +980,7 @@ static DWORD WINAPI decoder_thread(void*) {
     for (;;) {
         WaitForSingleObject(event, INFINITE);
         for (;;) {
+            dstorage_memory_gate();
             UINT32 count = 0;
             if (FAILED(g_decompression_queue->GetRequests(ARRAY_COUNT(requests), requests, &count)) ||
                 count == 0)
