@@ -383,6 +383,12 @@ static bool key_down(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+static bool gamepad_state_active(const GiGamepadState& s) {
+    return s.buttons != 0 || s.left_trigger != 0.0f || s.right_trigger != 0.0f ||
+           s.left_thumbstick_x != 0.0f || s.left_thumbstick_y != 0.0f ||
+           s.right_thumbstick_x != 0.0f || s.right_thumbstick_y != 0.0f;
+}
+
 static GiGamepadState sample_live_gamepad_state() {
     GiGamepadState s = {};
     HWND main_hwnd = window_main();
@@ -455,13 +461,23 @@ static GiGamepadState sample_live_gamepad_state() {
             }
         }
     }
-    return s;
-}
 
-static bool gamepad_state_active(const GiGamepadState& s) {
-    return s.buttons != 0 || s.left_trigger != 0.0f || s.right_trigger != 0.0f ||
-           s.left_thumbstick_x != 0.0f || s.left_thumbstick_y != 0.0f ||
-           s.right_thumbstick_x != 0.0f || s.right_thumbstick_y != 0.0f;
+    // Titles keep the gamepad they were first given: when no host pad was connected at startup that is
+    // this one, so it follows a host pad connected since while the keyboard is idle.
+    if (g_host_gi && !gamepad_state_active(s)) {
+        void* reading = nullptr;
+        if (SUCCEEDED(g_host_gi->vtbl->GetCurrentReading(g_host_gi, GI_KIND_GAMEPAD, nullptr, &reading)) &&
+            reading) {
+            typedef bool(WINAPI * GetGamepadStateFn)(void*, GiGamepadState*);
+            typedef ULONG(WINAPI * ReleaseFn)(void*);
+            void* const* vtbl = *(void* const* const*)reading;
+            GiGamepadState host = {};
+            if (((GetGamepadStateFn)vtbl[22])(reading, &host))
+                s = host;
+            ((ReleaseFn)vtbl[2])(reading);
+        }
+    }
+    return s;
 }
 
 // --- Virtual IGameInputDevice (22 vtable slots) --------------------------------------------------
