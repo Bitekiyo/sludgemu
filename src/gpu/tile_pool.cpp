@@ -111,7 +111,9 @@ static void reclaim_locked() {
 // allocations the pool does not control. Past the budget the driver pages thrash and the device is
 // removed mid-transition, so heap creation stops at a share of the budget (SLUDGE_TILE_CAP_MB
 // overrides, MiB): allocators degrade to zero-filled tiles (their callers handle that) and retry as
-// title unmaps free heaps. 62% leaves the rest for whole textures, rings and driver residency.
+// title unmaps free heaps. The tile-only ceiling is 62% of the budget; since whole textures grow
+// without bound beside the tiles, creation also stops when tiles + everything else would pass
+// 80% of the budget (measured: deaths at ~110-190 s track total VRAM, not the tile share alone).
 static volatile LONG64 g_tile_cap_bytes = 0;
 
 static u64 tile_cap_bytes() {
@@ -133,7 +135,8 @@ static u64 tile_cap_bytes() {
 }
 
 static bool create_heap_locked(u32 slot) {
-    if ((u64)(g_pool.heap_count + 1) * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE > tile_cap_bytes()) {
+    u64 want = (u64)(g_pool.heap_count + 1) * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+    if (want > tile_cap_bytes()) {
         static volatile long logged = 0;
         if (log_once_flag(&logged))
             LOG_W("gpu",
@@ -141,6 +144,23 @@ static bool create_heap_locked(u32 slot) {
                   "room frees up",
                   (unsigned long long)(tile_cap_bytes() >> 20));
         return false;
+    }
+    if (!getenv("SLUDGE_TILE_CAP_MB")) {
+        GpuVideoMemory vm = {};
+        if (gpu_video_memory(&vm) && vm.local_budget) {
+            u64 reserved_now = (u64)g_pool.heap_count * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+            u64 other = vm.local_usage > reserved_now ? vm.local_usage - reserved_now : 0;
+            if (want + other > vm.local_budget * 80 / 100) {
+                static volatile long logged_total = 0;
+                if (log_once_flag(&logged_total))
+                    LOG_W("gpu",
+                          "texture tile heaps capped by total VRAM usage (%llu MiB tiles + %llu MiB other of "
+                          "%llu MiB budget); textures past it read zero until room frees up",
+                          (unsigned long long)(want >> 20), (unsigned long long)(other >> 20),
+                          (unsigned long long)(vm.local_budget >> 20));
+                return false;
+            }
+        }
     }
     // Video memory counts towards the system's commit too: without room for it, tiles go without.
     if (!mem_commit_available(GPU_TILE_HEAP_TILES * GPU_TILE_SIZE)) {
