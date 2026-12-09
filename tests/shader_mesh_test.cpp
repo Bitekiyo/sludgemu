@@ -522,8 +522,9 @@ void test_shader_mesh() {
         u32 groups;
         u32 base; // user data slot 0
     };
-    const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max};
-    static const ShaderTarget k_any = {16, 64}; // a run-time lane count check (it passes on this device)
+    const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max, false, b.g.native16};
+    const ShaderTarget k_any = {16, 64, false,
+                                b.g.native16}; // a run-time lane count check (it passes on this device)
     const Case cases[] = {
         {"program G", k_grid_program, sizeof(k_grid_program), grid_info(), device_target, 2, 0},
         {"program G, group 1 by the base", k_grid_program, sizeof(k_grid_program), grid_info(), device_target,

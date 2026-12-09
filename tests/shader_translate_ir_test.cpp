@@ -521,10 +521,11 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0);
     CHECK(count(dump, "createHandleFromHeap") == 1);
-    // Loads: the slot's kind dword (the bias), its dwords 1 and 2 (stride, records: the console bounds of
-    // the scalar load) and the access; masks: the bias and the stride.
-    CHECK(count(dump, "rawBufferLoad") == 5);
-    CHECK(count(dump, "and i32") == 2);
+    // Loads: the slot's kind dword (the bias) and the two scalar data loads; unmodified heap descriptors
+    // rely on the desktop raw view's exact hardware bounds instead of extra shadow loads + per-dword selects.
+    CHECK(count(dump, "rawBufferLoad") == 3);
+    CHECK(count(dump, "and i32") == 1);
+    CHECK(count(dump, "select") == 0);
     // Raw read-write views: the root UAV and the heap view; the shadow, a raw read-only one.
     CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 2);
     CHECK(count(dump, "ResourceProperties { i32 11, i32 0 }") == 1);
@@ -534,18 +535,53 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(out.table_reach[1] == 1);
     CHECK(count(dump, "i32 0xF3240") >= 1); // the slot bounded to the null slot (995904)
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 5);
+    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3 && count(dump, "select") == 0);
+
+    // Modifying num_records (dword 2) in registers after loading the descriptor keeps the software bounds
+    // check.
+    static const u32 k_scalar_mod_bounds[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xbe920384,             // s_mov_b32 s18, 4 (clamps records in-register)
+        0xf4280508, 0xfa000000, // s_buffer_load_dwordx4 s[20:23], s[16:19], 0x0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0x7e020214,             // v_mov_b32_e32 v1, s20
+        0x4a020217,             // v_add_nc_u32_e32 v1, s23, v1
+        0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+        0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_scalar_mod_bounds, sizeof(k_scalar_mod_bounds), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "select") >= 1 && count(dump, "icmp") >= 1);
 
     // The bias is read once per descriptor where its uses are dominated: a shadow read and an AND for both
-    // reads, no branch but the program's.
+    // reads, no branch but the program's. v2 = lane << 2 ([0..124]) and +4 ([4..128]) are provably below
+    // 0x80000000, so UMin range subsumption drops both redundant offset clamps; unbounded offsets keep them.
     CHECK(translate_with(ir, k_bias_dominated, sizeof(k_bias_dominated), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "rawBufferLoad") == 3 && count(dump, "and i32") == 1);
-    CHECK(count(dump, "i32 0x80000000)") == 2); // each offset clamped before the bias is added
+    CHECK(count(dump, "i32 0x80000000)") == 0);
     CHECK(count(dump, "br i1") == 1);
-    // Indexed: the stride, the bias, the record count and OOB_SELECT (for the console's bounds), four shadow
-    // reads for both accesses; out of range is a select, not a branch.
+    static const u32 k_bias_unbounded[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x7e040203,             // v_mov_b32_e32 v2, s3 (unbounded offset)
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe0301000, 0x80040102, // buffer_load_dword v1, v2, s[16:19], 0 offen
+        0xbf8c3f70,             // s_waitcnt vmcnt(0)
+        0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_bias_unbounded, sizeof(k_bias_unbounded), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "i32 0x80000000)") == 1);
+    // Indexed: the stride, the bias, and the record count (unmodified heap descriptor has OOB_SELECT == 0,
+    // skipping the dword-3 shadow load), three shadow reads for both accesses; out of range is a select, not
+    // a branch.
     CHECK(translate_with(ir, k_bias_indexed, sizeof(k_bias_indexed), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "rawBufferLoad") == 6 && count(dump, "br i1") == 0);
+    CHECK(count(dump, "rawBufferLoad") == 5 && count(dump, "br i1") == 0);
 
     // A root read of four dwords: one load with all four components, no guard under the full EXEC.
     CHECK(translate_with(ir, k_root_load, sizeof(k_root_load), wave32, false, &desc, &out, &dump));
@@ -580,9 +616,8 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
                          &dump));
     CHECK(count(dump, "switch i32") == 1 && count(dump, "br i1") == 0);
     CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
-    // (Halves round to nearest even, as the console's do, in integer operations on the floats' bits: no
-    // legacyF32ToF16.)
-    CHECK(count(dump, "bitcast float") == 4 && count(dump, "legacyF32ToF16") == 0);
+    // 16-bit texture loads pack float channels via hardware legacyF32ToF16 (matching the HLSL front end).
+    CHECK(count(dump, "legacyF32ToF16") == 4 && count(dump, "0xC8000FFF") == 0);
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
     // The HLSL front end makes the same choice.
     CHECK(shader_translate(k_image_store_types, sizeof(k_image_store_types), wave32, {32, 32}, &hlsl));
@@ -1242,6 +1277,86 @@ static const u32 k_export_32_r[] = {
     END,
 };
 
+static void test_lane_analysis(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    ShaderInfo w32 = wave64_info();
+    w32.threads[0] = 32;
+    w32.wave_size = 32;
+
+    // 1. s_wqm_b32 exec_lo, exec_lo on a whole-wave compute shader preserves ALL_VERSION (no EXEC select).
+    static const u32 k_wqm_all[] = {
+        0xbefe097e, // s_wqm_b32 exec_lo, exec_lo
+        0x4a080081, // v_add_nc_u32 v4, 1, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_wqm_all, sizeof(k_wqm_all), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "select") == nullptr);
+
+    // 2. 32-bit full-overwrite ops with "mix"/"16" in name (v_fma_mix_f32, v_cvt_f32_f16) are WRITE_REPLACE:
+    // the pre-branch value (0x12345) dies completely instead of staying live through a WRITE_KEEP read.
+    static const u32 k_mix_cvt[] = {
+        0x7e0802ff, 0x00012345, // v_mov_b32 v4, 0x12345
+        0xbe8a037e,             // s_mov_b32 s10, exec_lo
+        0x7da80090,             // v_cmpx_gt_u32 16, v0
+        0xcc200004, 0x02020100, // v_fma_mix_f32 v4, v0, v0, 0
+        0x7e081704,             // v_cvt_f32_f16 v4, v4
+        STORE_V4,
+        0xbefe030a, // s_mov_b32 exec_lo, s10
+        END,
+    };
+    CHECK(translate_with(ir, k_mix_cvt, sizeof(k_mix_cvt), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "0x12345") == nullptr && strstr(dump->data, "74565") == nullptr);
+    CHECK(strstr(dump->data, "select") == nullptr);
+
+    // 3. Nested scalar loop inside an EXEC-narrowing outer loop: RPO + natural-loop reset keeps the outer
+    // loop's JOIN version intact across the inner loop so s_mov exec_lo, s12 restores JOIN cleanly and v4's
+    // pre-loop value (0x12345) dies (no loop-carried PHI / EXEC select on v4).
+    static const u32 k_nested_loop[] = {
+        0x7e0802ff, 0x00012345, // v_mov_b32 v4, 0x12345
+        0xbe8203c1,             // s_mov_b32 s2, -1
+        0xbe830380,             // s_mov_b32 s3, 0
+        0x34040082,             // v_lshlrev_b32 v2, 2, v0
+        0xbe8a037e,             // s_mov_b32 s10, exec_lo
+        0xbe8b037e,             // s_mov_b32 s11, exec_lo
+        0xbe8e0380,             // s_mov_b32 s14, 0
+        0xbf820001,             // s_branch +1 (loop header)
+        0x877e0b01,             // s_and_b32 exec_lo, s1, s11 (backedge)
+        0x4a080081,             // v_add_nc_u32 v4, 1, v0
+        0xbe8c037e,             // s_mov_b32 s12, exec_lo
+        0x7da80090,             // v_cmpx_gt_u32 16, v0
+        0xbf880004,             // s_cbranch_execz +4 (skip inner loop)
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0x810d810d,             // s_add_i32 s13, s13, 1
+        0xbf0a840d,             // s_cmp_lt_u32 s13, 4
+        0xbf85fffd,             // s_cbranch_scc1 -3
+        0xbefe030c,             // s_mov_b32 exec_lo, s12
+        STORE_V4,
+        0x810e810e, // s_add_i32 s14, s14, 1
+        0x7d8c000e, // v_cmp_ge_u32 vcc_lo, s14, v0
+        0xbe813c6a, // s_and_saveexec_b32 s1, vcc_lo
+        0x8a0b7e0b, // s_andn2_b32 s11, s11, exec_lo
+        0xbf85ffef, // s_cbranch_scc1 -17 (to backedge)
+        0xbefe030a, // s_mov_b32 exec_lo, s10
+        END,
+    };
+    CHECK(translate_with(ir, k_nested_loop, sizeof(k_nested_loop), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "0x12345") == nullptr && strstr(dump->data, "74565") == nullptr);
+
+    // 4. Deep (>16) chained v_cmpx narrowings must not evict the outer saved EXEC version (CHAIN_MAX >= 64).
+    u32 deep[32];
+    u32 n = 0;
+    deep[n++] = 0xbe8a037e; // s_mov_b32 s10, exec_lo
+    for (u32 k = 0; k < 20; k++)
+        deep[n++] = 0x7dac0080u + k; // v_cmpx_ne_u32 k, v0
+    deep[n++] = 0xbefe030a;          // s_mov_b32 exec_lo, s10
+    deep[n++] = 0x4a080081;          // v_add_nc_u32 v4, 1, v0
+    deep[n++] = 0xe0701000;          // buffer_store_dword v4, v2, s[0:3], 0 offen
+    deep[n++] = 0x80000402;
+    deep[n++] = END;
+    CHECK(translate_with(ir, deep, n * sizeof(u32), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "select") == nullptr);
+}
+
 static void test_integer_targets(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
     ShaderInfo pixel = {};
     pixel.stage = SHADER_PIXEL;
@@ -1309,6 +1424,7 @@ void test_shader_translate_ir() {
     test_loop_caps(ir, &desc, &out, &dump);
     test_pack_f16(ir, &desc, &out, &dump);
     test_native_wave64(ir, &desc, &out, &dump);
+    test_lane_analysis(ir, &desc, &out, &dump);
     const u32 relative[] = {0x7e088705, STORE_V4, END}; // v_movrels_b32 v4, v5
     CHECK(!translate(ir, relative, sizeof(relative), true, &desc, &out, &dump));
     CHECK(strstr(out.error, "VGPR allocation is unknown or unsupported") != nullptr);
@@ -1321,6 +1437,107 @@ void test_shader_translate_ir() {
     CHECK(strstr(dump.data, "fmul") != nullptr);
     CHECK(translate_with(ir, k_mul_zero, sizeof(k_mul_zero), wave64_info(), true, &desc, &out, &dump, true));
     CHECK(strstr(dump.data, "fmul") != nullptr);
+
+    // Bit-exact float ALU simplifications, tested in wave32 (single wave, no 2x32 split):
+    ShaderInfo w32 = wave64_info();
+    w32.wave_size = 32;
+    w32.threads[0] = 32;
+    // 1. v_mul_legacy_f32 v4, v0, v0 (square): bit-exact fmul with zero select/fcmp.
+    static const u32 k_mul_legacy_sq[] = {
+        0x0e080100, // v_mul_legacy_f32_e32 v4, v0, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_sq, sizeof(k_mul_legacy_sq), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "select") == 0 && count(dump, "fcmp") == 0);
+
+    // 2. v_mul_legacy_f32 v4, 2.0, v0 (unknown v0 may be -0.0): keeps single fcmp + select, drops redundant
+    // or.
+    static const u32 k_mul_legacy_const[] = {
+        0x0e0800f4, // v_mul_legacy_f32_e32 v4, 2.0, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_const, sizeof(k_mul_legacy_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 1 && count(dump, "select") == 1);
+
+    // 3. v_mad_legacy_f32 v4, v0, 2.0, 1.0: c=1.0 is never -0.0, so fadd(fmul(v0, 2.0), 1.0) is bit-exact!
+    static const u32 k_mad_legacy_const[] = {
+        0xd5400004,
+        0x03c9e900, // v_mad_legacy_f32 v4, v0(0x100), 2.0(0xf4), 1.0(0xf2)
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mad_legacy_const, sizeof(k_mad_legacy_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fadd") == 1 && count(dump, "select") == 0 &&
+          count(dump, "fcmp") == 0);
+
+    // 4. v_min_f32 v4, 1.0, v0: non-zero constant skips the 6-op -0/+0 sign guard.
+    static const u32 k_min_const[] = {
+        0x1e0800f2, // v_min_f32_e32 v4, 1.0, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_min_const, sizeof(k_min_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "select") == 0);
+
+    // 5. v_med3_f32 v4, v0, 0.0, 1.0: collapses to FMin(1.0, FMax(v0, 0.0)) with zero is_nan/select.
+    static const u32 k_med3_clamp[] = {
+        0xd5570004,
+        0x03c90100, // v_med3_f32 v4, v0(0x100), 0(0x80), 1.0(0xf2)
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_med3_clamp, sizeof(k_med3_clamp), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "select") == 0 && count(dump, "icmp") == 0);
+
+    // 6. v_mul_legacy_f32 v4, v0, v1 (two unknown VGPRs): keeps two independent zero compares + or i1.
+    ShaderInfo w32_2 = w32;
+    w32_2.threads[0] = 16;
+    w32_2.threads[1] = 2;
+    w32_2.thread_id_count = 2;
+    static const u32 k_mul_legacy_two[] = {
+        0x0e080300, // v_mul_legacy_f32_e32 v4, v0, v1
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_two, sizeof(k_mul_legacy_two), w32_2, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 2 && count(dump, "select") == 1 &&
+          count(dump, "or i1") == 1);
+
+    // 7. uitofp(v0) * 0.5 retains NEVER_INF | NONNEG, so multiplying by uitofp(v1) collapses to plain fmul.
+    static const u32 k_mul_legacy_scaled_u32[] = {
+        0x7e040d00, // v_cvt_f32_u32_e32 v2, v0
+        0x7e060d01, // v_cvt_f32_u32_e32 v3, v1
+        0x0e0404f0, // v_mul_legacy_f32_e32 v2, 0.5, v2
+        0x0e080702, // v_mul_legacy_f32_e32 v4, v2, v3
+        STORE_V4,   END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_scaled_u32, sizeof(k_mul_legacy_scaled_u32), w32_2, true, &desc,
+                         &out, &dump));
+    CHECK(count(dump, "fmul") == 2 && count(dump, "fcmp") == 0 && count(dump, "select") == 0);
+
+    // 8. Native SM 6.2 FP16 ALU emits native half ops without widening to f32 or software RNE rounding;
+    // without native_16bit, it falls back to f32 + software RNE.
+    {
+        static const u32 k_add_f16[] = {
+            0x64080300, // v_add_f16_e32 v4, v0, v1
+            STORE_V4,
+            END,
+        };
+        IrTranslateOptions opts = {};
+        char err[256];
+        for (int n = 0; n < 2; n++) {
+            bool native16 = n == 0;
+            ShaderTarget target = {32, 32, false, native16};
+            CHECK(shader_translate_ir(k_add_f16, sizeof(k_add_f16), w32, target, ir, &desc, &out, &opts));
+            CHECK(ir_verify(ir, err, sizeof(err)));
+            dump.clear();
+            ir_dump(ir, &dump);
+            CHECK(count(dump, native16 ? "fadd half" : "fadd float") == 1 &&
+                  count(dump, "0xC8000FFF") == (native16 ? 0 : 1));
+        }
+    }
 
     // Graphics programs have no exact lanes: s_flbit_i32_b32 of a mask finds the wave's last lane whose
     // mask is set (the HLSL's wave_last, a ballot), not the first set bit of the lane's broadcast mask.

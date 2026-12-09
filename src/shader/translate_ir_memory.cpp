@@ -493,12 +493,40 @@ bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next
     return true;
 }
 
+struct LazyVgprSnapshot {
+    u32 count;
+    u16 list[256];
+    TiLazyVgpr entries[256];
+};
+
+static void save_lazy_state(const IrTranslator& x, LazyVgprSnapshot& snap) {
+    snap.count = x.lazy_count;
+    for (u32 i = 0; i < snap.count; i++) {
+        u16 entry = x.lazy_list[i];
+        snap.list[i] = entry;
+        snap.entries[i] = x.lazy_vgpr[entry >> 1][entry & 1];
+    }
+}
+
+static void restore_lazy_state(IrTranslator& x, const LazyVgprSnapshot& snap) {
+    for (u32 i = 0; i < x.lazy_count; i++) {
+        u16 entry = x.lazy_list[i];
+        x.lazy_vgpr[entry >> 1][entry & 1].active = false;
+        x.lazy_vgpr[entry >> 1][entry & 1].in_list = false;
+    }
+    x.lazy_count = snap.count;
+    for (u32 i = 0; i < snap.count; i++) {
+        u16 entry = snap.list[i];
+        x.lazy_list[i] = entry;
+        x.lazy_vgpr[entry >> 1][entry & 1] = snap.entries[i];
+    }
+}
+
 bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     Translator& t = x.t;
     u32 reg, dwords;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
-    ti_flush_lazy_vgprs(x);
     x.region_tags = t.tags; // for subsequent arms
     u32 end = run_end(t, first, block_end, reg, continues_view_run, x.region_tags);
     bool elements = false;
@@ -509,6 +537,104 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
                 (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
         }
     }
+
+    // Pure read-only view regions never alter EXEC or open guards: preserve lazy EXEC-masked VGPRs across
+    // arms so address computations avoid pre-branch selects and loaded results join as raw values before
+    // staying lazy under the same EXEC.
+    bool preserve_lazy = (x.guard_join == IR_NO_BLOCK && t.lanes == 1);
+    IrVal exec_val = IR_NONE;
+    IrVal exec_cond = IR_NONE;
+    u8 written_regs[64];
+    IrVal pre_old[64];
+    u32 written_count = 0;
+    if (preserve_lazy) {
+        exec_val = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(t));
+        u64 c;
+        if (ir_const_value(x.m, exec_val, &c))
+            preserve_lazy = false;
+    }
+    if (preserve_lazy) {
+        u8 seen[256] = {};
+        for (u32 i = first; i < end && preserve_lazy; i++) {
+            if (t.lane_write[i] != 0) {
+                preserve_lazy = false;
+                break;
+            }
+            const RdnaInst& in = t.program.insts[i];
+            if (in.dst[0].kind == OPND_VGPR) {
+                u32 cnt = in.dst[0].count ? in.dst[0].count : 4u;
+                for (u32 k = 0; k < cnt; k++) {
+                    u8 r = (u8)((in.dst[0].reg + k) & 255);
+                    if (!seen[r]) {
+                        if (written_count == ARRAY_COUNT(written_regs)) {
+                            preserve_lazy = false;
+                            break;
+                        }
+                        seen[r] = 1;
+                        written_regs[written_count++] = r;
+                    }
+                }
+            }
+        }
+    }
+
+    LazyVgprSnapshot snap;
+    if (!preserve_lazy) {
+        ti_flush_lazy_vgprs(x);
+    } else {
+        // Defensive: flush any stale lazy VGPR written under a different EXEC before snapshotting.
+        for (u32 i = 0; i < x.lazy_count; i++) {
+            u16 entry = x.lazy_list[i];
+            u32 r = entry >> 1, h = entry & 1;
+            if (x.lazy_vgpr[r][h].active && x.lazy_vgpr[r][h].exec_val != exec_val)
+                ti_flush_lazy_vgpr(x, r, h);
+        }
+        exec_cond = x.ne(exec_val, x.k(0));
+        save_lazy_state(x, snap);
+        for (u32 w = 0; w < written_count; w++) {
+            u8 r = written_regs[w];
+            const TiLazyVgpr& l = x.lazy_vgpr[r][0];
+            pre_old[w] = l.active ? l.old_val : ir_var_read(x.m, x.vgpr_var[r][0]);
+        }
+    }
+
+    auto commit_arm = [&]() {
+        if (!preserve_lazy) {
+            ti_flush_lazy_vgprs(x);
+            return;
+        }
+        for (u32 w = 0; w < written_count; w++) {
+            u8 r = written_regs[w];
+            const TiLazyVgpr& l = x.lazy_vgpr[r][0];
+            if (l.active)
+                ir_var_write(x.m, x.vgpr_var[r][0], l.new_val);
+        }
+    };
+    auto finish_join = [&]() {
+        if (!preserve_lazy)
+            return;
+        restore_lazy_state(x, snap);
+        for (u32 w = 0; w < written_count; w++) {
+            u8 r = written_regs[w];
+            IrVal joined = ir_var_read(x.m, x.vgpr_var[r][0]);
+            ir_var_write(x.m, x.vgpr_var[r][0], pre_old[w]);
+            TiLazyVgpr& l = x.lazy_vgpr[r][0];
+            if (joined == pre_old[w]) {
+                l.active = false;
+            } else {
+                l.old_val = pre_old[w];
+                l.exec_val = exec_val;
+                l.exec_cond = exec_cond;
+                l.new_val = joined;
+                l.active = true;
+                if (!l.in_list) {
+                    l.in_list = true;
+                    x.lazy_list[x.lazy_count++] = (u16)(r << 1);
+                }
+            }
+        }
+    };
+
     IrVal is_uav = region_kind_is_uav(x, reg, t.program.block_of[first]);
     if (elements) {
         // Combine view kind (UAV vs SRV) and element type (float vs integer) into one flat 4-way switch:
@@ -529,17 +655,20 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
         for (u32 a = 0; a < 4 && !t.failed; a++) {
             t.tags = x.region_tags;
             ir_set_block(x.m, arms[a]);
+            if (preserve_lazy && a > 0)
+                restore_lazy_state(x, snap);
             x.view_read_write = (a & 2) != 0;
             x.element_integer = (a & 1) != 0;
             for (u32 i = first; i < end && !t.failed; i++)
                 ti_emit_one(x, i);
-            ti_flush_lazy_vgprs(x);
+            commit_arm();
             ir_br(x.m, join);
         }
         x.element_forced = false;
         x.view_forced = false;
         ir_seal(x.m, join);
         ir_set_block(x.m, join);
+        finish_join();
         *next = end;
         return true;
     }
@@ -551,15 +680,18 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             t.tags = x.region_tags;
             ir_set_block(x.m, read_only);
         }
+        if (preserve_lazy && pass > 0)
+            restore_lazy_state(x, snap);
         x.view_read_write = pass == 0;
         for (u32 i = first; i < end && !t.failed; i++)
             ti_emit_one(x, i);
-        ti_flush_lazy_vgprs(x);
+        commit_arm();
         ir_br(x.m, join);
     }
     x.view_forced = false;
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
+    finish_join();
     *next = end;
     return true;
 }
@@ -1021,13 +1153,19 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
         }
         // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
         // All loads (and the shadow read) before any write: the destination may be the descriptor.
-        // Scalar loads ignore the offset's two low bits, and dwords at or past the descriptor's size (its
-        // records, times its stride if it has one) read 0, as on console. The desktop view alone doesn't
-        // bound them: titles read past small views (a 16-byte constant buffer read far past its end must give
-        // 0), and a view of memory the title registered larger reads its bytes instead.
+        // Scalar loads ignore the offset's two low bits, and dwords at or past the descriptor's size read 0.
+        // When dwords 0-2 come unmodified from the heap (every normal CBV/raw/structured view), the desktop
+        // raw view created by raw_view_range() already ends at ALIGN_UP(size, 4) — identical to `o + 4*i <
+        // size` for dword-aligned `o` — and view_offset() clamps negative/huge offsets past the view's end.
+        // Only when the program modified stride or records (dwords 1-2) in registers do we still need the
+        // explicit per-dword software bounds check.
+        bool bounds_unmodified = descriptor_origin(t, base, 4, HEAP_RESOURCES, 1u << 3) == ORIGIN_HEAP;
         IrVal o = x.band(x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)), x.k(~3u));
-        RuntimeDescriptor d = runtime_descriptor(x, base);
-        IrVal size = x.mul(d.records, x.umax(d.stride, x.k(1)));
+        IrVal size = IR_NONE;
+        if (!bounds_unmodified) {
+            RuntimeDescriptor d = runtime_descriptor(x, base);
+            size = x.mul(d.records, x.umax(d.stride, x.k(1)));
+        }
         IrVal a = view_offset(x, base, o);
         IrVal handle = heap_view(x, base, raw_shape(true));
         IrVal ret[4];
@@ -1035,9 +1173,11 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             ret[i / 4] =
                 ti_raw_load(x, handle, x.add(a, x.k(4 * i)), dword_mask(dwords - i < 4 ? dwords - i : 4));
         IrVal values[16];
-        for (u32 i = 0; i < dwords; i++)
-            values[i] = x.sel(x.icmp(IR_ICMP_ULT, x.add(o, x.k(4 * i)), size),
-                              ir_extract(x.m, ret[i / 4], i % 4), x.k(0));
+        for (u32 i = 0; i < dwords; i++) {
+            IrVal v = ir_extract(x.m, ret[i / 4], i % 4);
+            values[i] =
+                bounds_unmodified ? v : x.sel(x.icmp(IR_ICMP_ULT, x.add(o, x.k(4 * i)), size), v, x.k(0));
+        }
         for (u32 i = 0; i < dwords; i++)
             ti_write_sgpr(x, in.dst[0], i, values[i]);
         return true;
@@ -1157,7 +1297,7 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
                 if (bits == 32)
                     enc = x.as_u(in_c[i]);
                 else if (bits == 16)
-                    enc = ti_f16_bits(x, in_c[i], false);
+                    enc = x.f32tof16(in_c[i]);
                 else
                     enc = x.band(x.lshri(x.f32tof16(x.fmax(in_c[i], x.kf(0.0f))), 15u - bits), x.k(max_u));
                 break;
@@ -1250,7 +1390,7 @@ static void write_mtbuf_load(IrTranslator& x, const RdnaInst& in, const MtbufFmt
             break;
         }
         if (flt != IR_NONE)
-            out_c[i] = d16 ? ti_f16_bits(x, flt, false) : x.as_u(flt);
+            out_c[i] = d16 ? x.f32tof16(flt) : x.as_u(flt);
     }
     if (d16) {
         for (u32 i = 0; i < comps; i += 2) {
@@ -1304,7 +1444,7 @@ static void emit_typed_heap_access(IrTranslator& x, const RdnaInst& in, bool rea
         if (integer)
             v[i] = d16 ? x.band(e, x.k(0xFFFFu)) : e;
         else
-            v[i] = d16 ? ti_f16_bits(x, e, false) : x.as_u(e);
+            v[i] = d16 ? x.f32tof16(e) : x.as_u(e);
     }
     if (d16) {
         for (u32 i = 0; i < comps; i += 2)
@@ -1483,9 +1623,9 @@ static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
 // records. The record's first byte decides (formatted accesses may be narrower than a dword); the desktop
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
-static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal stride, IrVal offset) {
+static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal stride, IrVal offset,
+                            bool oob_zero) {
     IrVal records = ti_sgpr_data(x, rsrc + 2);
-    IrVal oob = x.band(x.lshri(ti_sgpr_data(x, rsrc + 3), 28), x.k(3));
     // index * stride + offset must not wrap past 32 bits. The stride has 14 bits, so the product's high
     // half is zero exactly when (index_hi * stride + (index_lo * stride >> 16)) fits in 16 bits; the add
     // wraps exactly when the sum ends below the offset. 32-bit math only: NVIDIA's compiler refuses some
@@ -1494,13 +1634,27 @@ static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal stride
     IrVal high = x.add(x.mul(x.lshri(index, 16), stride), x.lshri(low, 16));
     IrVal b = x.add(x.mul(index, stride), offset);
     IrVal fits = x.land(x.eq(x.lshri(high, 16), x.k(0)), x.icmp(IR_ICMP_UGE, b, offset));
-    IrVal bytes_ok = x.icmp(IR_ICMP_ULT, b, records);
-    IrVal index_ok = x.icmp(IR_ICMP_ULT, index, records);
-    IrVal structured = x.land(index_ok, x.icmp(IR_ICMP_ULT, offset, stride));
-    IrVal by_mode = x.sel(
-        x.eq(oob, x.k(3)), bytes_ok,
-        x.sel(x.eq(oob, x.k(2)), x.ne(records, x.k(0)), x.sel(x.eq(oob, x.k(1)), index_ok, structured)));
-    IrVal ok = x.land(fits, x.sel(x.eq(stride, x.k(0)), bytes_ok, by_mode));
+    IrVal stride_zero = x.eq(stride, x.k(0));
+    IrVal lhs, off_ok;
+    if (oob_zero) {
+        // Heap descriptors written by shadow_buffer_descriptor() / NATIVE_CBV_FORMAT_BITS always have
+        // OOB_SELECT == 0 (dword 3 == 0x0002403C): skip the dword-3 shadow load and 4-mode decode.
+        lhs = x.sel(stride_zero, b, index);
+        off_ok = x.lor(stride_zero, x.icmp(IR_ICMP_ULT, offset, stride));
+    } else {
+        // Collapse all 4 OOB_SELECT modes + stride==0 into one `lhs < records_eff` compare so scalar mode
+        // bits never build nested `select i1` chains that lower to VGPR 0/-1 masks and cross-pipe waits:
+        //   stride==0 || oob==3: b < records
+        //   stride!=0 && oob==2: 0 < records   (records != 0)
+        //   stride!=0 && oob==1: index < records
+        //   stride!=0 && oob==0: index < records && offset < stride
+        IrVal oob = x.band(x.lshri(ti_sgpr_data(x, rsrc + 3), 28), x.k(3));
+        IrVal use_bytes = x.lor(stride_zero, x.eq(oob, x.k(3)));
+        lhs = x.sel(use_bytes, b, x.sel(x.eq(oob, x.k(2)), x.k(0), index));
+        off_ok = x.lor(x.lor(stride_zero, x.ne(oob, x.k(0))), x.icmp(IR_ICMP_ULT, offset, stride));
+    }
+    IrVal records_eff = x.sel(off_ok, records, x.k(0));
+    IrVal ok = x.land(fits, x.icmp(IR_ICMP_ULT, lhs, records_eff));
     return x.sel(ok, b, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT));
 }
 
@@ -1632,9 +1786,10 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal stride =
                 in.mem.idxen ? x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu)) : x.k(0);
             IrVal b;
-            if (in.mem.idxen && buffer_bounds_readable(t, rsrc))
-                b = indexed_offset(x, rsrc, index, stride, offset);
-            else
+            if (in.mem.idxen && buffer_bounds_readable(t, rsrc)) {
+                bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
+                b = indexed_offset(x, rsrc, index, stride, offset, oob_zero);
+            } else
                 b = x.add(x.mul(index, stride), offset);
             address = view_offset(x, rsrc, b);
         }
@@ -2196,7 +2351,7 @@ static void emit_texel_access(IrTranslator& x, const RdnaInst& in, IrVal tex, co
     for (u32 i = 0; i < n; i += 2) {
         IrVal half[2];
         for (u32 j = 0; j < 2 && i + j < n; j++)
-            half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : ti_f16_bits(x, results[i + j], false);
+            half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : x.f32tof16(results[i + j]);
         ti_write_vgpr(x, in, dst + i / 2, i + 1 < n ? x.bor(half[0], x.shli(half[1], 16)) : half[0]);
     }
 }
@@ -2296,7 +2451,7 @@ static bool emit_image_pass(IrTranslator& x, const RdnaInst& in, const ImageAcce
         for (u32 i = 0; i < n; i += 2) {
             IrVal half[2];
             for (u32 j = 0; j < 2 && i + j < n; j++)
-                half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : ti_f16_bits(x, results[i + j], false);
+                half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : x.f32tof16(results[i + j]);
             ti_write_vgpr(x, in, dst + i / 2, i + 1 < n ? x.bor(half[0], x.shli(half[1], 16)) : half[0]);
         }
     }
