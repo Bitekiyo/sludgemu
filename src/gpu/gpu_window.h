@@ -58,6 +58,12 @@ bool gpu_window_overlaps(u64 address, u64 size);
 // gpu_window.cpp).
 void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced);
 void gpu_window_replaced_stats(u32* count, u64* lazy_bytes, u64* nonlazy_bytes);
+// Recording-segment lifetime, for replaced private windows: a desktop segment begun before a
+// window was replaced may still reference its addresses. begun() stamps a segment when its
+// recording starts; submitted() marks it handed to a queue. Replaced windows retire only once
+// every segment begun before their replacement has been submitted (and their fence point passed).
+u64 gpu_window_segment_begun();
+void gpu_window_segment_submitted(u64 seq);
 
 // Changes whenever title mappings under translated addresses change (never 0): views made of
 // addresses translated before a change may show memory the title no longer maps there.

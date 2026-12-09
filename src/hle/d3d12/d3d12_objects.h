@@ -325,6 +325,7 @@ struct ListSegment {
     DeferredDispatch* deferred; // LIST_SYNC_DEFERRED: the dispatch (referenced)
     // Closed successfully: executing a list whose Close failed removes the device.
     bool closed;
+    u64 seq; // recording sequence (gpu_window_segment_begun): replaced-window lifetime tracking
 };
 
 enum ClProfBucket : u32 {

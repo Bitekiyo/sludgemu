@@ -27,6 +27,7 @@
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_window.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_fixups.h"
@@ -699,6 +700,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.fence = nullptr;
     seg.deferred = nullptr;
     seg.closed = false;
+    seg.seq = gpu_window_segment_begun();
     self->desktop = seg.list;
     self->segment_count = index + 1;
     return S_OK;

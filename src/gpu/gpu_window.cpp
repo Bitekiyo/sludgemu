@@ -26,7 +26,8 @@ struct PrivateWindow {
     u64 base;
     u64 end;
     ID3D12Resource* buffer;
-    u64 replaced_at_ms; // when a larger window replaced this one (retire age gate below)
+    u64 begun_at;          // segments begun when this window was replaced
+    GpuRetirePoint point;  // submissions at replacement (gpu_retire safety)
 };
 
 struct WindowList {
@@ -149,17 +150,73 @@ static const Window* find_window(u64 address) {
         return &g_windows.list.entries[at - 1];
     return nullptr;
 }
+// Recording segments and replaced windows: a segment begun before a window was replaced may
+// have baked the old buffer's addresses into its desktop list, so replacements retire only once
+// every such segment has been submitted (plus the fence point). Segments carry sequence numbers
+// from 1; the bitmap tracks outstanding ones and is published only after its bit is set, so the
+// watermark scan never mistakes an unpublished segment for a submitted one.
+#define SEGMENT_BITS 65536u
+static volatile LONG64 g_seg_begun = 0;
+static volatile LONG64 g_seg_published = 0;
+static volatile LONG64 g_seg_min_outstanding = 0; // smallest begun-not-submitted seq, 0: none
+static volatile LONG64 g_seg_bits[SEGMENT_BITS / 64];
+
+static u64 segment_bit(u64 seq) {
+    u64 bit = 1;
+    for (u32 b = 0; b != (seq & 63); b++)
+        bit *= 2;
+    return bit;
+}
+
+static bool segment_outstanding(u64 seq) {
+    return (g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)] >> (seq & 63)) & 1;
+}
+
+u64 gpu_window_segment_begun() {
+    u64 seq = (u64)InterlockedIncrement64(&g_seg_begun);
+    InterlockedOr64(&g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)], (LONG64)segment_bit(seq));
+    InterlockedIncrement64(&g_seg_published);
+    LONG64 cur = g_seg_min_outstanding;
+    while (cur == 0 || cur > (LONG64)seq) {
+        if (InterlockedCompareExchange64(&g_seg_min_outstanding, (LONG64)seq, cur) == cur)
+            break;
+        cur = g_seg_min_outstanding;
+    }
+    return seq;
+}
+
+void gpu_window_segment_submitted(u64 seq) {
+    if (!seq)
+        return;
+    InterlockedAnd64(&g_seg_bits[(seq >> 6) & (SEGMENT_BITS / 64 - 1)],
+                     (LONG64)~segment_bit(seq));
+    for (;;) {
+        LONG64 cur = g_seg_min_outstanding;
+        if (cur == 0 || (u64)cur != seq)
+            return;
+        u64 published = (u64)g_seg_published;
+        u64 nxt = (u64)cur + 1;
+        while (published >= nxt && !segment_outstanding(nxt))
+            nxt++;
+        LONG64 want = published >= nxt ? (LONG64)nxt : 0;
+        if (InterlockedCompareExchange64(&g_seg_min_outstanding, want, cur) == cur)
+            return;
+    }
+}
+
+static bool segments_before_submitted(u64 begun_at) {
+    LONG64 min_out = g_seg_min_outstanding;
+    return min_out == 0 || (u64)min_out > begun_at;
+}
 
 // Replaced windows pin their pages until the mapping changes, and sequential growth of one
-// window leaves a quadratic trail of them (every earlier size). Keep only a bounded tail: older
-// ones retire through the same fence-deferred release mapping changes already use. The fence
-// point covers what was submitted, but a recorded-not-yet-submitted list may still reference the
-// old buffer's addresses (descriptors re-resolve at show time, lists bake theirs at record time),
-// so retirements also wait until the window is 5 s old — lists submit promptly in practice; past
-// 1 GiB retained the cap wins anyway, since pinning gigabytes is worse.
+// window leaves a quadratic trail of them (every earlier size). Keep only a bounded tail: the
+// oldest retire through the same fence-deferred release mapping changes already use, but only
+// once every recording segment begun before their replacement has been submitted (segments bake
+// window addresses at record time; descriptors re-resolve at show time). Past 1 GiB retained the
+// cap wins anyway, since pinning gigabytes is worse than the residual risk.
 #define REPLACED_WINDOWS_MAX_BYTES MiB(256)
 #define REPLACED_WINDOWS_HARD_BYTES MiB(1024)
-#define REPLACED_WINDOW_MIN_AGE_MS 5000
 static void keep_replaced(const Window& w) {
     if (g_windows.replaced_count == g_windows.replaced_capacity) {
         u32 capacity = g_windows.replaced_capacity ? g_windows.replaced_capacity * 2 : 16;
@@ -169,14 +226,19 @@ static void keep_replaced(const Window& w) {
         g_windows.replaced = grown;
         g_windows.replaced_capacity = capacity;
     }
-    u64 now = GetTickCount64();
-    g_windows.replaced[g_windows.replaced_count++] = {w.base, w.end, w.buffer, now};
+    PrivateWindow entry;
+    entry.base = w.base;
+    entry.end = w.end;
+    entry.buffer = w.buffer;
+    entry.begun_at = (u64)g_seg_begun;
+    gpu_retire_point(&entry.point);
+    g_windows.replaced[g_windows.replaced_count++] = entry;
     g_windows.replaced_bytes += w.end - w.base;
     while (g_windows.replaced_bytes > REPLACED_WINDOWS_MAX_BYTES && g_windows.replaced_count > 1) {
         PrivateWindow& oldest = g_windows.replaced[0];
-        bool old_enough = now - oldest.replaced_at_ms >= REPLACED_WINDOW_MIN_AGE_MS;
-        if (!old_enough &&
-            REPLACED_WINDOWS_HARD_BYTES >= g_windows.replaced_bytes)
+        bool safe = segments_before_submitted(oldest.begun_at) &&
+                    gpu_retire_point_reached(oldest.point);
+        if (!safe && REPLACED_WINDOWS_HARD_BYTES >= g_windows.replaced_bytes)
             break;
         g_windows.replaced_bytes -= oldest.end - oldest.base;
         gpu_retire(oldest.buffer);

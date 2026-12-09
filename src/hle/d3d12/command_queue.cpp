@@ -18,6 +18,7 @@
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_window.h"
 #include "gpu/page_tables.h"
 #include "gpu/presenter.h"
 #include "gpu/rt_structures.h"
@@ -866,6 +867,7 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                     }
                 }
                 b.lists[b.count++] = seg.list;
+                gpu_window_segment_submitted(seg.seq);
             }
             // In submission order, its writes own their tiles from here on.
             if (list->target_write_count) {
