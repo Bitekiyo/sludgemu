@@ -654,13 +654,15 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     }
     ListSegment& seg = self->segments[index];
     HRESULT hr;
-    if (seg.list)
+    if (seg.list) {
         hr = seg.list->Reset(self->allocator->desktop, nullptr);
-    else
+    } else {
         hr = self->device->CreateCommandList(0, self->type, self->allocator->desktop, nullptr,
                                              IID_PPV_ARGS(&seg.list));
+        if (SUCCEEDED(hr))
+            gpu_set_name(seg.list, "title list %p part %u", (void*)self, index);
+    }
     if (SUCCEEDED(hr)) {
-        gpu_set_name(seg.list, "title list %p part %u", (void*)self, index);
         gpu_dred_reset_list(seg.list);
     }
     if (FAILED(hr)) {
