@@ -277,6 +277,8 @@ struct Pool {
     Helper helpers[MAXIMUM_WAIT_OBJECTS - 1];
     u32 next;       // the next entry to hand out
     u32 started;    // helpers started
+    u32 max_processes; // dynamically lowered if the adapter hits its concurrent D3D12 device limit
+    bool capped_logged;
     bool any_ready; // a helper said hello
     bool broken;    // a helper couldn't start: no more are started
     bool stopping;  // stopped early (`tick`): helpers are ended, their entries left without an outcome
@@ -526,10 +528,24 @@ static void on_reply(Pool* pool, Helper* h) {
     h->received = 0;
     if (!h->ready) {
         if (r.entry != HELLO_ENTRY || r.status != HELLO_READY) {
-            if (!pool->broken)
-                LOG_W("gpu", "pipeline warm-up: a helper process cannot make pipelines: %s",
-                      r.entry == HELLO_ENTRY ? hello_reason(r.status) : "it doesn't follow the protocol");
-            pool->broken = true;
+            u32 ready_other = 0;
+            for (u32 k = 0; k < ARRAY_COUNT(pool->helpers); k++)
+                ready_other += (&pool->helpers[k] != h && pool->helpers[k].process && pool->helpers[k].ready);
+            if (pool->any_ready && r.entry == HELLO_ENTRY && r.status == HELLO_NO_DEVICE && ready_other > 0) {
+                if (ready_other < pool->max_processes)
+                    pool->max_processes = ready_other;
+                if (!pool->capped_logged) {
+                    pool->capped_logged = true;
+                    LOG_I("gpu",
+                          "pipeline warm-up: capping concurrent helpers at %u after D3D12 device limit",
+                          pool->max_processes);
+                }
+            } else {
+                if (!pool->broken)
+                    LOG_W("gpu", "pipeline warm-up: a helper process cannot make pipelines: %s",
+                          r.entry == HELLO_ENTRY ? hello_reason(r.status) : "it doesn't follow the protocol");
+                pool->broken = true;
+            }
             h->terminated = true;
             TerminateProcess(h->process, 1);
             end_helper(pool, h);
@@ -655,6 +671,7 @@ bool warm_pool_run(const WarmPool& desc) {
     u32 processes = desc.processes ? desc.processes : 1;
     if (processes > ARRAY_COUNT(pool->helpers))
         processes = ARRAY_COUNT(pool->helpers);
+    pool->max_processes = processes;
     // Helpers die with the job, which closes with this process whatever way it ends.
     pool->job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
@@ -679,11 +696,16 @@ bool warm_pool_run(const WarmPool& desc) {
         for (u32 i = 0; i < processes; i++)
             running += pool->helpers[i].process != nullptr;
         // New helpers while entries are left to hand out (counting those the running ones will take).
-        for (u32 i = 0; i < processes && !pool->stopping && !pool->broken; i++) {
+        // Cap concurrent starting helpers to 2 so D3D12CreateDevice isn't thundering-herd hammered
+        // and commit_room() sees real post-init memory before admitting more helpers.
+        for (u32 i = 0; i < processes && running < pool->max_processes && !pool->stopping && !pool->broken;
+             i++) {
             Helper* h = &pool->helpers[i];
             u32 waiting = 0;
             for (u32 k = 0; k < processes; k++)
                 waiting += pool->helpers[k].process && !pool->helpers[k].ready;
+            if (waiting >= 2)
+                break;
             if (h->process || pool->next + waiting >= desc.count)
                 continue;
             if (running && !commit_room(desc.commit_headroom))
