@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/gpu_window.h"
 #include "core/memory.h"
 
 #define MAX_TILE_HEAPS GPU_TILE_MAX_HEAPS
@@ -18,6 +19,7 @@ struct TileHeap {
     u32 free;
     bool viewed;   // a pool view maps it (gpu_tile_heap_viewed)
     bool retiring; // empty and released once no view maps it; no tiles are handed out from it
+    u64 begun_at;  // segments begun when retirement started: released once they are submitted
     u64 taken[HEAP_WORDS]; // a bit per tile: handed out, or freed and not reclaimed yet
 };
 
@@ -72,11 +74,20 @@ static void seal_locked() {
 }
 
 // Every tile of the heap is free and nothing maps any (tiles are unmapped before they are freed).
-static void release_heap_locked(TileHeap& h) {
+// Releases once every segment begun before retirement started has been submitted: a
+// recorded-but-unsubmitted list may still reference its tiles, and the fence the retire waits on
+// only covers submitted work. False leaves the heap retiring for the next reclaim.
+static bool release_heap_locked(TileHeap& h) {
+    if (!h.begun_at)
+        h.begun_at = gpu_window_segments_begun();
+    if (!gpu_window_segments_before_submitted(h.begun_at))
+        return false;
     gpu_retire(h.heap);
     h.heap = nullptr;
     h.retiring = false;
+    h.begun_at = 0;
     g_pool.heap_count--;
+    return true;
 }
 
 // Takes back the tiles of batches the GPU is done with (oldest first), and releases (or retires) empty
@@ -98,12 +109,20 @@ static void reclaim_locked() {
     u32 empty = 0;
     for (u32 i = MAX_TILE_HEAPS; i-- > 0;) {
         TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.retiring || h.free != GPU_TILE_HEAP_TILES || ++empty <= SPARE_HEAPS)
+        if (!h.heap || h.free != GPU_TILE_HEAP_TILES)
             continue;
-        if (h.viewed)
-            h.retiring = true; // released once the view unmapped it
-        else
-            release_heap_locked(h);
+        if (h.retiring) {
+            if (!h.viewed)
+                release_heap_locked(h);
+            continue;
+        }
+        if (++empty > SPARE_HEAPS) {
+            if (h.viewed) {
+                h.retiring = true; // released once the view unmapped it
+                h.begun_at = gpu_window_segments_begun();
+            } else
+                release_heap_locked(h);
+        }
     }
 }
 
