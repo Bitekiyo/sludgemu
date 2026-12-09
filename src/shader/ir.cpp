@@ -1310,6 +1310,56 @@ static bool is_commutative(IrBinOp op) {
     return op == IR_ADD || op == IR_MUL || op == IR_AND || op == IR_OR || op == IR_XOR;
 }
 
+// An upper bound on the significant bits of integer `v`: every bit at or above it is zero. Packed 16-bit
+// values live in 32-bit registers as or(lo, shl(hi, 16)); knowing that each half has no bits above 16
+// lets a half taken back out of such a register be the half that was put in, without the round trip.
+static u32 active_bits(const IrModule* m, IrVal v, u32 depth = 0) {
+    IrType t = ir_type(m, v);
+    u32 bits = type_bits(t);
+    if (is_const(m, v)) {
+        u64 c = const_bits(m, v) & type_mask(t);
+        u32 n = 0;
+        while (n < 64 && (c >> n))
+            n++;
+        return n;
+    }
+    const Inst* in = def_of(m, v);
+    if (!in || depth >= 4)
+        return bits;
+    if (in->opcode == IR_OP_CAST && in->sub == IR_ZEXT)
+        return active_bits(m, m->operands.data[in->args], depth + 1);
+    if (in->opcode != IR_OP_BINOP)
+        return bits;
+    IrVal x = m->operands.data[in->args], y = m->operands.data[in->args + 1];
+    switch ((IrBinOp)in->sub) {
+    case IR_AND: {
+        u32 a = active_bits(m, x, depth + 1), b = active_bits(m, y, depth + 1);
+        return a < b ? a : b;
+    }
+    case IR_OR:
+    case IR_XOR: {
+        u32 a = active_bits(m, x, depth + 1), b = active_bits(m, y, depth + 1);
+        return a > b ? a : b;
+    }
+    case IR_LSHR:
+        if (is_const(m, y)) {
+            u64 k = const_bits(m, y);
+            u32 a = active_bits(m, x, depth + 1);
+            return k >= a ? 0 : a - (u32)k;
+        }
+        return bits;
+    case IR_SHL:
+        if (is_const(m, y)) {
+            u64 k = const_bits(m, y);
+            u32 a = active_bits(m, x, depth + 1);
+            return k >= bits || a + k >= bits ? bits : a + (u32)k;
+        }
+        return bits;
+    default:
+        return bits;
+    }
+}
+
 static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool create) {
     IrType t = ir_type(m, a);
     bool ca = is_const(m, a), cb = is_const(m, b);
@@ -1418,6 +1468,34 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
             if (is_const(m, inner_b) && (const_bits(m, inner_b) >> y) == (ones >> y)) {
                 IrVal x = m->operands.data[in->args];
                 return create ? build_binop(m, IR_LSHR, x, b) : IR_NONE;
+            }
+        }
+        // A half taken out of a packed register: lshr (or lo, hi), k where one side has no bits at or
+        // above k is the other side shifted; lshr (shl z, k), k is z where z has no bits the shl drops.
+        if (op == IR_LSHR && in && in->opcode == IR_OP_BINOP && y < type_bits(t)) {
+            IrVal p = m->operands.data[in->args], q = m->operands.data[in->args + 1];
+            if (in->sub == IR_OR && active_bits(m, p) <= y)
+                return create ? build_binop(m, IR_LSHR, q, b) : IR_NONE;
+            if (in->sub == IR_OR && active_bits(m, q) <= y)
+                return create ? build_binop(m, IR_LSHR, p, b) : IR_NONE;
+            if (in->sub == IR_SHL && is_const(m, q) && const_bits(m, q) == y && active_bits(m, p) + y <= type_bits(t))
+                return p;
+        }
+        // and x, c where x has no bits outside c: x. and (or lo, shl(hi, k)), c where c keeps only bits
+        // below k: and lo, c.
+        if (op == IR_AND && y == (y | (y >> 1) | (y >> 2) | (y >> 4) | (y >> 8) | (y >> 16) | (y >> 32))) {
+            u32 kept = 0;
+            while (kept < 64 && (y >> kept))
+                kept++;
+            if (active_bits(m, a) <= kept)
+                return a;
+            if (create && in && in->opcode == IR_OP_BINOP && in->sub == IR_OR) {
+                IrVal p = m->operands.data[in->args], q = m->operands.data[in->args + 1];
+                const Inst* qi = def_of(m, q);
+                if (qi && qi->opcode == IR_OP_BINOP && qi->sub == IR_SHL &&
+                    is_const(m, m->operands.data[qi->args + 1]) &&
+                    const_bits(m, m->operands.data[qi->args + 1]) >= kept)
+                    return build_binop(m, IR_AND, p, b);
             }
         }
         if (op == IR_AND && in && in->opcode == IR_OP_BINOP && in->sub == IR_AND) {
@@ -2091,8 +2169,12 @@ static IrVal narrow_int(IrModule* m, IrVal v, IrType to, u32 depth, bool build) 
         return IR_NONE;
     IrBinOp op = (IrBinOp)in->sub;
     IrVal y = m->operands.data[in->args + 1];
+    if (op == IR_SHL && is_const(m, y) && const_bits(m, y) >= type_bits(to))
+        return build ? get_const(m, to, 0) : 1; // every bit `to` keeps is shifted out
+    if (op == IR_AND && is_const(m, y) && (const_bits(m, y) & type_mask(to)) == 0)
+        return build ? get_const(m, to, 0) : 1; // the mask clears every bit `to` keeps
     if (op == IR_SHL) {
-        if (!is_const(m, y) || const_bits(m, y) >= type_bits(to))
+        if (!is_const(m, y))
             return IR_NONE;
     } else if (op != IR_ADD && op != IR_SUB && op != IR_MUL && op != IR_AND && op != IR_OR && op != IR_XOR) {
         return IR_NONE;
