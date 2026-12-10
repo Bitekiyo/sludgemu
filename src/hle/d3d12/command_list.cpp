@@ -117,6 +117,23 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
     return console_resource_desktop((ConsoleResource*)console_resource, offset, access);
 }
 
+ID3D12Resource* list_resource_written(void* console_resource, u64 at, u64 size, u64* offset) {
+    ConsoleResource* r = (ConsoleResource*)console_resource;
+    if (!r || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || at >= r->desc.Width)
+        return list_resource(console_resource, offset, GPU_WRITE);
+    if (!size || size > r->desc.Width - at)
+        size = r->desc.Width - at;
+    // Buffers sit in memory the CPU may use around the bytes written (a title's large pools): translated
+    // for reading as a whole, for writing only where written. Where the two don't land in the same desktop
+    // buffer, the whole buffer is translated for writing as before.
+    ID3D12Resource* d = console_resource_desktop(r, offset, GPU_READ);
+    GpuAddress a;
+    if (!d || !gpu_translate(r->gpu_address + at, size, GPU_WRITE, &a) || a.buffer != d ||
+        a.offset != *offset + at)
+        return console_resource_desktop(r, offset, GPU_WRITE);
+    return d;
+}
+
 // Root descriptors and buffer views: title GPU addresses become desktop ones. Address 0 stays 0.
 static u64 desktop_address(u64 address, u64 size, GpuAccess access) {
     u64 out = 0;

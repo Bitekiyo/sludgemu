@@ -713,7 +713,7 @@ static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, 
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     u64 dst_base, src_base;
-    ID3D12Resource* d = list_resource(dst, &dst_base, GPU_WRITE);
+    ID3D12Resource* d = list_resource_written(dst, dst_offset, size, &dst_base);
     ID3D12Resource* s = list_resource(src, &src_base, GPU_READ);
     if (!d || !s) {
         LOG_W_ONCE("d3d12", "CopyBufferRegion with a buffer outside GPU-visible memory skipped");
@@ -727,7 +727,13 @@ static bool copy_location(const D3D12_TEXTURE_COPY_LOCATION* in, D3D12_TEXTURE_C
                           GpuAccess access) {
     *out = *in;
     u64 base;
-    out->pResource = list_resource(in->pResource, &base, access);
+    if (access == GPU_WRITE && in->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        const D3D12_SUBRESOURCE_FOOTPRINT& f = in->PlacedFootprint.Footprint;
+        u64 bytes = (u64)f.RowPitch * f.Height * (f.Depth ? f.Depth : 1);
+        out->pResource = list_resource_written(in->pResource, in->PlacedFootprint.Offset, bytes, &base);
+    } else {
+        out->pResource = list_resource(in->pResource, &base, access);
+    }
     if (!out->pResource)
         return false;
     if (in->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
@@ -861,7 +867,7 @@ static void atomic_copy(ConsoleCommandList* self, bool wide, void* dst, u64 dst_
     list_end_indirect_batch(self);
     D3D12_SUBRESOURCE_RANGE_UINT64 moved[16];
     u64 dst_base, src_base;
-    ID3D12Resource* d = list_resource(dst, &dst_base, GPU_WRITE);
+    ID3D12Resource* d = list_resource_written(dst, dst_offset, wide ? 8 : 4, &dst_base);
     ID3D12Resource* s = list_resource(src, &src_base, GPU_READ);
     if (!d || !s || count > ARRAY_COUNT(resources)) {
         LOG_W_ONCE("d3d12", "AtomicCopyBuffer with %u dependent resources or unbacked buffers skipped",
@@ -1246,7 +1252,10 @@ static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQuer
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     u64 base;
-    ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE); // the CPU reads it back through a download
+    // Occlusion, binary occlusion and timestamp results are 8 bytes each; other kinds count to the end.
+    bool eight = type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ||
+                 type == D3D12_QUERY_TYPE_TIMESTAMP;
+    ID3D12Resource* d = list_resource_written(dst, dst_offset, eight ? (u64)count * 8 : 0, &base);
     if (!heap || !d)
         return;
     if (!count || !occlusion_query(heap, type, start) || start + count > heap->desc.Count) {
