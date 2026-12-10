@@ -1871,6 +1871,14 @@ void console_memory_report(const char* why) {
           rings.local_retired >> 20, video.shared_usage >> 20, windows >> 20, shared_other >> 20,
           rings.upload >> 20, rings.upload_retired >> 20, (u64)process.PrivateUsage >> 20, cpu_private >> 20,
           chunks >> 20, block_windows >> 20);
+    {
+        u64 rec_live = 0, rec_hw = 0;
+        u64 rec_bytes = console_descriptor_records_bytes(&rec_live, &rec_hw);
+        LOG_I("d3d12",
+              "memory:   view records %llu MiB of chunks (live %llu, high-water %llu)",
+              (unsigned long long)(rec_bytes >> 20), (unsigned long long)rec_live,
+              (unsigned long long)rec_hw);
+    }
     LOG_I("d3d12",
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
           "own; %llu MiB as textures of their own; acceleration structures %llu MiB",
