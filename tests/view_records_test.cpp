@@ -41,19 +41,21 @@ static void test_dedup_and_references() {
     u64 ib = make(&t, b);
     CHECK(ib != ia);
     const ViewRecord* r = view_records_use(&t, ia);
-    CHECK(r && r->refs == 2 && memcmp(&r->key, &a, sizeof(a)) == 0);
+    CHECK(r && view_record_refs(r) == 2 && memcmp(&r->key, &a, sizeof(a)) == 0);
     CHECK(view_records_add_ref(&t, ia));
-    CHECK(r->refs == 3);
+    CHECK(view_record_refs(r) == 3);
     view_records_release(&t, ia);
     view_records_release(&t, ia);
     view_records_release(&t, ia);
     // Unreferenced: on the pending stack (once), on the orphan list from the next tick.
-    CHECK(r->refs == 0 && r->listed == 1 && t.pending == (long)view_record_index(ia) && t.orphan_count == 0);
+    CHECK(view_record_refs(r) == 0 && r->listed == 1 && t.pending == (long)view_record_index(ia) &&
+          t.orphan_count == 0);
     // It still serves copies, and an API copy of a slot naming it takes it back from 0.
     CHECK(view_records_use(&t, ia) == r);
-    CHECK(view_records_add_ref(&t, ia) && r->refs == 1);
+    CHECK(view_records_add_ref(&t, ia) && view_record_refs(r) == 1);
     view_records_release(&t, ia);
-    CHECK(r->refs == 0 && t.pending == (long)view_record_index(ia) && r->orphan_next == VIEW_RECORD_NONE);
+    CHECK(view_record_refs(r) == 0 && t.pending == (long)view_record_index(ia) &&
+          r->orphan_next == VIEW_RECORD_NONE);
     // Made again: the same record, off the list at the next tick.
     CHECK(make(&t, a) == ia);
     CHECK(view_records_tick(&t, 1000));
@@ -64,13 +66,13 @@ static void test_dedup_and_references() {
     CHECK(sizeof(ViewRecord) % 64 == 0);
     CHECK(((uintptr_t)view_record_at(&t, 0) & 63) == 0 && ((uintptr_t)view_record_at(&t, 1) & 63) == 0);
     const ViewRecord* rb = view_records_use(&t, ib);
-    CHECK(rb && rb->refs == 1 && rb->listed == 0);
-    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
+    CHECK(rb && view_record_refs(rb) == 1 && rb->listed == 0);
+    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && view_record_refs(rb) == 3);
     view_records_release_n(&t, ib, 2);
-    CHECK(rb->refs == 1 && rb->listed == 0);
-    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
+    CHECK(view_record_refs(rb) == 1 && rb->listed == 0);
+    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && view_record_refs(rb) == 3);
     view_records_release_n(&t, ib, 3);
-    CHECK(rb->refs == 0 && rb->listed == 1 && t.pending == (long)view_record_index(ib));
+    CHECK(view_record_refs(rb) == 0 && rb->listed == 1 && t.pending == (long)view_record_index(ib));
     view_records_release_n(&t, 0, 5);  // no record: nothing
     view_records_release_n(&t, ib, 0); // zero count: nothing
     view_records_release(&t, 0); // no record: nothing
@@ -232,7 +234,7 @@ static void test_insert_race() {
     u64 other = view_records_insert(&t, second, a, hash, &fresh);
     CHECK(!fresh && other == id);
     const ViewRecord* r = view_records_use(&t, id);
-    CHECK(r && r->refs == 2 && t.live == 1);
+    CHECK(r && view_record_refs(r) == 2 && t.live == 1);
     // The handed-back index serves the next view.
     u32 next = VIEW_RECORD_NONE;
     ViewKey b = key_of(8);
@@ -278,7 +280,7 @@ static void test_many() {
         u32 reserved = 0;
         ViewKey k = key_of(i);
         all = view_records_acquire(&t, k, view_key_hash(k), &reserved) == ids[i] &&
-              view_records_use(&t, ids[i])->refs == 2;
+              view_record_refs(view_records_use(&t, ids[i])) == 2;
     }
     CHECK(all);
     view_records_free(&t);
@@ -364,33 +366,33 @@ static void test_add_ref_n() {
     ViewKey a = key_of(101);
     u64 id = make(&t, a);
     const ViewRecord* r = view_records_use(&t, id);
-    CHECK(r && r->refs == 1);
+    CHECK(r && view_record_refs(r) == 1);
 
     // Zero count is a no-op returning true.
-    CHECK(view_records_add_ref_n(&t, id, 0) && r->refs == 1);
+    CHECK(view_records_add_ref_n(&t, id, 0) && view_record_refs(r) == 1);
 
     // Multi-ref add on live record (lock-free path), then full release via release_n.
-    CHECK(view_records_add_ref_n(&t, id, 5) && r->refs == 6);
+    CHECK(view_records_add_ref_n(&t, id, 5) && view_record_refs(r) == 6);
     view_records_release_n(&t, id, 6);
-    CHECK(r->refs == 0 && r->listed == 1);
+    CHECK(view_record_refs(r) == 0 && r->listed == 1);
 
     // Resurrection from refs == 0 during grace period via add_ref_n.
     for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
-    CHECK(view_records_add_ref_n(&t, id, 3) && r->refs == 3);
+    CHECK(view_records_add_ref_n(&t, id, 3) && view_record_refs(r) == 3);
 
     // Stays alive past grace epochs while referenced.
     for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS + 2; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
-    CHECK(view_records_use(&t, id) == r && r->refs == 3);
+    CHECK(view_records_use(&t, id) == r && view_record_refs(r) == 3);
 
     // Release all 3 refs and let grace period expire -> record dies.
     view_records_release_n(&t, id, 3);
-    CHECK(r->refs == 0);
+    CHECK(view_record_refs(r) == 0);
     for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
@@ -402,10 +404,56 @@ static void test_add_ref_n() {
     view_records_free(&t);
 }
 
+static void test_generation_aba_and_release_guard() {
+    ViewRecords t;
+    view_records_init(&t);
+    u64 now = 1000;
+    CHECK(view_records_tick(&t, now));
+
+    ViewKey a = key_of(201), b = key_of(202);
+    u64 ia = make(&t, a);
+    CHECK(view_record_index(ia) == 0 && (ia >> 32) == 1);
+    view_records_release(&t, ia);
+    for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        view_records_tick(&t, now);
+    }
+    now += VIEW_RECORD_EPOCH_MS;
+    view_records_tick(&t, now);
+    u32 dead[4];
+    CHECK(view_records_take_dead(&t, dead, ARRAY_COUNT(dead)) == 1 && dead[0] == 0);
+    view_records_recycle(&t, dead, 1);
+
+    u64 ib = make(&t, b);
+    CHECK(view_record_index(ib) == 0 && (ib >> 32) == 2);
+    const ViewRecord* rb = view_records_use(&t, ib);
+    CHECK(rb && view_record_refs(rb) == 1 && view_record_generation(rb) == 2);
+
+    // Stale generation add_ref / add_ref_n / release / release_n must not touch the recycled record.
+    CHECK(!view_records_add_ref(&t, ia));
+    CHECK(view_record_refs(rb) == 1);
+    CHECK(!view_records_add_ref_n(&t, ia, 3));
+    CHECK(view_record_refs(rb) == 1);
+    view_records_release(&t, ia);
+    view_records_release_n(&t, ia, 2);
+    CHECK(view_record_refs(rb) == 1 && rb->listed == 0);
+
+    // Over-release on live record is rejected without underflowing refs.
+    view_records_release_n(&t, ib, 5);
+    CHECK(view_record_refs(rb) == 1 && rb->listed == 0);
+
+    // Normal release still transitions to 0 and lists the record.
+    view_records_release(&t, ib);
+    CHECK(view_record_refs(rb) == 0 && rb->listed == 1);
+
+    view_records_free(&t);
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_dedup_and_references();
     test_add_ref_n();
+    test_generation_aba_and_release_guard();
     test_grace_and_recycling();
     test_taken_again_restarts_grace();
     test_listing();

@@ -75,17 +75,17 @@ enum ViewRecordState : u8 {
 struct alignas(64) ViewRecord {
     ViewKey key; // read-only while live
     u32 hash;
-    u32 next;           // hash chain while live, free list or nothing otherwise
-    volatile long refs; // slots holding it through the API
-    volatile u32 used;  // the epoch it was last used in (made, mirrored, a reference taken or dropped)
-    volatile u32 generation;
-    u32 died;             // the epoch it died in
-    volatile long listed; // 1 while on the pending stack or the orphan list (see view_records_tick)
-    u32 orphan_next;      // the pending stack's next record
-    volatile u8 state;    // ViewRecordState
+    u32 next;                 // hash chain while live, free list or nothing otherwise
+    volatile LONG64 gen_refs; // low 32 bits: refs, high 32 bits: generation (atomic 64-bit CAS)
+    volatile u32 used;        // the epoch it was last used in (made, mirrored, a reference taken or dropped)
+    u32 died;                 // the epoch it died in
+    volatile long listed;     // 1 while on the pending stack or the orphan list (see view_records_tick)
+    u32 orphan_next;          // the pending stack's next record
+    volatile u8 state;        // ViewRecordState
 };
-static_assert(sizeof(ViewRecord) == 192 && offsetof(ViewRecord, refs) == 128,
-              "ViewRecord splits read-only key/hash/next from mutable refs/state across 64-byte cachelines");
+static_assert(
+    sizeof(ViewRecord) == 192 && offsetof(ViewRecord, gen_refs) == 128,
+    "ViewRecord splits read-only key/hash/next from mutable gen_refs/state across 64-byte cachelines");
 
 struct ViewRecords {
     alignas(64) SRWLOCK lock;
@@ -130,6 +130,14 @@ inline u32 view_record_index(u64 id) {
 // The record at `index` (one handed out: reserved, live or dead).
 inline ViewRecord* view_record_at(ViewRecords* t, u32 index) {
     return &t->chunks[index >> VIEW_RECORD_CHUNK_SHIFT][index & (VIEW_RECORD_CHUNK - 1)];
+}
+
+inline u32 view_record_refs(const ViewRecord* r) {
+    return (u32) * (const volatile LONG64*)&r->gen_refs;
+}
+
+inline u32 view_record_generation(const ViewRecord* r) {
+    return (u32)((u64) * (const volatile LONG64*)&r->gen_refs >> 32);
 }
 
 // Takes a reference to the live record of `key` (`hash`: view_key_hash): its id. 0 if there is none:
