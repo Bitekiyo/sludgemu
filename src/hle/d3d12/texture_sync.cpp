@@ -1770,8 +1770,26 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
     bool unrestricted = unrestricted_copy_pitch();
     GpuAddress window;
     bool is_pt = false;
-    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false))
-        return fail(4); // not one block of memory for the GPU
+    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false)) {
+        if (fail_reason) {
+            if (mem_any_pending((const void*)r->gpu_address, size)) {
+                *fail_reason = 4; // pending unbound frames
+            } else {
+                MemBlock blk;
+                bool has_blk = mem_backing_block((const void*)r->gpu_address, &blk);
+                if (!has_blk || size > (u64)blk.base + blk.size - r->gpu_address) {
+                    *fail_reason = 7; // scattered / non-contiguous frames
+                } else {
+                    u32 ch;
+                    u64 co;
+                    *fail_reason = mem_linear_location(blk.host, &ch, &co)
+                                       ? 8
+                                       : 9; // 8: closed chunk, 9: window open failed
+                }
+            }
+        }
+        return false; // not one block of memory for the GPU
+    }
     for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
         u64 at = window.offset + p.base_offset + p.mips[m].offset;
         if (p.mips[m].swizzle_mode != 0 ||

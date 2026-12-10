@@ -1028,7 +1028,7 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
 
 // Non-temporal AVX2 streaming helpers for write-combined (WC) upload rings. Avoids MSVC CRT
 // `rep movsb` / RFO cache-line penalties on WC staging buffers while remaining coherent after sfence.
-static void mem_copy_wc_nofence(void* dst, const void* src, u64 size) {
+void mem_copy_wc_nofence(void* dst, const void* src, u64 size) {
 #if defined(__AVX2__)
     if (size < 128) {
         memcpy(dst, src, (usize)size);
@@ -1105,14 +1105,18 @@ static void mem_zero_wc_nofence(void* dst, u64 size) {
 #endif
 }
 
+void mem_wc_fence() {
+#if defined(__AVX2__)
+    _mm_sfence();
+#endif
+}
+
 void mem_copy_wc(void* dst, const void* src, u64 size) {
     if (!size)
         return;
     mem_copy_wc_nofence(dst, src, size);
-#if defined(__AVX2__)
     if (size >= 128)
-        _mm_sfence();
-#endif
+        mem_wc_fence();
 }
 
 void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
