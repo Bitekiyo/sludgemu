@@ -115,6 +115,11 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if (p.kind == KIND_DISPATCH && g.x > MAX_GROUPS_PER_DIMENSION && max(g.y, g.z) <= MAX_GROUPS_PER_DIMENSION)
         outside = g.x > MAX_WIDE_GROUPS || g.y * g.z > MAX_WIDE_GROUPS / g.x;
 #endif
+    // A record within the per-dimension limit in every dimension can still name an absurd total
+    // (leftover data reads that way): past MAX_WIDE_GROUPS groups it is not work the title meant,
+    // and running it as written outlives the GPU timeout like the billion-instance draw above.
+    if (!outside && (uint64_t)g.x * g.y * g.z > MAX_WIDE_GROUPS)
+        outside = true;
     if (outside) {
         g = uint3(0, 0, 0);
         zeroed.InterlockedAdd(p.kind * 4, 1);
