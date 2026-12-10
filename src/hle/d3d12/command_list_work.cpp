@@ -220,8 +220,7 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
 }
 
 static bool dred_markers_on() {
-    const GpuOptions& o = gpu_options();
-    return o.dred || o.debug_layer;
+    return gpu_markers();
 }
 
 static void emit_pipeline_marker(ConsoleCommandList* self, ID3D12GraphicsCommandList* l, const char* kind,

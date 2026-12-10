@@ -384,13 +384,19 @@ void gpu_dred_reset_list(ID3D12GraphicsCommandList* list) {
         write_dred_bc(list, start_va, start_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
 }
 
+bool gpu_markers() {
+    return g_options.dred || g_options.debug_layer || g_names;
+}
+
 void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
-    if (!(g_options.dred || g_options.debug_layer) || !list)
+    if (!list || !gpu_markers())
         return;
     u64 bc_va = 0;
     u32 bc_val = 0;
-    AcquireSRWLockExclusive(&g_dred_markers_lock);
-    DredListMarkers* dm = find_dred_list(list, true);
+    bool tracked = g_options.dred || g_options.debug_layer;
+    if (tracked)
+        AcquireSRWLockExclusive(&g_dred_markers_lock);
+    DredListMarkers* dm = tracked ? find_dred_list(list, true) : nullptr;
     if (dm) {
         if (dm->count == dm->capacity) {
             u32 next = dm->capacity ? dm->capacity * 2 : 64;
@@ -411,7 +417,8 @@ void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
             bc_val = (dm->bc_gen << 16) | idx;
         }
     }
-    ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (tracked)
+        ReleaseSRWLockExclusive(&g_dred_markers_lock);
     if (bc_va)
         write_dred_bc(list, bc_va, bc_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     if (text) {

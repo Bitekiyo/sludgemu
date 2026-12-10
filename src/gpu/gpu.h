@@ -67,7 +67,10 @@ bool gpu_device_lost(HRESULT hr);
 // DRED marker tracking (no-op unless --gpu-dred or --gpu-debug is enabled).
 // Call gpu_dred_reset_list after resetting a desktop command list, and gpu_dred_record_marker
 // for every SetMarker recorded on it (text != nullptr emits a desktop SetMarker too;
-// text == nullptr only advances the index for a title-emitted SetMarker).
+// text == nullptr only advances the index for a title-emitted SetMarker). Under a graphics debugger
+// the markers are recorded too (without the tracking), so captures name the work they show:
+// gpu_markers tells whether markers are worth making.
+bool gpu_markers();
 void gpu_dred_reset_list(ID3D12GraphicsCommandList* list);
 void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text);
 void gpu_dred_close_list(ID3D12GraphicsCommandList* list);

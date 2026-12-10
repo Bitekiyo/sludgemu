@@ -109,7 +109,7 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
     if (d->predication)
         l->SetPredication(d->predication, d->predication_offset, d->predication_op);
     list_emit_user_data(l, false, d->user_data);
-    if (gpu_options().dred || gpu_options().debug_layer) {
+    if (gpu_markers()) {
         u64 k0 = d->pso && d->pso->programs[0] ? d->pso->programs[0]->key : 0ull;
         char buf[96];
         if (d->signature)
