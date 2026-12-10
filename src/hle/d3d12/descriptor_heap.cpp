@@ -523,6 +523,97 @@ void console_descriptor_copy_bytes(const DescriptorSlot& dest, const DescriptorS
 static SRWLOCK g_sync_written_lock = SRWLOCK_INIT;
 static volatile long g_sync_written_in_flight = 0;
 
+// Persistent worker pool for parallelizing large written-descriptor mirror passes across the 64
+// 512-slot striped HeapSlotLocks (matching HEAP_WATCH_CHUNK = 16 KiB).
+#define DESC_SYNC_WORKERS 4u
+#define DESC_SYNC_PAR_MIN 8u
+
+struct DescSyncScratch {
+    DescriptorCopyBatch copy_batch;
+    PendingShowBatch psb;
+    ShowRecordBatch sb;
+    WindowCache wc;
+};
+
+struct DescSyncPool {
+    SRWLOCK lock;
+    CONDITION_VARIABLE cv_work;
+    CONDITION_VARIABLE cv_done;
+    ConsoleDescriptorHeap* heap;
+    const u32* chunks;
+    u32 count;
+    u32 per_chunk;
+    u32 generation;
+    volatile long next_idx;
+    u32 active_workers;
+    u32 worker_count;
+};
+static DescSyncPool g_desc_sync_pool = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT};
+
+static void desc_sync_run_chunks(ConsoleDescriptorHeap* heap, const u32* chunks, u32 count, u32 per_chunk,
+                                 DescSyncScratch* scratch) {
+    for (;;) {
+        u32 idx = (u32)(InterlockedIncrement(&g_desc_sync_pool.next_idx) - 1);
+        if (idx >= count)
+            break;
+        u32 first = chunks[idx] * per_chunk;
+        if (first >= heap->identity_count)
+            continue;
+        u32 n = per_chunk;
+        if (n > heap->identity_count - first)
+            n = heap->identity_count - first;
+        mirror_range_locked(heap, first, n, first, &scratch->copy_batch, &scratch->psb, &scratch->sb,
+                            &scratch->wc);
+    }
+    flush_show_batch(&scratch->sb, heap->desktop_type);
+    window_cache_reset(&scratch->wc);
+}
+
+static DWORD WINAPI desc_sync_worker_proc(LPVOID param) {
+    prof_set_thread_name(GetCurrentThreadId(), "desc_sync");
+    DescSyncScratch* scratch = (DescSyncScratch*)param;
+    u32 seen_gen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
+        while (g_desc_sync_pool.generation == seen_gen)
+            SleepConditionVariableSRW(&g_desc_sync_pool.cv_work, &g_desc_sync_pool.lock, INFINITE, 0);
+        seen_gen = g_desc_sync_pool.generation;
+        ConsoleDescriptorHeap* heap = g_desc_sync_pool.heap;
+        const u32* chunks = g_desc_sync_pool.chunks;
+        u32 count = g_desc_sync_pool.count;
+        u32 per_chunk = g_desc_sync_pool.per_chunk;
+        ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
+
+        desc_sync_run_chunks(heap, chunks, count, per_chunk, scratch);
+
+        AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
+        if (--g_desc_sync_pool.active_workers == 0)
+            WakeConditionVariable(&g_desc_sync_pool.cv_done);
+        ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
+    }
+    return 0;
+}
+
+static void start_desc_sync_workers() {
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    u32 target = si.dwNumberOfProcessors >= 8 ? DESC_SYNC_WORKERS : si.dwNumberOfProcessors >= 4 ? 2u : 0u;
+    u32 started = 0;
+    for (u32 i = 0; i < target; i++) {
+        DescSyncScratch* scratch = (DescSyncScratch*)calloc(1, sizeof(DescSyncScratch));
+        if (!scratch)
+            break;
+        HANDLE th = CreateThread(nullptr, 0, desc_sync_worker_proc, scratch, 0, nullptr);
+        if (!th) {
+            free(scratch);
+            break;
+        }
+        CloseHandle(th);
+        started++;
+    }
+    g_desc_sync_pool.worker_count = started;
+}
+
 void console_descriptor_sync_written() {
     // Lock-free fast path when no heap has pending writes and no other queue is mid-mirror.
     // Check heap->written_pending BEFORE g_sync_written_in_flight: a mirroring thread increments
@@ -560,22 +651,42 @@ void console_descriptor_sync_written() {
         long faulted_n = 0;
         u32 dirty_chunks[512];
         u32 dirty_n = 0;
-        DescriptorCopyBatch copy_batch = {};
-        PendingShowBatch psb = {};
-        ShowRecordBatch sb = {};
-        WindowCache wc = {};
+        DescSyncScratch caller_scratch = {};
         auto flush_dirty = [&]() {
             if (!dirty_n)
                 return;
             watch_chunk_batch(heap, dirty_chunks, dirty_n); // armed before reading: writes from now on show next time
-            for (u32 idx = 0; idx < dirty_n; idx++) {
-                u32 first = dirty_chunks[idx] * per_chunk;
-                if (first >= heap->identity_count)
-                    continue;
-                u32 n = per_chunk;
-                if (n > heap->identity_count - first)
-                    n = heap->identity_count - first;
-                mirror_range_locked(heap, first, n, first, &copy_batch, &psb, &sb, &wc);
+            if (dirty_n >= DESC_SYNC_PAR_MIN && g_desc_sync_pool.worker_count > 0) {
+                AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
+                g_desc_sync_pool.heap = heap;
+                g_desc_sync_pool.chunks = dirty_chunks;
+                g_desc_sync_pool.count = dirty_n;
+                g_desc_sync_pool.per_chunk = per_chunk;
+                g_desc_sync_pool.next_idx = 0;
+                g_desc_sync_pool.active_workers = g_desc_sync_pool.worker_count;
+                g_desc_sync_pool.generation++;
+                WakeAllConditionVariable(&g_desc_sync_pool.cv_work);
+                ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
+
+                desc_sync_run_chunks(heap, dirty_chunks, dirty_n, per_chunk, &caller_scratch);
+
+                AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
+                while (g_desc_sync_pool.active_workers > 0)
+                    SleepConditionVariableSRW(&g_desc_sync_pool.cv_done, &g_desc_sync_pool.lock, INFINITE, 0);
+                g_desc_sync_pool.heap = nullptr;
+                g_desc_sync_pool.chunks = nullptr;
+                ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
+            } else {
+                for (u32 idx = 0; idx < dirty_n; idx++) {
+                    u32 first = dirty_chunks[idx] * per_chunk;
+                    if (first >= heap->identity_count)
+                        continue;
+                    u32 n = per_chunk;
+                    if (n > heap->identity_count - first)
+                        n = heap->identity_count - first;
+                    mirror_range_locked(heap, first, n, first, &caller_scratch.copy_batch,
+                                        &caller_scratch.psb, &caller_scratch.sb, &caller_scratch.wc);
+                }
             }
             dirty_n = 0;
         };
@@ -591,8 +702,8 @@ void console_descriptor_sync_written() {
             }
         }
         flush_dirty();
-        flush_show_batch(&sb, heap->desktop_type);
-        window_cache_reset(&wc);
+        flush_show_batch(&caller_scratch.sb, heap->desktop_type);
+        window_cache_reset(&caller_scratch.wc);
         console_release(heap);
         if (faulted_n) {
             long total = InterlockedAdd(&g_written.chunks, faulted_n);
@@ -2491,6 +2602,7 @@ void console_descriptor_heap_init() {
           g_max_visible_samplers);
     init_view_records();
     start_descriptor_tick();
+    start_desc_sync_workers();
 }
 
 u32 console_descriptor_size(u32 type) {
