@@ -175,15 +175,18 @@ static void register_heap(ConsoleDescriptorHeap* heap) {
 // shader-visible resource heap is write-watched in chunks: a write ends a chunk's watch, and the next
 // submission arms it again and mirrors its slots (unchanged ones cost a compare, see mirror_slot). The
 // relocation ring needs none: its tables are mirrored from their slots when used.
-#define HEAP_WATCH_CHUNK  KiB(16)
+#define HEAP_WATCH_CHUNK  KiB(64)
 #define HEAP_WATCH_CLIENT 0x48454150u // "HEAP": the watches' owner (see mem_watch_writes)
 
 // Shader-visible slot updates (visible descriptor, heap->shown, heap->native, shadow_cpu) are
 // serialized per 512-slot desktop stripe so concurrent sync_written, mirror_tables, write_record,
 // write_cbv, and publish calls can never desync a descriptor from its shown reference.
-#define HEAP_SLOT_LOCK_SHIFT       9u // 512 slots (matches one 16 KiB resource watch chunk)
+#define HEAP_SLOT_LOCK_SHIFT                                                                                 \
+    9u // 512 slots (16 KiB of resource descriptors; 4 stripes per 64 KiB watch chunk)
 #define HEAP_SLOT_LOCK_GRANULARITY (1u << HEAP_SLOT_LOCK_SHIFT)
 #define HEAP_SLOT_LOCK_STRIPES     64u
+static_assert(HEAP_WATCH_CHUNK % (HEAP_SLOT_LOCK_GRANULARITY * CONSOLE_DESCRIPTOR_SIZE_RESOURCE) == 0,
+              "resource watch chunk must be an exact multiple of one 512-slot lock stripe");
 
 struct alignas(64) HeapSlotLock {
     SRWLOCK lock;
@@ -314,6 +317,22 @@ static void watch_chunk_batch(ConsoleDescriptorHeap* heap, const u32* chunks, u3
     }
 }
 
+static inline u32 watch_chunk_for_stripe(const ConsoleDescriptorHeap* heap, u32 stripe) {
+    return (u32)((((u64)stripe << HEAP_SLOT_LOCK_SHIFT) * heap->stride) / HEAP_WATCH_CHUNK);
+}
+
+static void clear_chunk_stripe_gens(ConsoleDescriptorHeap* heap, u32 chunk) {
+    if (!heap->stripe_gen || !heap->stride)
+        return;
+    u32 per_chunk = HEAP_WATCH_CHUNK / heap->stride;
+    u32 s0 = (chunk * per_chunk) >> HEAP_SLOT_LOCK_SHIFT;
+    u32 s1 = ((chunk + 1) * per_chunk + HEAP_SLOT_LOCK_GRANULARITY - 1) >> HEAP_SLOT_LOCK_SHIFT;
+    if (s1 > heap->stripe_count)
+        s1 = heap->stripe_count;
+    for (u32 s = s0; s < s1; s++)
+        InterlockedExchange((volatile long*)&heap->stripe_gen[s], 0);
+}
+
 static void on_heap_written(u64 base, u64 size, MemWriteKind kind) {
     if (kind == MEM_DEVICE_WROTE_FRAMES || !size)
         return; // frames show at addresses too, reported there
@@ -323,11 +342,10 @@ static void on_heap_written(u64 base, u64 size, MemWriteKind kind) {
         u64 first = (base - (u64)heap->memory) / HEAP_WATCH_CHUNK;
         u64 last = (base + size - 1 - (u64)heap->memory) / HEAP_WATCH_CHUNK;
         for (u64 c = first; c <= last && c < heap->watch_chunks; c++) {
-            if (heap->chunk_gen)
-                InterlockedExchange((volatile long*)&heap->chunk_gen[c], 0);
             s64 bit = (s64)(1ull << (c % 64));
             if (!(InterlockedOr64(&heap->written[c / 64], bit) & bit))
                 InterlockedIncrement(&heap->written_pending);
+            clear_chunk_stripe_gens(heap, (u32)c);
         }
     }
     ReleaseSRWLockShared(&g_heaps.lock);
@@ -345,7 +363,8 @@ static void watch_heap(ConsoleDescriptorHeap* heap) {
                        "are seen only through tables");
         return;
     }
-    heap->chunk_gen = (volatile u32*)calloc(heap->watch_chunks, sizeof(u32));
+    heap->stripe_count = (heap->identity_count + HEAP_SLOT_LOCK_GRANULARITY - 1) >> HEAP_SLOT_LOCK_SHIFT;
+    heap->stripe_gen = heap->stripe_count ? (volatile u32*)calloc(heap->stripe_count, sizeof(u32)) : nullptr;
     u64 page_base = ALIGN_DOWN((u64)heap->memory, MEM_PAGE_SIZE);
     u64 watch_end = (u64)heap->memory + bytes;
     u32 page_count = (u32)((ALIGN_UP(watch_end, MEM_PAGE_SIZE) - page_base) >> MEM_PAGE_SHIFT);
@@ -377,8 +396,9 @@ static void unwatch_heap(ConsoleDescriptorHeap* heap) {
     }
     free((void*)heap->written);
     heap->written = nullptr;
-    free((void*)heap->chunk_gen);
-    heap->chunk_gen = nullptr;
+    free((void*)heap->stripe_gen);
+    heap->stripe_gen = nullptr;
+    heap->stripe_count = 0;
     free((void*)heap->writable_pages);
     heap->writable_pages = nullptr;
     heap->writable_page_count = 0;
@@ -529,9 +549,9 @@ static SRWLOCK g_sync_written_lock = SRWLOCK_INIT;
 static volatile long g_sync_written_in_flight = 0;
 
 // Persistent worker pool for parallelizing large written-descriptor mirror passes across the 64
-// 512-slot striped HeapSlotLocks (matching HEAP_WATCH_CHUNK = 16 KiB).
+// 512-slot striped HeapSlotLocks (4 stripes per 64 KiB HEAP_WATCH_CHUNK).
 #define DESC_SYNC_WORKERS 4u
-#define DESC_SYNC_PAR_MIN 8u
+#define DESC_SYNC_PAR_MIN 8u // minimum 512-slot stripes (= 2 dirty 64 KiB watch chunks)
 
 struct DescSyncScratch {
     DescriptorCopyBatch copy_batch;
@@ -545,9 +565,8 @@ struct DescSyncPool {
     CONDITION_VARIABLE cv_work;
     CONDITION_VARIABLE cv_done;
     ConsoleDescriptorHeap* heap;
-    const u32* chunks;
+    const u32* stripes;
     u32 count;
-    u32 per_chunk;
     u32 generation;
     volatile long next_idx;
     u32 active_workers;
@@ -555,32 +574,35 @@ struct DescSyncPool {
 };
 static DescSyncPool g_desc_sync_pool = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT};
 
-static void mark_chunk_synced(ConsoleDescriptorHeap* heap, u32 chunk, u32 window_gen) {
-    if (!heap->chunk_gen || chunk >= heap->watch_chunks || !window_gen)
+static void mark_stripe_synced(ConsoleDescriptorHeap* heap, u32 stripe, u32 window_gen) {
+    if (!heap->stripe_gen || stripe >= heap->stripe_count || !window_gen)
+        return;
+    u32 chunk = watch_chunk_for_stripe(heap, stripe);
+    if (chunk >= heap->watch_chunks)
         return;
     s64 bit = (s64)(1ull << (chunk % 64));
     if ((InterlockedCompareExchange64(&heap->written[chunk / 64], 0, 0) & bit) == 0 &&
         gpu_window_generation() == window_gen)
-        InterlockedExchange((volatile long*)&heap->chunk_gen[chunk], (long)window_gen);
+        InterlockedExchange((volatile long*)&heap->stripe_gen[stripe], (long)window_gen);
 }
 
-static void desc_sync_run_chunks(ConsoleDescriptorHeap* heap, const u32* chunks, u32 count, u32 per_chunk,
-                                 DescSyncScratch* scratch) {
+static void desc_sync_run_stripes(ConsoleDescriptorHeap* heap, const u32* stripes, u32 count,
+                                  DescSyncScratch* scratch) {
     for (;;) {
         u32 idx = (u32)(InterlockedIncrement(&g_desc_sync_pool.next_idx) - 1);
         if (idx >= count)
             break;
-        u32 chunk = chunks[idx];
-        u32 first = chunk * per_chunk;
+        u32 stripe = stripes[idx];
+        u32 first = stripe << HEAP_SLOT_LOCK_SHIFT;
         if (first >= heap->identity_count)
             continue;
-        u32 n = per_chunk;
+        u32 n = HEAP_SLOT_LOCK_GRANULARITY;
         if (n > heap->identity_count - first)
             n = heap->identity_count - first;
         u32 wg = gpu_window_generation();
         mirror_range_locked(heap, first, n, first, &scratch->copy_batch, &scratch->psb, &scratch->sb,
                             &scratch->wc);
-        mark_chunk_synced(heap, chunk, wg);
+        mark_stripe_synced(heap, stripe, wg);
     }
     flush_show_batch(&scratch->sb, heap->desktop_type);
     window_cache_reset(&scratch->wc);
@@ -596,12 +618,11 @@ static DWORD WINAPI desc_sync_worker_proc(LPVOID param) {
             SleepConditionVariableSRW(&g_desc_sync_pool.cv_work, &g_desc_sync_pool.lock, INFINITE, 0);
         seen_gen = g_desc_sync_pool.generation;
         ConsoleDescriptorHeap* heap = g_desc_sync_pool.heap;
-        const u32* chunks = g_desc_sync_pool.chunks;
+        const u32* stripes = g_desc_sync_pool.stripes;
         u32 count = g_desc_sync_pool.count;
-        u32 per_chunk = g_desc_sync_pool.per_chunk;
         ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
 
-        desc_sync_run_chunks(heap, chunks, count, per_chunk, scratch);
+        desc_sync_run_stripes(heap, stripes, count, scratch);
 
         AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
         if (--g_desc_sync_pool.active_workers == 0)
@@ -665,47 +686,61 @@ void console_descriptor_sync_written() {
         ConsoleDescriptorHeap* heap = pending[h];
         InterlockedExchange(&heap->written_pending, 0);
         u32 per_chunk = HEAP_WATCH_CHUNK / heap->stride;
+        u32 stripes_per_chunk = (per_chunk + HEAP_SLOT_LOCK_GRANULARITY - 1) >> HEAP_SLOT_LOCK_SHIFT;
         long faulted_n = 0;
-        u32 dirty_chunks[512];
+        u32 dirty_chunks[128];
+        u32 dirty_stripes[512];
         u32 dirty_n = 0;
         DescSyncScratch caller_scratch = {};
         auto flush_dirty = [&]() {
             if (!dirty_n)
                 return;
             watch_chunk_batch(heap, dirty_chunks, dirty_n); // armed before reading: writes from now on show next time
-            if (dirty_n >= DESC_SYNC_PAR_MIN && g_desc_sync_pool.worker_count > 0) {
+            u32 stripe_n = 0;
+            for (u32 idx = 0; idx < dirty_n; idx++) {
+                u32 chunk = dirty_chunks[idx];
+                u32 s0 = chunk * stripes_per_chunk;
+                u32 s1 = s0 + stripes_per_chunk;
+                if (s1 > heap->stripe_count)
+                    s1 = heap->stripe_count;
+                for (u32 s = s0; s < s1 && stripe_n < ARRAY_COUNT(dirty_stripes); s++) {
+                    if (heap->stripe_gen)
+                        InterlockedExchange((volatile long*)&heap->stripe_gen[s], 0);
+                    dirty_stripes[stripe_n++] = s;
+                }
+            }
+            if (stripe_n >= DESC_SYNC_PAR_MIN && g_desc_sync_pool.worker_count > 0) {
                 AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
                 g_desc_sync_pool.heap = heap;
-                g_desc_sync_pool.chunks = dirty_chunks;
-                g_desc_sync_pool.count = dirty_n;
-                g_desc_sync_pool.per_chunk = per_chunk;
+                g_desc_sync_pool.stripes = dirty_stripes;
+                g_desc_sync_pool.count = stripe_n;
                 g_desc_sync_pool.next_idx = 0;
                 g_desc_sync_pool.active_workers = g_desc_sync_pool.worker_count;
                 g_desc_sync_pool.generation++;
                 WakeAllConditionVariable(&g_desc_sync_pool.cv_work);
                 ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
 
-                desc_sync_run_chunks(heap, dirty_chunks, dirty_n, per_chunk, &caller_scratch);
+                desc_sync_run_stripes(heap, dirty_stripes, stripe_n, &caller_scratch);
 
                 AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
                 while (g_desc_sync_pool.active_workers > 0)
                     SleepConditionVariableSRW(&g_desc_sync_pool.cv_done, &g_desc_sync_pool.lock, INFINITE, 0);
                 g_desc_sync_pool.heap = nullptr;
-                g_desc_sync_pool.chunks = nullptr;
+                g_desc_sync_pool.stripes = nullptr;
                 ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
             } else {
-                for (u32 idx = 0; idx < dirty_n; idx++) {
-                    u32 chunk = dirty_chunks[idx];
-                    u32 first = chunk * per_chunk;
+                for (u32 idx = 0; idx < stripe_n; idx++) {
+                    u32 stripe = dirty_stripes[idx];
+                    u32 first = stripe << HEAP_SLOT_LOCK_SHIFT;
                     if (first >= heap->identity_count)
                         continue;
-                    u32 n = per_chunk;
+                    u32 n = HEAP_SLOT_LOCK_GRANULARITY;
                     if (n > heap->identity_count - first)
                         n = heap->identity_count - first;
                     u32 wg = gpu_window_generation();
                     mirror_range_locked(heap, first, n, first, &caller_scratch.copy_batch,
                                         &caller_scratch.psb, &caller_scratch.sb, &caller_scratch.wc);
-                    mark_chunk_synced(heap, chunk, wg);
+                    mark_stripe_synced(heap, stripe, wg);
                 }
             }
             dirty_n = 0;
@@ -2349,7 +2384,7 @@ struct MirrorWork {
     u32 first;
     u32 count;
     u32 desktop_first;
-    u32 mark_chunk;
+    u32 mark_stripe;
     u8 stripe;
 };
 
@@ -2368,9 +2403,8 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     if (!heap->visible)
         return;
     u32 window_gen = gpu_window_generation();
-    u32 per_chunk = heap->stride ? HEAP_WATCH_CHUNK / heap->stride : 0;
-    bool can_skip_id =
-        heap->written != nullptr && heap->chunk_gen != nullptr && per_chunk > 0 && heap->identity_count > 0;
+    bool can_skip_id = heap->written != nullptr && heap->stripe_gen != nullptr && heap->stripe_count > 0 &&
+                       heap->identity_count > 0 && heap->stride > 0;
 
     MirrorWork stack_work[256];
     MirrorWork* work = stack_work;
@@ -2378,7 +2412,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     u32 work_count = 0;
     u64 total_slots = 0;
 
-    auto push_work = [&](u32 first, u32 cnt, u32 desktop_first, u32 mark_chunk) {
+    auto push_work = [&](u32 first, u32 cnt, u32 desktop_first, u32 mark_stripe) {
         if (!cnt)
             return;
         if (work_count == work_cap) {
@@ -2397,7 +2431,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
             work_cap = new_cap;
         }
         u8 stripe = (u8)((desktop_first >> HEAP_SLOT_LOCK_SHIFT) & (HEAP_SLOT_LOCK_STRIPES - 1));
-        work[work_count++] = {first, cnt, desktop_first, mark_chunk, stripe};
+        work[work_count++] = {first, cnt, desktop_first, mark_stripe, stripe};
         total_slots += cnt;
     };
 
@@ -2415,24 +2449,25 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
         if (!cnt)
             continue;
         if (can_skip_id && use.desktop_first == use.first && use.first + cnt <= heap->identity_count) {
-            u32 c0 = use.first / per_chunk;
-            u32 c1 = (use.first + cnt - 1) / per_chunk;
-            for (u32 c = c0; c <= c1 && c < heap->watch_chunks; c++) {
+            u32 s0 = use.first >> HEAP_SLOT_LOCK_SHIFT;
+            u32 s1 = (use.first + cnt - 1) >> HEAP_SLOT_LOCK_SHIFT;
+            for (u32 s = s0; s <= s1 && s < heap->stripe_count; s++) {
+                u32 c = watch_chunk_for_stripe(heap, s);
                 s64 bit = (s64)(1ull << (c % 64));
-                bool dirty = (heap->written[c / 64] & bit) != 0;
-                if (!dirty && *(const volatile u32*)&heap->chunk_gen[c] == window_gen)
+                bool dirty = c < heap->watch_chunks && (heap->written[c / 64] & bit) != 0;
+                if (!dirty && *(const volatile u32*)&heap->stripe_gen[s] == window_gen)
                     continue;
-                u32 cfirst = c * per_chunk;
+                u32 sfirst = s << HEAP_SLOT_LOCK_SHIFT;
                 if (!dirty) {
-                    u32 cn = per_chunk;
-                    if (cn > heap->identity_count - cfirst)
-                        cn = heap->identity_count - cfirst;
-                    push_work(cfirst, cn, cfirst, c);
+                    u32 sn = HEAP_SLOT_LOCK_GRANULARITY;
+                    if (sn > heap->identity_count - sfirst)
+                        sn = heap->identity_count - sfirst;
+                    push_work(sfirst, sn, sfirst, s);
                 } else {
-                    u32 lo = use.first > cfirst ? use.first : cfirst;
-                    u32 cend = cfirst + per_chunk;
+                    u32 lo = use.first > sfirst ? use.first : sfirst;
+                    u32 send = sfirst + HEAP_SLOT_LOCK_GRANULARITY;
                     u32 uend = use.first + cnt;
-                    u32 hi = uend < cend ? uend : cend;
+                    u32 hi = uend < send ? uend : send;
                     if (hi > lo)
                         push_work(lo, hi - lo, lo, ~0u);
                 }
@@ -2482,10 +2517,11 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
 
     for (u32 i = 0; i < work_count; i++) {
         const MirrorWork& w = work[i];
-        if (w.mark_chunk != ~0u) {
-            s64 bit = (s64)(1ull << (w.mark_chunk % 64));
-            if ((heap->written[w.mark_chunk / 64] & bit) == 0 &&
-                *(const volatile u32*)&heap->chunk_gen[w.mark_chunk] == window_gen)
+        if (w.mark_stripe != ~0u) {
+            u32 c = watch_chunk_for_stripe(heap, w.mark_stripe);
+            s64 bit = (s64)(1ull << (c % 64));
+            if (c < heap->watch_chunks && (heap->written[c / 64] & bit) == 0 &&
+                *(const volatile u32*)&heap->stripe_gen[w.mark_stripe] == window_gen)
                 continue;
         }
         SRWLOCK* lock = heap_slot_lock(heap, w.desktop_first);
@@ -2499,14 +2535,14 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
             AcquireSRWLockExclusive(lock);
             held_lock = lock;
         }
-        u32 wg = w.mark_chunk != ~0u ? gpu_window_generation() : 0;
+        u32 wg = w.mark_stripe != ~0u ? gpu_window_generation() : 0;
         mirror_range(heap, w.first, w.count, w.desktop_first, &copy_batch, use_psb ? &psb : nullptr,
                      use_psb ? &sb : nullptr, &wc);
-        if (w.mark_chunk != ~0u) {
+        if (w.mark_stripe != ~0u) {
             flush_copy_batch(&copy_batch, heap->desktop_type);
             if (use_psb)
                 flush_pending_show(heap, &psb, &sb);
-            mark_chunk_synced(heap, w.mark_chunk, wg);
+            mark_stripe_synced(heap, w.mark_stripe, wg);
         }
     }
 

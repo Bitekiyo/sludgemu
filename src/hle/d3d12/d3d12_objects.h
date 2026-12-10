@@ -715,9 +715,10 @@ struct ConsoleDescriptorHeap {
     // write-watched in chunks (see console_descriptor_sync_written): a bit per chunk the title wrote since
     // its last mirror.
     volatile s64* written;
-    volatile u32*
-        chunk_gen; // gpu_window_generation() when each watched chunk was last fully mirrored (0: dirty)
+    volatile u32* stripe_gen; // gpu_window_generation() when each 512-slot identity stripe was last fully
+                              // mirrored (0: dirty)
     u32 watch_chunks;
+    u32 stripe_count;
     volatile long written_pending;
     // Writable host-alias page cache for watched identity slots (see console_descriptor_write_bytes):
     // avoids triggering HEAP_WATCH_CLIENT write-watch VEH faults when views.cpp writes console slots
