@@ -116,6 +116,7 @@ void ti_rt_emit(IrTranslator& x, u32 index) {
         IrVal tmax = as_float(x, input_value(x, q.tmax));
         IrVal tmin =
             q.tmin_reg != 0xFFFF ? as_float(x, input_value(x, q.tmin_reg)) : ir_const_f32(x.m, q.tmin_value);
+        IrVal mask = q.mask_reg != 0xFFFF ? x.band(input_value(x, q.mask_reg), x.k(0xFF)) : x.k(q.mask_value);
         IrVal key = input_value(x, q.tlas);
         IrVal structure = ti_heap_handle(x, structure_slot(x, key), structure_shape(), true);
         // Old values of the outputs, for the lanes that miss.
@@ -142,7 +143,7 @@ void ti_rt_emit(IrTranslator& x, u32 index) {
         ir_var_write(x.m, committed, x.k(0));
         ti_begin_guard(x, live);
         IrVal rq = x.rt_query[index][h];
-        IrVal args[12] = {rq,        structure, x.k(0),       x.k(0xFF),    origin[0],    origin[1],
+        IrVal args[12] = {rq,        structure, x.k(0),       mask,         origin[0],    origin[1],
                           origin[2], tmin,      direction[0], direction[1], direction[2], tmax};
         ir_dxop(x.m, DXOP_RayQuery_TraceRayInline, IR_VOID, args, 12);
         x.dx(DXOP_RayQuery_Proceed, IR_I1, rq);

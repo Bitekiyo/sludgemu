@@ -1040,6 +1040,112 @@ static void find_tmin(Scan& s, RtQuery& q) {
         query_fail(q, "no t min test found");
 }
 
+// The instance mask AND at `k` tests, if it is one: the register a mask was shifted into the top byte from
+// (s_lshl_b32 by 24; `*reg`, as it is before the loop), or with `constants`, a constant with the mask in its
+// top byte (`*value`). False if `k` is neither.
+static bool mask_and(Scan& s, RtQuery& q, u32 k, bool constants, u32* reg, u32* value) {
+    const Program& p = *s.p;
+    const RdnaInst& a = p.insts[k];
+    // Constant masks of a few bits compile to other tests of the dword's top bits: dword > 2^n - 1 (any of
+    // bits n-31), dword >> n, or a field of it.
+    u32 c0 = 0, c1 = 0, c2 = 0;
+    if (constants && a.num_src >= 2) {
+        bool k0 = operand_constant(a.src[0], &c0), k1 = operand_constant(a.src[1], &c1);
+        u32 n = 32;
+        if (a.op == OP_V_CMP_LT_U32 && k0 && !k1 && !(c0 & (c0 + 1)))
+            n = (u32)__builtin_popcount(c0); // c0 = 2^n - 1
+        else if (a.op == OP_V_CMP_GT_U32 && k1 && !k0 && !(c1 & (c1 + 1)))
+            n = (u32)__builtin_popcount(c1);
+        else if (a.op == OP_V_LSHRREV_B32 && k0 && !k1)
+            n = c0;
+        if (n >= 24 && n < 32) {
+            *reg = ~0u;
+            *value = (0xFFu << (n - 24)) & 0xFFu;
+            return true;
+        }
+        if (a.op == OP_V_BFE_U32 && a.num_src >= 3 && !k0 && k1 && operand_constant(a.src[2], &c2) &&
+            c1 >= 24 && c2 && c1 + c2 <= 32) {
+            *reg = ~0u;
+            *value = ((1u << c2) - 1) << (c1 - 24);
+            return true;
+        }
+    }
+    if ((a.op != OP_V_AND_B32 && a.op != OP_S_AND_B32) || a.num_src < 2)
+        return false;
+    for (u32 j = 0; j < 2; j++) {
+        u32 c;
+        if (operand_constant(a.src[j], &c)) {
+            if (constants && c && !(c & 0xFFFFFFu)) {
+                *reg = ~0u;
+                *value = c >> 24;
+                return true;
+            }
+            continue;
+        }
+        u32 r = operand_register(a.src[j]);
+        u32 defs[MAX_DEFS], by;
+        if (r == ~0u || reaching_defs(s, r, k, defs) != 1 || defs[0] == DEF_ENTRY)
+            continue;
+        const RdnaInst& shift = p.insts[defs[0]];
+        if (shift.op != OP_S_LSHL_B32 || !operand_constant(shift.src[1], &by) || by != 24)
+            continue;
+        u32 src = operand_register(shift.src[0]);
+        *reg = src == ~0u ? ~0u : entry_register(s, src, defs[0]);
+        if (*reg == ~0u)
+            query_fail(q, "the instance mask at 0x%x doesn't come from before the loop", shift.offset);
+        return *reg != ~0u;
+    }
+    return false;
+}
+
+// The instance inclusion mask: on reaching an instance node, the walk ANDs the instance's InstanceID-and-mask
+// dword with the mask in its top byte and skips the instance on 0. The mask is a register shifted by 24 from
+// one nothing in the loop writes, or a constant, which only an AND right after the loop's test of the node
+// type against 6 is taken for (others test sign bits and flags); every instance (0xFF) where the walk tests
+// none.
+static void find_mask(Scan& s, RtQuery& q) {
+    const Program& p = *s.p;
+    const RtFlow& f = *s.f;
+    q.mask_reg = 0xFFFF;
+    q.mask_value = 0xFF;
+    bool found = false;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!rt_loop_holds(f, q.loop, b))
+            continue;
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            const RdnaInst& test = p.insts[i];
+            u32 type;
+            bool instance_test = (test.op == OP_V_CMPX_EQ_U32 || test.op == OP_S_CMP_EQ_U32) &&
+                                 test.num_src >= 2 &&
+                                 ((operand_constant(test.src[0], &type) && type == SHADER_RT_INSTANCE_TYPE) ||
+                                  (operand_constant(test.src[1], &type) && type == SHADER_RT_INSTANCE_TYPE));
+            // An AND with a shifted register anywhere; one with a constant a few instructions past the test
+            // (past the branch on it).
+            u32 at = ~0u, reg = ~0u, value = 0;
+            if (mask_and(s, q, i, false, &reg, &value)) {
+                at = i;
+            } else if (instance_test) {
+                for (u32 k = i + 1; k < p.count && k <= i + 12 && rt_loop_holds(f, q.loop, p.block_of[k]);
+                     k++) {
+                    if (mask_and(s, q, k, true, &reg, &value)) {
+                        at = k;
+                        break;
+                    }
+                }
+            }
+            if (at == ~0u)
+                continue;
+            if (found && (reg == ~0u ? q.mask_reg != 0xFFFF || q.mask_value != value : q.mask_reg != reg))
+                query_fail(q, "instance masks differ at 0x%x", p.insts[at].offset);
+            if (reg == ~0u)
+                q.mask_value = (u8)value;
+            else
+                q.mask_reg = (u16)reg;
+            found = true;
+        }
+    }
+}
+
 // Liveness with each traversal region as one node: it reads its inputs, and everything live after it
 // (what it writes keeps its value from before on misses, the rest passes through), and its own blocks
 // read nothing else. Vector writes count as whole writes elsewhere, as if EXEC held every lane that
@@ -1267,6 +1373,8 @@ bool rt_analyze(const Translator& t, RtAnalysis& a) {
             find_ray(s, q);
         if (!q.failure[0])
             find_tmin(s, q);
+        if (!q.failure[0])
+            find_mask(s, q);
     }
     if (!region_liveness(t, a, a.live))
         return false;
@@ -1329,6 +1437,12 @@ void rt_report(const Translator& t, Text& out) {
                     put_register(out, q.tmin_reg);
                 } else {
                     out.put(" tmin 0x%x", q.tmin_value);
+                }
+                if (q.mask_reg != 0xFFFF) {
+                    out.put(" mask");
+                    put_register(out, q.mask_reg);
+                } else {
+                    out.put(" mask 0x%x", q.mask_value);
                 }
             }
             out.put(" out:");

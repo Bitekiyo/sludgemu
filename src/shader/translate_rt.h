@@ -89,6 +89,8 @@ struct RtQuery {
     u16 tlas;
     u16 tmin_reg; // 0xFFFF: t min is the constant tmin_value (float bits)
     u32 tmin_value;
+    u16 mask_reg; // the instance inclusion mask (low byte): 0xFFFF: the constant mask_value
+    u8 mask_value;
     RtOutput outputs[RT_MAX_OUTPUTS];
     u32 output_count;
     char failure[128]; // why the region can't be lifted, empty if it can
