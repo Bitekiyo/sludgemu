@@ -1164,7 +1164,7 @@ void ti_emit_one(IrTranslator& x, u32 i) {
         emit_lanes(x, in);
     x.lazy_vgpr_ok = false;
     t.write_all_lanes = false;
-    if (x.guard_join != IR_NO_BLOCK) {
+    if (x.guard_join != IR_NO_BLOCK && !x.in_exec_scope) {
         translator_fail(t, "IR: %s at 0x%x left a guard open", rdna_op_name(in.op), in.offset);
         return;
     }
@@ -1311,6 +1311,48 @@ static void tree_intervals(const u32* parent, u32 root, u32 nn, u32* tin, u32* t
     }
     free(cat); free(kids); free(fill); free(stack);
 }
+static bool scope_inst_ok(const IrTranslator& x, const RdnaInst& in, bool terminator) {
+    // Whether an instruction may emit inside a branch-guarded divergence scope: nothing that
+    // rewrites EXEC (the guard's condition would go stale), crosses lanes, opens its own
+    // guard, or orders wave-shared memory.
+    if (inst_writes_exec(in) || is_cmpx(in) || in.has_dpp || in.has_sdwa)
+        return false;
+    if (terminator && (in.op == OP_S_CBRANCH_VCCZ || in.op == OP_S_CBRANCH_VCCNZ ||
+                        in.op == OP_S_CBRANCH_EXECZ || in.op == OP_S_CBRANCH_EXECNZ))
+        return false;
+    RdnaEncoding base = rdna_op_encoding(in.op);
+    if (base == ENC_SOPP) {
+        if (terminator)
+            return true;
+        return in.op == OP_S_NOP || in.op == OP_S_WAITCNT || in.op == OP_S_WAITCNT_VSCNT ||
+               in.op == OP_S_WAITCNT_DEPCTR;
+    }
+    if (base == ENC_EXP || base == ENC_DS || is_image_atomic(in.op))
+        return false;
+    if ((base == ENC_MUBUF || base == ENC_MTBUF) &&
+        (in.mem.tfe || in.mem.lds || is_buffer_atomic(in.op)))
+        return false;
+    switch (in.op) {
+    case OP_V_READLANE_B32:
+    case OP_V_WRITELANE_B32:
+    case OP_V_READFIRSTLANE_B32:
+    case OP_V_SWAP_B32:
+    case OP_V_PERMLANE16_B32:
+    case OP_V_PERMLANEX16_B32:
+        return false;
+    default:
+        break;
+    }
+    for (u32 k = 0; k != in.num_src; k++) {
+        const RdnaOperand& s = in.src[k];
+        if (s.kind == OPND_SPECIAL &&
+            (s.reg == SRC_VCC_LO || s.reg == SRC_VCC_HI || s.reg == SRC_EXEC_LO || s.reg == SRC_EXEC_HI))
+            return false; // a mask read as bits cannot compute inside the branch
+    }
+    (void)x;
+    return true;
+}
+static bool capped_back_edge(const IrTranslator& x, u32 from, s32 to);
 static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     // Divergence scopes recovered from the program's control flow: dominators and
     // post-dominators (Cooper et al. over the reverse postorder, the reversed graph rooted
@@ -1322,6 +1364,9 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     if (!x.in_scope || !reached)
         return;
     const u32 NONE = ~0u;
+    if (x.scope_restore_arr)
+        for (u32 b = 0; b != n; b++)
+            x.scope_restore_arr[b] = NONE;
     u32* pred_at = (u32*)calloc(n + 1, sizeof(u32));
     u32* preds = (u32*)calloc(2 * n + 1, sizeof(u32));
     u32* idom = (u32*)malloc(sizeof(u32) * (n + 1));
@@ -1556,6 +1601,54 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
                             !(tout_p[bb] > tout_p[b]))
                             x.in_scope[bb] = 1;
                     }
+                    {
+                        bool ok = x.t.lanes == 1 && x.scope_restore_arr && x.scope_restore_arr[e] == NONE;
+                        u32 body_count = 0;
+                        if (ok && x.loop_cap && (x.loop_cap[e] || x.loop_cap[b]))
+                            ok = false;
+                        if (ok) {
+                            const Block& eb = p.blocks[e];
+                            for (u32 k = 0; k != 2; k++) {
+                                s32 s = eb.next[k];
+                                if (s >= 0 && capped_back_edge(x, e, s))
+                                    ok = false;
+                                if (s >= 0 && s != (s32)b) {
+                                    u32 su = (u32)s;
+                                    bool in_body = tin_d[su] != NONE && tin_p[su] != NONE &&
+                                                   !(tin_d[e] > tin_d[su]) && !(tout_d[su] > tout_d[e]) &&
+                                                   !(tin_p[b] > tin_p[su]) && !(tout_p[su] > tout_p[b]);
+                                    if (!in_body)
+                                        ok = false;
+                                }
+                            }
+                        }
+                        for (u32 bb = 0; bb != n; bb++) {
+                            if (bb == e || bb == b || tin_d[bb] == NONE || tin_p[bb] == NONE)
+                                continue;
+                            if (tin_d[e] == NONE || tin_p[b] == NONE || tin_d[e] > tin_d[bb] ||
+                                tout_d[bb] > tout_d[e] || tin_p[b] > tin_p[bb] || tout_p[bb] > tout_p[b])
+                                continue;
+                            body_count++;
+                            for (u32 k = pred_at[bb]; k != pred_at[bb + 1]; k++) {
+                                u32 q = preds[k];
+                                if (q == e || q == bb)
+                                    continue;
+                                if (tin_d[q] == NONE || tin_p[q] == NONE || tin_d[e] > tin_d[q] ||
+                                    tout_d[q] > tout_d[e] || tin_p[b] > tin_p[q] || tout_p[q] > tout_p[b])
+                                    ok = false;
+                            }
+                            const Block& bb_blk = p.blocks[bb];
+                            for (u32 i = bb_blk.first; i != bb_blk.end; i++)
+                                if (!scope_inst_ok(x, p.insts[i], i + 1 == bb_blk.end))
+                                    ok = false;
+                        }
+                        if (!body_count)
+                            ok = false;
+                        if (x.scope_restore_arr) {
+                            x.scope_restore_arr[e] = b;
+                            x.scope_ok_arr[e] = ok ? 1 : 0;
+                        }
+                    }
                     sdepth = found;
                 }
             }
@@ -1570,6 +1663,10 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     free(tin_d); free(tout_d); free(tin_p); free(tout_p);
 }
 static void emit_jump(IrTranslator& x, u32 b);
+static bool capped_back_edge(const IrTranslator& x, u32 from, s32 to);
+static void enter_loops(IrTranslator& x, u32 b);
+static IrBlock arm_target(IrTranslator& x, u32 b, s32 next, IrBlock* edge, bool skip_cap);
+static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next, bool skip_cap);
 static void emit_block_body(IrTranslator& x, u32 b);
 
 static bool dom_ancestor(const IrTranslator& x, u32 a, u32 b) {
@@ -1582,15 +1679,25 @@ static bool dom_ancestor(const IrTranslator& x, u32 a, u32 b) {
     return b == a;
 }
 
-static bool structured_sim(IrTranslator& x, u32 b, u32 stop, u32 header, u8* visited) {
+static bool structured_sim(IrTranslator& x, u32 b, u32 stop, u32 header) {
     // The structured walk over the block graph alone (see emit_structured_seq): covers b's
-    // region up to stop without revisiting a block. False on any shape it cannot emit.
+    // region up to stop; edges leaving the region are collected as labeled exits for the
+    // driver to continue from, instead of failing the shape. False only on a revisit.
     const Program& p = x.t.program;
     const u32 NONE = ~0u;
+    if (b == stop || b == NONE)
+        return true;
+    if (!dom_ancestor(x, header, b)) {
+        if (x.struct_seen[b] == 0) {
+            x.struct_seen[b] = 1;
+            x.struct_exits[x.struct_exit_count++] = b;
+        }
+        return true;
+    }
     while (b != stop && b != NONE && dom_ancestor(x, header, b)) {
-        if (visited[b])
-            return false;
-        visited[b] = 1;
+        if (x.struct_seen[b] == 2)
+            return true;
+        x.struct_seen[b] = 2;
         const Block& blk = p.blocks[b];
         s32 s0 = blk.next[0], s1 = blk.next[1];
         if (!(s0 >= 0))
@@ -1598,15 +1705,27 @@ static bool structured_sim(IrTranslator& x, u32 b, u32 stop, u32 header, u8* vis
         if (!(s1 >= 0) || s1 == s0) {
             if ((u32)s0 == header)
                 return true;
+            if (!dom_ancestor(x, header, (u32)s0)) {
+                if (x.struct_seen[s0] == 0) {
+                    x.struct_seen[s0] = 1;
+                    x.struct_exits[x.struct_exit_count++] = (u32)s0;
+                }
+                return true;
+            }
             b = (u32)s0;
             continue;
         }
         u32 join = x.ipdom_arr[b];
-        if (join == NONE || join == b || join >= p.block_count)
+        if (join == NONE || join == b || join >= p.block_count) {
+            if (!structured_sim(x, (u32)s0, NONE, header))
+                return false;
+            if (!structured_sim(x, (u32)s1, NONE, header))
+                return false;
+            return true;
+        }
+        if (!structured_sim(x, (u32)s0, join, header))
             return false;
-        if (!structured_sim(x, (u32)s0, join, header, visited))
-            return false;
-        if (!structured_sim(x, (u32)s1, join, header, visited))
+        if (!structured_sim(x, (u32)s1, join, header))
             return false;
         b = join;
     }
@@ -1614,53 +1733,155 @@ static bool structured_sim(IrTranslator& x, u32 b, u32 stop, u32 header, u8* vis
 }
 static bool structured_cover(IrTranslator& x, const u32* rpo, u32 reached) {
     // Whether the structured walk covers exactly the reached blocks, simulated on the graph
-    // first so emission never meets a shape it cannot represent. Anything else (capped
-    // loops, mesh, breaks) keeps the reverse-postorder emission.
+    // first (labeled exits included) so emission never meets a shape it cannot represent.
+    // Anything else (mesh, break-at-cap) keeps the reverse-postorder emission.
     const char* env = getenv("SLUDGE_STRUCTURED_EMIT");
     if (!env || !*env || x.t.info->stage == SHADER_MESH || !x.idom_arr || !x.ipdom_arr ||
-        x.break_at_cap)
+        x.break_at_cap || x.t.keep_exec_guards)
         return false;
-    u8* visited = (u8*)calloc(x.t.program.block_count + 1, 1);
-    if (!visited)
+    x.struct_seen = (u8*)calloc(x.t.program.block_count + 1, 1);
+    x.struct_exits = (u32*)malloc(sizeof(u32) * (x.t.program.block_count + 1));
+    x.struct_exit_count = 0;
+    if (!x.struct_seen || !x.struct_exits) {
+        free(x.struct_seen); free(x.struct_exits);
+        x.struct_seen = nullptr; x.struct_exits = nullptr;
         return false;
-    bool ok = structured_sim(x, 0, ~0u, 0, visited);
+    }
+    bool ok = structured_sim(x, 0, ~0u, 0);
+    for (u32 i = 0; i != x.struct_exit_count && ok; i++) {
+        u32 b = x.struct_exits[i];
+        if (x.struct_seen[b] == 1)
+            ok = structured_sim(x, b, ~0u, 0);
+    }
     u32 seen = 0;
     for (u32 i = 0; i != reached; i++)
-        seen += visited[rpo[i]];
-    free(visited);
+        if (x.struct_seen[rpo[i]] == 2)
+            seen++;
+    free(x.struct_seen); free(x.struct_exits);
+    x.struct_seen = nullptr; x.struct_exits = nullptr;
     return ok && seen == reached;
 }
 
 static void emit_structured_seq(IrTranslator& x, u32 b, u32 stop, u32 header) {
     // Structured emission walk: blocks in nested sequence/if order instead of flat RPO. The
     // terminators (emit_jump) and per-block bodies are the legacy ones, so edge conversions
-    // and sealing behave as before; only the visiting order is structured.
+    // and sealing behave as before; only the visiting order is structured. Edges leaving the
+    // region collect as labeled exits for structured_emit_all to continue from.
     const Program& p = x.t.program;
     const u32 NONE = ~0u;
+    if (b == stop || b == NONE || x.t.failed)
+        return;
+    if (x.struct_guard_depth && b == x.struct_guard_stack[x.struct_guard_depth - 1]) {
+        x.struct_guard_depth--;
+        x.guard_join = x.struct_guard_depth ? x.block_ir[x.struct_guard_stack[x.struct_guard_depth - 1]]
+                                            : IR_NO_BLOCK;
+        x.in_exec_scope = x.struct_guard_depth != 0;
+    }
+    if (!dom_ancestor(x, header, b)) {
+        if (x.struct_seen[b] == 0) {
+            x.struct_seen[b] = 1;
+            x.struct_exits[x.struct_exit_count++] = b;
+        }
+        return;
+    }
     while (b != stop && b != NONE && dom_ancestor(x, header, b) && !x.t.failed) {
+        if (x.struct_guard_depth && b == x.struct_guard_stack[x.struct_guard_depth - 1]) {
+            x.struct_guard_depth--;
+            x.guard_join = x.struct_guard_depth ? x.block_ir[x.struct_guard_stack[x.struct_guard_depth - 1]]
+                                                : IR_NO_BLOCK;
+            x.in_exec_scope = x.struct_guard_depth != 0;
+        }
+        if (x.struct_seen[b] == 2)
+            return;
+        x.struct_seen[b] = 2;
         ir_set_block(x.m, x.block_ir[b]);
         emit_block_body(x, b);
         if (x.t.failed)
             return;
+        bool jumped = false;
+        if (x.scope_ok_arr && x.scope_ok_arr[b] && x.struct_guard_depth != 64) {
+            u32 R = x.scope_restore_arr[b];
+            enter_loops(x, b);
+            IrVal cond = ti_exec_cond(x);
+            IrBlock eR;
+            IrBlock arm_r = arm_target(x, b, (s32)R, &eR, true);
+            IrBlock body_entry = ir_block(x.m);
+            ir_cbr(x.m, cond, body_entry, arm_r);
+            ir_seal(x.m, body_entry);
+            fill_edge(x, b, eR, (s32)R, true);
+            ir_set_block(x.m, body_entry);
+            emit_jump(x, b);
+            if (x.t.failed)
+                return;
+            x.struct_guard_stack[x.struct_guard_depth++] = R;
+            x.guard_join = x.block_ir[R];
+            x.in_exec_scope = true;
+            jumped = true;
+        }
         const Block& blk = p.blocks[b];
         s32 s0 = blk.next[0], s1 = blk.next[1];
         if (!(s0 >= 0)) {
-            emit_jump(x, b);
+            if (!jumped)
+                emit_jump(x, b);
             return;
         }
         if (!(s1 >= 0) || s1 == s0) {
-            emit_jump(x, b);
+            if (!jumped)
+                emit_jump(x, b);
             if ((u32)s0 == header)
                 return;
+            if (!dom_ancestor(x, header, (u32)s0)) {
+                if (x.struct_seen[s0] == 0) {
+                    x.struct_seen[s0] = 1;
+                    x.struct_exits[x.struct_exit_count++] = (u32)s0;
+                }
+                return;
+            }
             b = (u32)s0;
             continue;
         }
         u32 join = x.ipdom_arr[b];
-        emit_jump(x, b);
+        if (!jumped)
+            emit_jump(x, b);
+        if (join == NONE || join == b || join >= p.block_count) {
+            emit_structured_seq(x, (u32)s0, NONE, header);
+            emit_structured_seq(x, (u32)s1, NONE, header);
+            return;
+        }
         emit_structured_seq(x, (u32)s0, join, header);
         emit_structured_seq(x, (u32)s1, join, header);
         b = join;
     }
+}
+
+static void structured_emit_all(IrTranslator& x) {
+    // The structured walk driver: the entry sequence, then each labeled exit in turn.
+    x.struct_seen = (u8*)calloc(x.t.program.block_count + 1, 1);
+    x.struct_exits = (u32*)malloc(sizeof(u32) * (x.t.program.block_count + 1));
+    x.struct_exit_count = 0;
+    if (!x.struct_seen || !x.struct_exits) {
+        free(x.struct_seen); free(x.struct_exits);
+        x.struct_seen = nullptr; x.struct_exits = nullptr;
+        translator_fail(x.t, "out of memory");
+        return;
+    }
+    x.struct_guard_depth = 0;
+    x.guard_join = IR_NO_BLOCK;
+    x.in_exec_scope = false;
+    emit_structured_seq(x, 0, ~0u, 0);
+    for (u32 i = 0; i != x.struct_exit_count && !x.t.failed; i++) {
+        u32 b = x.struct_exits[i];
+        if (x.struct_seen[b] == 1) {
+            x.struct_guard_depth = 0;
+            x.guard_join = IR_NO_BLOCK;
+            x.in_exec_scope = false;
+            emit_structured_seq(x, b, ~0u, 0);
+        }
+    }
+    if (x.t.failed)
+        x.t.lane_check_failed = true;
+    free(x.struct_seen); free(x.struct_exits);
+    x.struct_seen = nullptr; x.struct_exits = nullptr;
 }
 
 // A block's instructions (emit_block); t.tags ends as the state where it ends.
@@ -2358,6 +2579,8 @@ static bool build(IrTranslator& x) {
     x.lds_written_at = (u8*)calloc(p.block_count + 1, 1);
     x.no_barrier = (u8*)calloc(p.block_count + 1, 1);
     x.in_scope = (u8*)calloc(p.block_count + 1, 1);
+    x.scope_restore_arr = (u32*)malloc(sizeof(u32) * (p.block_count + 1));
+    x.scope_ok_arr = (u8*)calloc(p.block_count + 1, 1);
     if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !x.loop_cap || !x.loop_counter ||
         !x.rpo_index || !x.lds_written_at || !analyze_scc(x)) {
         free(rpo);
@@ -2460,7 +2683,7 @@ static bool build(IrTranslator& x) {
     ir_br(m, x.block_ir[0]);
     edge_done(x, 0);
     if (structured_cover(x, rpo, reached)) {
-        emit_structured_seq(x, 0, ~0u, 0);
+        structured_emit_all(x);
     } else {
         for (u32 i = 0; i != reached && !t.failed; i++) {
             u32 b = rpo[i];
@@ -2557,6 +2780,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->lds_written_at);
     free(x->no_barrier);
     free(x->in_scope);
+    free(x->scope_restore_arr);
+    free(x->scope_ok_arr);
     free(x->idom_arr);
     free(x->ipdom_arr);
     free(x->scc_live_after);
