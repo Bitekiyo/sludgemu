@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "algorithm"
 #include <windows.h>
 
 #include <d3d12.h>
@@ -1109,6 +1110,439 @@ static int ir_gpu(const char* dir, bool verbose) {
     return pipelines == programs ? 0 : 2;
 }
 
+// --- ir-run ----------------------------------------------------------------------------------------
+// Like ir-gpu, plus: each compute pipeline that can be made is also dispatched on dummy buffers
+// between two GPU timestamps, so a dump's per-stage costs (translate, lower, driver PSO creation,
+// GPU execution, CPU record/submit) can be compared without launching the title. Programs whose
+// root signature the runtime shape can't hold (typed resources etc.) are counted, not run.
+struct RunRow {
+    char key[32];
+    f64 translate_ms, lower_ms, pso_ms, gpu_us, cpu_us;
+    u32 instructions, dxil_bytes;
+};
+
+static int ir_run(const char* dir, bool verbose, const char* csv_path) {
+    static FailureCount failures[512];
+    u32 kinds = 0;
+    ID3D12Device* device = nullptr;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+        fprintf(stderr, "no D3D12 device\n");
+        return 1;
+    }
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_6};
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
+        std::min(sm.HighestShaderModel, D3D_SHADER_MODEL_6_6) != D3D_SHADER_MODEL_6_6) {
+        fprintf(stderr, "no shader model 6.6\n");
+        device->Release();
+        return 1;
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS17 o17 = {};
+    bool unnormalized_ok =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS17, &o17, sizeof(o17))) &&
+        o17.NonNormalizedCoordinateSamplersSupported;
+    HMODULE dxil = LoadLibraryW(L"dxil.dll");
+    DxcCreateInstanceProc create =
+        dxil ? (DxcCreateInstanceProc)GetProcAddress(dxil, "DxcCreateInstance") : nullptr;
+    IDxcValidator* validator = nullptr;
+    if (!create || FAILED(create(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
+        fprintf(stderr, "no dxil.dll\n");
+        device->Release();
+        return 1;
+    }
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12QueryHeap* qheap = nullptr;
+    ID3D12Resource* readback = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE fevent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    ID3D12Resource* srv_buf = nullptr;
+    ID3D12Resource* uav_buf = nullptr;
+    u64 freq = 0;
+    u64 fence_seq = 0;
+    bool gpu_ok = false;
+    {
+        D3D12_COMMAND_QUEUE_DESC qd = {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        gpu_ok = SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+                 SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          IID_PPV_ARGS(&alloc))) &&
+                 SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                                     IID_PPV_ARGS(&list)));
+        if (gpu_ok)
+            list->Close();
+        if (gpu_ok) {
+            D3D12_QUERY_HEAP_DESC qhd = {};
+            qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qhd.Count = 2;
+            gpu_ok = SUCCEEDED(device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&qheap)));
+        }
+        if (gpu_ok) {
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = 2 * sizeof(u64);
+            rd.Height = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_UNKNOWN;
+            rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            gpu_ok = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                              IID_PPV_ARGS(&readback)));
+        }
+        if (gpu_ok) {
+            const SIZE_T buf_bytes = 4u * 1024 * 1024;
+            for (int w = 0; w != 2 && gpu_ok; w++) {
+                D3D12_HEAP_PROPERTIES hp = {};
+                hp.Type = w == 0 ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd = {};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = buf_bytes;
+                rd.Height = 1;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.Format = DXGI_FORMAT_UNKNOWN;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                rd.Flags = w == 0 ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                ID3D12Resource** dst = w == 0 ? &srv_buf : &uav_buf;
+                D3D12_RESOURCE_STATES state = w == 0 ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                                     : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                gpu_ok = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state,
+                                                                  nullptr, IID_PPV_ARGS(dst)));
+                if (gpu_ok) {
+                    u8* mapped = nullptr;
+                    if (SUCCEEDED((*dst)->Map(0, nullptr, (void**)&mapped))) {
+                        memset(mapped, 0, buf_bytes);
+                        (*dst)->Unmap(0, nullptr);
+                    }
+                }
+            }
+        }
+        gpu_ok = gpu_ok && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+                 fevent != nullptr;
+        if (gpu_ok)
+            gpu_ok = SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq != 0;
+    }
+    if (!gpu_ok)
+        fprintf(stderr,
+                "GPU timing setup failed (queue %p list %p qheap %p readback %p srv %p uav %p fence %p "
+                "freq %llu removed 0x%08lx)\n",
+                (void*)queue, (void*)list, (void*)qheap, (void*)readback, (void*)srv_buf, (void*)uav_buf,
+                (void*)fence, (unsigned long long)freq,
+                (unsigned long)device->GetDeviceRemovedReason());
+    auto wait_fence = [&](u32 ms) -> bool {
+        if (!fence || FAILED(queue->Signal(fence, ++fence_seq)))
+            return false;
+        if (FAILED(fence->SetEventOnCompletion(fence_seq, fevent)))
+            return false;
+        return WaitForSingleObject(fevent, ms) == WAIT_OBJECT_0;
+    };
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        if (fence) fence->Release();
+        if (readback) readback->Release();
+        if (qheap) qheap->Release();
+        if (list) list->Release();
+        if (alloc) alloc->Release();
+        if (queue) queue->Release();
+        if (srv_buf) srv_buf->Release();
+        if (uav_buf) uav_buf->Release();
+        if (fevent) CloseHandle(fevent);
+        validator->Release();
+        device->Release();
+        return 1;
+    }
+    IrModule* ir = ir_create();
+    DxilLowering* lowering = dxil_lowering_create();
+    static IrShaderDesc desc;
+    TranslatedShader out = {};
+    RunRow* rows = nullptr;
+    u32 row_count = 0, row_cap = 0;
+    u32 programs = 0, translated = 0, lowered = 0, valid = 0, pipelines = 0, dispatched = 0;
+    u32 dispatch_failed = 0;
+    u64 dxil_bytes = 0, instructions = 0;
+    f64 translate_time = 0, lower_time = 0, lower_max = 0, pipeline_time = 0;
+    f64 gpu_time_us = 0, cpu_time_us = 0;
+    bool device_gone = false;
+    do {
+        char key[32] = {};
+        snprintf(key, sizeof(key), "%.16s", fd.cFileName);
+        ShaderInfo info;
+        u8* code = nullptr;
+        u32 size = 0;
+        if (!load_dump(dir, key, &info, &code, &size))
+            continue;
+        if (info.stage != SHADER_COMPUTE) {
+            free(code);
+            continue;
+        }
+        programs++;
+        char error[256] = {};
+        f64 translate_ms = 0, lower_ms = 0, pso_ms = 0, gpu_us = 0, cpu_us = 0;
+        u32 prog_instructions = 0, prog_bytes = 0;
+        bool made_pso = false;
+        {
+            f64 t0 = seconds_now();
+            bool ok = shader_translate_ir(code, size, info, g_target, ir, &desc, &out);
+            translate_ms = (seconds_now() - t0) * 1e3;
+            free(code);
+            if (!ok) {
+                snprintf(error, sizeof(error), "IR front end: %s", out.error);
+            } else {
+                translated++;
+                translate_time += translate_ms;
+                if (!ir_verify(ir, error, sizeof(error))) {
+                    char why[256];
+                    snprintf(why, sizeof(why), "ir_verify: %s", error);
+                    memcpy(error, why, sizeof(error));
+                }
+            }
+        }
+        bool ok = error[0] == 0;
+        DxilBytes bytes;
+        if (ok) {
+            f64 t0 = seconds_now();
+            ok = dxil_from_ir(lowering, ir, desc.desc, DXIL_HASH_RETAIL, &bytes, error, sizeof(error));
+            lower_ms = (seconds_now() - t0) * 1e3;
+            if (ok) {
+                lowered++;
+                lower_time += lower_ms;
+                lower_max = std::max(lower_max, lower_ms);
+                DxilLoweringStats stats = dxil_lowering_stats(lowering);
+                prog_instructions = stats.instructions;
+                prog_bytes = bytes.size;
+                instructions += stats.instructions;
+                dxil_bytes += bytes.size;
+            } else {
+                char why[256];
+                snprintf(why, sizeof(why), "lowering: %s", error);
+                memcpy(error, why, sizeof(error));
+            }
+        }
+        if (ok) {
+            ok = validate_dxil(validator, bytes, error, sizeof(error));
+            valid += ok;
+        }
+        ID3D12RootSignature* root = nullptr;
+        ID3D12PipelineState* pso = nullptr;
+        if (ok)
+            ok = make_root_signature(device, desc.desc, out, unnormalized_ok, &root, error, sizeof(error));
+        if (ok) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+            pd.pRootSignature = root;
+            pd.CS.pShaderBytecode = bytes.data;
+            pd.CS.BytecodeLength = bytes.size;
+            f64 t0 = seconds_now();
+            HRESULT hr = device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+            pso_ms = (seconds_now() - t0) * 1e3;
+            pipeline_time += pso_ms;
+            if (SUCCEEDED(hr)) {
+                pipelines++;
+                made_pso = true;
+            } else {
+                snprintf(error, sizeof(error), "CreateComputePipelineState failed (0x%08lx)",
+                         (unsigned long)hr);
+                ok = false;
+                if (hr == DXGI_ERROR_DEVICE_REMOVED)
+                    device_gone = true;
+            }
+        }
+        if (ok && gpu_ok && !device_gone) {
+            auto record = [&](bool timed) -> bool {
+                static u32 zeros[8192];
+                if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, pso)))
+                    return false;
+                list->SetPipelineState(pso);
+                list->SetComputeRootSignature(root);
+                u32 param = 0;
+                for (u32 i = 0; i != desc.desc.resource_count; i++) {
+                    const DxilResource& r = desc.desc.resources[i];
+                    if (r.resource_class == DXIL_CLASS_SAMPLER)
+                        continue;
+                    if (r.resource_class == DXIL_CLASS_CBV) {
+                        u32 n = r.size / 4;
+                        if ((n >> 13) != 0)
+                            return false;
+                        list->SetComputeRoot32BitConstants(param, n, zeros, 0);
+                    } else if (r.resource_class == DXIL_CLASS_SRV) {
+                        list->SetComputeRootShaderResourceView(param, srv_buf->GetGPUVirtualAddress());
+                    } else if (r.resource_class == DXIL_CLASS_UAV) {
+                        list->SetComputeRootUnorderedAccessView(param, uav_buf->GetGPUVirtualAddress());
+                    } else {
+                        return false;
+                    }
+                    param++;
+                }
+                if (timed)
+                    list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for (u32 k = 0; k != 10; k++)
+                    list->Dispatch(16, 16, 1);
+                if (timed)
+                    list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                return SUCCEEDED(list->Close());
+            };
+            bool ran = record(false);
+            if (ran) {
+                ID3D12CommandList* lists[] = {list};
+                queue->ExecuteCommandLists(1, lists);
+                ran = wait_fence(5000);
+            }
+            if (ran) {
+                f64 c0 = seconds_now();
+                ran = record(true);
+                if (ran) {
+                    ID3D12CommandList* lists[] = {list};
+                    queue->ExecuteCommandLists(1, lists);
+                }
+                cpu_us = (seconds_now() - c0) * 1e6 / 10.0;
+            }
+            if (ran)
+                ran = wait_fence(30000);
+            if (ran) {
+                ran = SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc, pso));
+                if (ran) {
+                    list->ResolveQueryData(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+                    ran = SUCCEEDED(list->Close());
+                }
+                if (ran) {
+                    ID3D12CommandList* lists[] = {list};
+                    queue->ExecuteCommandLists(1, lists);
+                    ran = wait_fence(5000);
+                }
+            }
+            if (ran) {
+                u64 ts[2] = {};
+                u8* mapped = nullptr;
+                if (SUCCEEDED(readback->Map(0, nullptr, (void**)&mapped))) {
+                    memcpy(ts, mapped, sizeof(ts));
+                    readback->Unmap(0, nullptr);
+                    if (ts[1] != ts[0]) {
+                        gpu_us = (f64)(ts[1] - ts[0]) * 1e6 / (f64)freq / 10.0;
+                        dispatched++;
+                        gpu_time_us += gpu_us;
+                        cpu_time_us += cpu_us;
+                    } else {
+                        ran = false;
+                    }
+                } else {
+                    ran = false;
+                }
+            }
+            if (!ran) {
+                dispatch_failed++;
+                device_gone = device->GetDeviceRemovedReason() != S_OK;
+                if (verbose)
+                    printf("%s: dispatch failed (device removed: %s)\n", key,
+                           device_gone ? "yes" : "no");
+            }
+        }
+        if (made_pso) {
+            if (row_count == row_cap) {
+                row_cap = row_cap == 0 ? 256 : row_cap * 2;
+                rows = (RunRow*)realloc(rows, row_cap * sizeof(RunRow));
+            }
+            RunRow& row = rows[row_count++];
+            memcpy(row.key, key, sizeof(row.key));
+            row.translate_ms = translate_ms;
+            row.lower_ms = lower_ms;
+            row.pso_ms = pso_ms;
+            row.gpu_us = gpu_us;
+            row.cpu_us = cpu_us;
+            row.instructions = prog_instructions;
+            row.dxil_bytes = prog_bytes;
+        }
+        if (pso)
+            pso->Release();
+        if (root)
+            root->Release();
+        bytes.release();
+        if (!ok) {
+            count_failure(failures, &kinds, error, key);
+            if (verbose)
+                printf("%s: %s\n", key, error);
+        }
+    } while (!device_gone && FindNextFileA(find, &fd));
+    FindClose(find);
+    out.hlsl.release();
+    dxil_lowering_destroy(lowering);
+    ir_destroy(ir);
+    if (fence) fence->Release();
+    if (readback) readback->Release();
+    if (qheap) qheap->Release();
+    if (list) list->Release();
+    if (alloc) alloc->Release();
+    if (queue) queue->Release();
+    if (srv_buf) srv_buf->Release();
+    if (uav_buf) uav_buf->Release();
+    if (fevent) CloseHandle(fevent);
+    validator->Release();
+    device->Release();
+    printf("%u compute programs: %u translate to IR, %u lower to DXIL, %u validate, %u make pipelines, "
+           "%u dispatched (%u dispatch failures)\n",
+           programs, translated, lowered, valid, pipelines, dispatched, dispatch_failed);
+    if (translated)
+        printf("  translate %.3f ms per program on average\n", translate_time * 1e3 / translated / 1e3);
+    if (lowered)
+        printf("  lowering %.3f ms per program on average, %.2f ms at most; %.1f DXIL instructions and %.0f "
+               "container bytes per program\n",
+               lower_time / lowered, lower_max, (f64)instructions / lowered, (f64)dxil_bytes / lowered);
+    if (pipelines)
+        printf("  pipeline creation (driver) %.3f ms per program on average\n",
+               pipeline_time / pipelines);
+    if (dispatched)
+        printf("  GPU dispatch %.2f us per dispatch on average (10 per timed batch, 16x16 groups); "
+               "CPU record+submit %.2f us per dispatch\n",
+               gpu_time_us / dispatched, cpu_time_us / dispatched);
+    if (row_count != 0) {
+        u32 picks[10] = {};
+        u32 shown = std::min(row_count, 10u);
+        printf("  slowest GPU dispatches:\n");
+        for (u32 k = 0; k != shown; k++) {
+            u32 best = 0;
+            f64 best_us = -1;
+            for (u32 i = 0; i != row_count; i++) {
+                bool taken = false;
+                for (u32 j = 0; j != k; j++)
+                    taken = taken || picks[j] == i;
+                if (taken)
+                    continue;
+                if (rows[i].gpu_us == std::max(rows[i].gpu_us, best_us) && rows[i].gpu_us != best_us) {
+                    best = i;
+                    best_us = rows[i].gpu_us;
+                }
+            }
+            picks[k] = best;
+            printf("    %s: %.1f us per dispatch (translate %.2f ms, lower %.2f ms, PSO %.2f ms)\n",
+                   rows[best].key, rows[best].gpu_us, rows[best].translate_ms, rows[best].lower_ms,
+                   rows[best].pso_ms);
+        }
+    }
+    if (csv_path) {
+        FILE* csv = fopen(csv_path, "w");
+        if (csv) {
+            fprintf(csv, "key,translate_ms,lower_ms,pso_ms,gpu_us,cpu_us,instructions,dxil_bytes\n");
+            for (u32 i = 0; i != row_count; i++)
+                fprintf(csv, "%s,%.4f,%.4f,%.4f,%.3f,%.3f,%u,%u\n", rows[i].key, rows[i].translate_ms,
+                        rows[i].lower_ms, rows[i].pso_ms, rows[i].gpu_us, rows[i].cpu_us,
+                        rows[i].instructions, rows[i].dxil_bytes);
+            fclose(csv);
+        }
+    }
+    free(rows);
+    if (kinds) {
+        printf("  failures by reason:\n");
+        print_failures(failures, kinds, 40);
+    }
+    return dispatched == pipelines && pipelines == programs ? 0 : 2;
+}
+
 // --- pipelines ---------------------------------------------------------------------------------------
 
 // Distinct values (as text) with how many pipelines have each, for the pipelines report.
@@ -1408,6 +1842,17 @@ int main(int argc, char** argv) {
     }
     if (argc >= 3 && strcmp(argv[1], "ir-gpu") == 0)
         return ir_gpu(argv[2], argc >= 4 && strcmp(argv[3], "-v") == 0);
+    if (argc >= 3 && strcmp(argv[1], "ir-run") == 0) {
+        bool verbose = false;
+        const char* csv = nullptr;
+        for (int i = 3; i != argc; i++) {
+            if (strcmp(argv[i], "-v") == 0)
+                verbose = true;
+            else if (strcmp(argv[i], "-o") == 0 && i + 1 != argc)
+                csv = argv[++i];
+        }
+        return ir_run(argv[2], verbose, csv);
+    }
     if (argc >= 4 && strcmp(argv[1], "ir-dump") == 0)
         return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
     if (argc >= 3 && strcmp(argv[1], "lane-diff") == 0)
@@ -1419,6 +1864,6 @@ int main(int argc, char** argv) {
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
             "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] [--stage cs|ms] | ir-dump <dir> <key> "
             "[--stub-memory] | "
-            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--stages cvpm] [--dxc] [--pso] [-r <runs>] [-v]\n");
+            "ir-gpu dir [-v] | ir-run dir [-v] [-o csv] | dxil-all dir [out] [--stages cvpm] [--dxc] [--pso] [-r runs] [-v]\n");
     return 1;
 }
