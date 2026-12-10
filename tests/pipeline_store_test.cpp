@@ -293,8 +293,8 @@ void test_pipeline_store() {
     }
 
     // Cross-generation content-addressed reuse: switch to generation G2 under the same cache root.
-    // key_a (unchanged DXIL) is reused directly from the shared store; key_b with modified DXIL (da)
-    // is refused by digest check, recompiled, and cached anew.
+    // key_a (unchanged DXIL) is reused directly from the shared store; key_b holds db's blob, so da is
+    // refused by digest check under key_b but the identical description is reused from key_a's blob.
     const u64 generation2 = 0x6207E6207E6207E6ull;
     pipeline_store_close();
     shader_cache_close();
@@ -302,7 +302,7 @@ void test_pipeline_store() {
     pipeline_store_open(driver);
     CHECK(pipeline_store_has(key_a) && pipeline_store_has(key_b));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
-    CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_REFUSED);
+    CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_FROM_STORE); // digest reuse across keys
     CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_FROM_STORE);
 
     // Legacy per-generation migration: place a kept .pso under <generation3>\pipelines\<driver>\ and
@@ -312,7 +312,13 @@ void test_pipeline_store() {
     wchar_t shared_mig[MAX_PATH], legacy_root[MAX_PATH], legacy_drv[MAX_PATH], legacy_mig[MAX_PATH];
     _snwprintf(shared_mig, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
                (unsigned long long)driver, (unsigned long long)key_mig);
-    CHECK(make(g.device, da, key_mig, &origin) && origin == PIPELINE_COMPILED);
+    IDxcBlob* c =
+        compile_cs("RWByteAddressBuffer o : register(u0);\n"
+                   "[numthreads(16, 1, 1)] void main(uint i : SV_DispatchThreadID) { o.Store(i * 2, i + 7); }\n");
+    CHECK(c);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC dc = da;
+    dc.CS = {c->GetBufferPointer(), c->GetBufferSize()};
+    CHECK(make(g.device, dc, key_mig, &origin) && origin == PIPELINE_COMPILED);
     pipeline_store_close();
     shader_cache_close();
     CHECK(shader_cache_open(root, generation3));
@@ -335,6 +341,8 @@ void test_pipeline_store() {
     remove_tree(root);
     signature->Release();
     a->Release();
+    if (c)
+        c->Release();
     b->Release();
     gpu_release(g);
 }
