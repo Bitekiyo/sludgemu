@@ -993,6 +993,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
                   recorded_dispatched, undispatched_deferred, recorded_recipes);
         free(w.entries);
         free(w.recipes);
+        shader_programs_shrink_dxil();
         return; // the warm log stays open: the title's process notes the pipelines it makes
     }
     if (undispatched_deferred)
@@ -1036,6 +1037,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
               c.unflushed, g.unflushed);
     if (open && (c.made || g.made))
         gpu_reopen_device();
+    shader_programs_shrink_dxil();
     if (!open) {
         LOG_I("gpu", "pipeline warm-up: window closed; quitting");
         log_shutdown();
