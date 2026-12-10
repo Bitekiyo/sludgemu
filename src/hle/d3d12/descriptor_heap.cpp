@@ -1856,6 +1856,14 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     if (r && !psb && !show_record(heap, desktop_index, id, t, raw_id))
         r = nullptr;
+    if (seen) {
+        seen->address = id;
+        seen->records = SEEN_RECORD;
+        if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
+            memcpy(seen->tail, console + 16, 16);
+        seen->generation = r ? 1 : 0; // a null view is written again, the record may be named anew
+        seen->epoch = r ? rec_epoch : 0;
+    }
     if (r) {
         push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, view_record_index(raw_id)), seen, id);
         write_shadow(heap, desktop_index, console, r->key.bits);
@@ -1869,14 +1877,6 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word), seen, id);
         write_shadow(heap, desktop_index, console, nullptr);
         queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
-    }
-    if (seen) {
-        seen->address = id;
-        seen->records = SEEN_RECORD;
-        if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
-            memcpy(seen->tail, console + 16, 16);
-        seen->generation = r ? 1 : 0; // a null view is written again, the record may be named anew
-        seen->epoch = r ? rec_epoch : 0;
     }
     return true;
 }
@@ -1922,6 +1922,12 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
     bool null_view = seen && seen->generation && seen->records == SEEN_DATA;
     if (null_view && seen->address == fingerprint)
         return false;
+    if (seen) {
+        seen->address = fingerprint;
+        seen->records = SEEN_DATA;
+        seen->generation = 1;
+        seen->epoch = 0;
+    }
     if (!null_view) {
         u64 q0, q1;
         memcpy(&q0, console, 8);
@@ -1938,12 +1944,6 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
     }
     write_shadow(heap, desktop_index, console, nullptr);
     queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
-    if (seen) {
-        seen->address = fingerprint;
-        seen->records = SEEN_DATA;
-        seen->generation = 1;
-        seen->epoch = 0;
-    }
     return true;
 }
 
@@ -1974,7 +1974,7 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
                 if (pr && pr->hash == hash && pr->key.bits[0] == key.bits[0] &&
                     pr->key.resource == key.resource && memcmp(&pr->key, &key, sizeof(ViewKey)) == 0) {
                     u32 prev_gen = (u32)(prev_raw >> 32);
-                    if (pr->generation == prev_gen && pr->state == VIEW_RECORD_LIVE &&
+                    if (view_record_generation(pr) == prev_gen && pr->state == VIEW_RECORD_LIVE &&
                         *(const volatile u64*)&heap->records[index] == prev_id) {
                         id = prev_id;
                         raw_id = prev_raw;
@@ -2150,9 +2150,11 @@ static bool mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* con
 }
 
 void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
-    if (!slot.visible_cpu.ptr || !count)
-        return;
     ConsoleDescriptorHeap* heap = slot.heap;
+    if (!heap || !heap->visible || !count || slot.index >= heap->identity_count)
+        return;
+    if (count > heap->identity_count - slot.index)
+        count = heap->identity_count - slot.index;
     u32 window_gen = gpu_window_generation();
     u32 bytes =
         heap->stride < CONSOLE_DESCRIPTOR_SIZE_RESOURCE ? heap->stride : CONSOLE_DESCRIPTOR_SIZE_RESOURCE;
