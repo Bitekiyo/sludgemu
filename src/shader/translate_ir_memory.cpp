@@ -587,6 +587,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     for (u32 a = 0; a < arm_count && !t.failed; a++) {
         t.tags = x.element_tags;
         ir_set_block(x.m, arms[a]);
+        if (preserve_lazy && a != 0)
+            restore_lazy_state(x, snap);
         x.element_integer = a == 1;
         x.element_float3 = a == 2;
         for (u32 i = first; i < end && !t.failed; i++)
