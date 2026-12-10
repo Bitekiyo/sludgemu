@@ -45,9 +45,10 @@ static struct {
     PrivateWindow* replaced; // private windows no translation uses any more
     u32 replaced_count;
     u32 replaced_capacity;
+    u64 replaced_bytes;
     SRWLOCK lock;
     WindowSnapshot* retired_head;
-} g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, SRWLOCK_INIT, nullptr};
+} g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, 0, SRWLOCK_INIT, nullptr};
 
 // Readers find windows in the published snapshot without the lock: they count themselves in while they
 // look (snap_enter/snap_leave), and replaced snapshots are freed once no reader is in, which then can't
@@ -148,6 +149,11 @@ static const Window* find_window(u64 address) {
     return nullptr;
 }
 
+// Replaced windows pin their pages until the mapping changes, and sequential growth of one
+// window leaves a quadratic trail of them (every earlier size). Keep only a bounded tail: older
+// ones retire through the same fence-deferred release mapping changes already use, which is safe
+// once their recordings have been submitted (the retire point is the last submission).
+#define REPLACED_WINDOWS_MAX_BYTES MiB(256)
 static void keep_replaced(const Window& w) {
     if (g_windows.replaced_count == g_windows.replaced_capacity) {
         u32 capacity = g_windows.replaced_capacity ? g_windows.replaced_capacity * 2 : 16;
@@ -158,6 +164,14 @@ static void keep_replaced(const Window& w) {
         g_windows.replaced_capacity = capacity;
     }
     g_windows.replaced[g_windows.replaced_count++] = {w.base, w.end, w.buffer};
+    g_windows.replaced_bytes += w.end - w.base;
+    while (g_windows.replaced_bytes > REPLACED_WINDOWS_MAX_BYTES && g_windows.replaced_count > 1) {
+        PrivateWindow& oldest = g_windows.replaced[0];
+        g_windows.replaced_bytes -= oldest.end - oldest.base;
+        gpu_retire(oldest.buffer);
+        memmove(&g_windows.replaced[0], &g_windows.replaced[1], (g_windows.replaced_count - 1) * sizeof(PrivateWindow));
+        g_windows.replaced_count--;
+    }
 }
 
 // Drops the translations overlapping [start, end). Their private windows close if the memory under
@@ -812,6 +826,7 @@ static void on_mapping_changed(const u8* base, u64 size) {
     for (u32 i = 0; i < g_windows.replaced_count;) {
         PrivateWindow& r = g_windows.replaced[i];
         if (r.base < end && r.end > start) {
+            g_windows.replaced_bytes -= r.end - r.base;
             gpu_retire(r.buffer);
             r = g_windows.replaced[--g_windows.replaced_count];
         } else {
