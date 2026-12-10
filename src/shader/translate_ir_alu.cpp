@@ -163,7 +163,6 @@ static bool emit_saveexec_halves(IrTranslator& x, const RdnaInst& in) {
         translator_fail(x.t, "unsupported %s", rdna_op_name(in.op));
         return false;
     }
-    ti_flush_lazy_vgprs(x);
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], n0);
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], n1);
     ti_write_sgpr(x, in.dst[0], 0, wrexec ? n0 : old0);
@@ -189,7 +188,6 @@ static bool emit_saveexec(IrTranslator& x, const RdnaInst& in) {
         translator_fail(x.t, "unsupported %s", rdna_op_name(in.op));
         return false;
     }
-    ti_flush_lazy_vgprs(x);
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], value);
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], value);
     if (nw64) {
@@ -1637,14 +1635,11 @@ static void emit_compare_result(IrTranslator& x, const RdnaInst& in, IrVal condi
     bool cmpx = strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
     IrVal m = x.mask_of(x.land(lanes_enabled(x), condition));
     if (cmpx && native_wave64(x.t)) {
-        ti_flush_lazy_vgprs(x);
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], m);
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], m);
     } else if (cmpx && x.t.exact) {
-        ti_flush_lazy_vgprs(x);
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(x.t)], m);
     } else if (cmpx) {
-        ti_flush_lazy_vgprs(x);
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], m);
         if (!x.t.wave32)
             ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], m);

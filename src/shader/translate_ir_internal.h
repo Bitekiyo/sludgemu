@@ -88,6 +88,11 @@ struct TiLazyVgpr {
     bool active;
     bool in_list;
 };
+struct LazyVgprSnapshot {
+    u32 count;
+    u16 list[256];
+    TiLazyVgpr entries[256];
+};
 
 struct IrTranslator {
     // The analyses and the emission state shared with the HLSL emitter: tags before the instruction being
@@ -129,6 +134,10 @@ struct IrTranslator {
     u8* lds_written_at;
     // Mesh shaders: per block, whether its s_barrier is left out (plan_mesh_barriers); the block emitted.
     u8* no_barrier;
+    bool in_exec_scope; // inside a guarded divergent block (ti_emit_one allows the open guard)
+    u8* in_scope;       // per block: inside a recovered divergence scope (see compute_scope_info)
+    u32* idom_arr;    // immediate dominators per block (compute_scope_info)
+    u32* ipdom_arr;   // immediate post-dominators per block, block_count = pseudo exit
     u32 block;
     IrVar* loop_counter;
     u32* rpo_index;
@@ -407,6 +416,8 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value);
 // Commits any pending lazy EXEC-masked VGPR writes into vgpr_var.
 void ti_flush_lazy_vgpr(IrTranslator& x, u32 r, u32 h);
 void ti_flush_lazy_vgprs(IrTranslator& x);
+void save_lazy_state(const IrTranslator& x, LazyVgprSnapshot& snap);
+void restore_lazy_state(IrTranslator& x, const LazyVgprSnapshot& snap);
 // A scalar destination dword (write_sgpr); writes to null are dropped, data written to EXEC under
 // t.exec_bits becomes the mask form.
 void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal value);

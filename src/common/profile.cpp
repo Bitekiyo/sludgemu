@@ -201,6 +201,11 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "pso_graphics_cold",
     "pso_mesh_store",
     "pso_mesh_cold",
+    "pso_blob_load",
+    "pso_create_cached",
+    "pso_create_fresh",
+    "pso_create_mismatch",
+    "pso_create_rejected",
     "pso_admission",
     "pso_isolated_wall",
     "pso_isolated_driver",
@@ -310,6 +315,11 @@ static bool always_trace_stat(ProfStat s) {
     case PROF_PSO_GRAPHICS_COLD:
     case PROF_PSO_MESH_STORE:
     case PROF_PSO_MESH_COLD:
+    case PROF_PSO_BLOB_LOAD:
+    case PROF_PSO_CREATE_CACHED:
+    case PROF_PSO_CREATE_FRESH:
+    case PROF_PSO_CREATE_MISMATCH:
+    case PROF_PSO_CREATE_REJECTED:
     case PROF_WAIT_PROGRAM:
     case PROF_WAIT_PIPELINE:
     case PROF_QUEUE_HOLD:

@@ -496,7 +496,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
         return;
     }
     if (x.guard_join != IR_NO_BLOCK) {
-        l.active = false;
+        ti_flush_lazy_vgpr(x, r, h);
         IrVal cur = ir_var_read(x.m, var);
         if (value != cur)
             write_var(x, var, value); // only the guarded lanes run here
@@ -550,8 +550,6 @@ void ti_write_mask64(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
         return;
     }
     u32 r0 = dst.reg & 127, r1 = (dst.reg + 1) & 127;
-    if (r0 == SRC_EXEC_LO || r0 == SRC_EXEC_HI || r1 == SRC_EXEC_LO || r1 == SRC_EXEC_HI)
-        ti_flush_lazy_vgprs(x);
     write_var(x, x.sgpr_var[r0], value);
     write_var(x, x.sgpr_var[r1], value);
 }
@@ -565,8 +563,6 @@ void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal valu
         return;
     }
     u32 reg = (dst.reg + part) & 127;
-    if (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)
-        ti_flush_lazy_vgprs(x);
     if (t.exec_bits && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI))
         value = ti_lane_mask(x, value);
     if (native_wave64(t) && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)) {
@@ -596,7 +592,6 @@ IrVal ti_scc(IrTranslator& x) {
 // --- guards ------------------------------------------------------------------------------------------
 
 void ti_begin_guard(IrTranslator& x, IrVal cond) {
-    ti_flush_lazy_vgprs(x);
     if (x.guard_join != IR_NO_BLOCK) {
         translator_fail(x.t, "IR: nested guard at 0x%x", x.t.inst_offset);
         return;
@@ -1139,6 +1134,13 @@ static bool is_scalar_non_exec(const RdnaInst& in) {
                in.op == OP_S_WAITCNT_DEPCTR;
     return false;
 }
+static bool is_lazy_keep_store(const RdnaInst& in) {
+    // A store reads its address and data registers (flushing just those) and writes no vector
+    // register, so pending lazy writes survive it and coalesce with later writes.
+    if (in.has_dpp || in.has_sdwa || inst_writes_exec(in) || in.mem.tfe)
+        return false;
+    return is_store(in.op);
+}
 
 void ti_emit_one(IrTranslator& x, u32 i) {
     Translator& t = x.t;
@@ -1152,7 +1154,7 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     x.scc_live = x.scc_live_after[i] != 0;
     bool lazy_ok = (x.guard_join == IR_NO_BLOCK) &&
                    (is_pure_lane_local_valu(in) || is_lazy_safe_mem_read(in) || is_cmpx(in));
-    bool keep_lazy = lazy_ok || ((x.guard_join == IR_NO_BLOCK) && is_scalar_non_exec(in));
+    bool keep_lazy = lazy_ok || ((x.guard_join == IR_NO_BLOCK) && (is_scalar_non_exec(in) || is_lazy_keep_store(in)));
     if (!keep_lazy)
         ti_flush_lazy_vgprs(x);
     x.lazy_vgpr_ok = lazy_ok;
@@ -1265,6 +1267,400 @@ static void plan_mesh_barriers(IrTranslator& x) {
     }
     free(stack);
     free(seen);
+}
+static void tree_intervals(const u32* parent, u32 root, u32 nn, u32* tin, u32* tout) {
+    // Entry/exit numbering of a parent tree (tin/tout): a dominates b iff b is in a's interval.
+    const u32 NONE = ~0u;
+    u32* cat = (u32*)calloc(nn + 1, sizeof(u32));
+    u32* kids = (u32*)malloc(sizeof(u32) * (nn + 1));
+    u32* fill = (u32*)malloc(sizeof(u32) * (nn + 1));
+    u32* stack = (u32*)malloc(sizeof(u32) * (2 * nn + 2));
+    if (!cat || !kids || !fill || !stack) {
+        free(cat); free(kids); free(fill); free(stack);
+        return;
+    }
+    for (u32 b = 0; b != nn; b++) {
+        tin[b] = NONE;
+        tout[b] = NONE;
+        if (b != root && parent[b] != NONE && parent[b] != b && !(parent[b] >= nn))
+            cat[parent[b] + 1]++;
+    }
+    for (u32 b = 0; b != nn; b++)
+        cat[b + 1] += cat[b];
+    memcpy(fill, cat, sizeof(u32) * (nn + 1));
+    for (u32 b = 0; b != nn; b++)
+        if (b != root && parent[b] != NONE && parent[b] != b && !(parent[b] >= nn))
+            kids[fill[parent[b]]++] = b;
+    u32 sp = 0, counter = 0;
+    stack[sp++] = root;
+    stack[sp++] = 0;
+    while (sp) {
+        u32 exiting = stack[--sp];
+        u32 b = stack[--sp];
+        if (exiting) {
+            tout[b] = counter - 1;
+            continue;
+        }
+        tin[b] = counter++;
+        stack[sp++] = b;
+        stack[sp++] = 1;
+        for (u32 k = cat[b]; k != cat[b + 1]; k++) {
+            stack[sp++] = kids[k];
+            stack[sp++] = 0;
+        }
+    }
+    free(cat); free(kids); free(fill); free(stack);
+}
+static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
+    // Divergence scopes recovered from the program's control flow: dominators and
+    // post-dominators (Cooper et al. over the reverse postorder, the reversed graph rooted
+    // at a pseudo exit), intervals over both trees. A block is in scope when some
+    // SAVEEXEC's block dominates it and the matching restore's block post-dominates it:
+    // the multi-block divergent region between the two instructions, whatever edges it holds.
+    const Program& p = x.t.program;
+    u32 n = p.block_count;
+    if (!x.in_scope || !reached)
+        return;
+    const u32 NONE = ~0u;
+    u32* pred_at = (u32*)calloc(n + 1, sizeof(u32));
+    u32* preds = (u32*)calloc(2 * n + 1, sizeof(u32));
+    u32* idom = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* ipdom = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* tin_d = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* tout_d = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* tin_p = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* tout_p = (u32*)malloc(sizeof(u32) * (n + 1));
+    if (!pred_at || !preds || !idom || !ipdom || !tin_d || !tout_d || !tin_p || !tout_p) {
+        free(pred_at); free(preds); free(idom); free(ipdom);
+        free(tin_d); free(tout_d); free(tin_p); free(tout_p);
+        return;
+    }
+    for (u32 i = 0; i != reached; i++) {
+        const Block& blk = p.blocks[rpo[i]];
+        if (blk.next[0] >= 0)
+            pred_at[blk.next[0] + 1]++;
+        if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
+            pred_at[blk.next[1] + 1]++;
+    }
+    for (u32 b = 0; b != n; b++)
+        pred_at[b + 1] += pred_at[b];
+    {
+        u32* fill = (u32*)malloc(sizeof(u32) * (n + 1));
+        if (!fill) {
+            free(pred_at); free(preds); free(idom); free(ipdom);
+            free(tin_d); free(tout_d); free(tin_p); free(tout_p);
+            return;
+        }
+        memcpy(fill, pred_at, sizeof(u32) * (n + 1));
+        for (u32 i = 0; i != reached; i++) {
+            u32 b = rpo[i];
+            const Block& blk = p.blocks[b];
+            if (blk.next[0] >= 0)
+                preds[fill[blk.next[0]]++] = b;
+            if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
+                preds[fill[blk.next[1]]++] = b;
+        }
+        free(fill);
+    }
+    for (u32 b = 0; b != n + 1; b++)
+        idom[b] = NONE;
+    idom[0] = 0;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 i = 1; i != reached; i++) {
+            u32 b = rpo[i];
+            u32 dom = NONE;
+            for (u32 k = pred_at[b]; k != pred_at[b + 1]; k++) {
+                u32 q = preds[k];
+                if (idom[q] == NONE)
+                    continue;
+                if (dom == NONE) {
+                    dom = q;
+                    continue;
+                }
+                u32 a = q;
+                while (a != dom && a != NONE && dom != NONE) {
+                    while (a != NONE && dom != NONE && x.rpo_index[a] > x.rpo_index[dom])
+                        a = idom[a];
+                    while (a != NONE && dom != NONE && x.rpo_index[dom] > x.rpo_index[a])
+                        dom = idom[dom];
+                }
+                if (a != dom)
+                    dom = NONE;
+            }
+            if (dom != NONE && idom[b] != dom) {
+                idom[b] = dom;
+                changed = true;
+            }
+        }
+    }
+    u32 exit_node = n;
+    u32* rev_post = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* rev_step = (u32*)calloc(n + 1, sizeof(u32));
+    u32* stack = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* rpo_rev = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* rev_pos = (u32*)malloc(sizeof(u32) * (n + 1));
+    if (!rev_post || !rev_step || !stack || !rpo_rev || !rev_pos) {
+        free(rev_post); free(rev_step); free(stack); free(rpo_rev); free(rev_pos);
+        free(pred_at); free(preds); free(idom); free(ipdom);
+        free(tin_d); free(tout_d); free(tin_p); free(tout_p);
+        return;
+    }
+    for (u32 b = 0; b != n + 1; b++)
+        rev_pos[b] = NONE;
+    u32 depth = 0, done = 0;
+    stack[depth++] = exit_node;
+    rev_step[exit_node] = 1;
+    while (depth) {
+        u32 b = stack[depth - 1];
+        u32 k = rev_step[b] - 1;
+        if (b == exit_node) {
+            u32 seen_k = 0, found = NONE;
+            for (u32 i = 0; i != reached && found == NONE; i++) {
+                const Block& blk = p.blocks[rpo[i]];
+                if (!(blk.next[0] >= 0) && !(blk.next[1] >= 0)) {
+                    if (seen_k == k)
+                        found = rpo[i];
+                    seen_k++;
+                }
+            }
+            if (found == NONE) {
+                depth--;
+                rev_post[done++] = b;
+                continue;
+            }
+            rev_step[b]++;
+            if (!rev_step[found]) {
+                rev_step[found] = 1;
+                stack[depth++] = found;
+            }
+            continue;
+        }
+        u32 total = pred_at[b + 1] - pred_at[b];
+        if (k >= total) {
+            depth--;
+            rev_post[done++] = b;
+            continue;
+        }
+        rev_step[b]++;
+        u32 s = preds[pred_at[b] + k];
+        if (!rev_step[s]) {
+            rev_step[s] = 1;
+            stack[depth++] = s;
+        }
+    }
+    for (u32 i = 0; i != done; i++) {
+        rpo_rev[i] = rev_post[done - 1 - i];
+        rev_pos[rpo_rev[i]] = i;
+    }
+    u32* rpred_at = (u32*)calloc(n + 2, sizeof(u32));
+    u32* rpreds = (u32*)calloc(3 * n + 2, sizeof(u32));
+    u32* rfill = (u32*)malloc(sizeof(u32) * (n + 2));
+    if (!rpred_at || !rpreds || !rfill) {
+        free(rpred_at); free(rpreds); free(rfill);
+        free(rev_post); free(rev_step); free(stack); free(rpo_rev); free(rev_pos);
+        free(pred_at); free(preds); free(idom); free(ipdom);
+        free(tin_d); free(tout_d); free(tin_p); free(tout_p);
+        return;
+    }
+    // Reversed-graph predecessors of b: its original successors, plus the exit when terminal.
+    for (u32 i = 0; i != reached; i++) {
+        const Block& blk = p.blocks[rpo[i]];
+        u32 b = rpo[i];
+        if (blk.next[0] >= 0)
+            rpred_at[b + 1]++;
+        if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
+            rpred_at[b + 1]++;
+        if (!(blk.next[0] >= 0) && !(blk.next[1] >= 0))
+            rpred_at[b + 1]++;
+    }
+    for (u32 b = 0; b != n + 1; b++)
+        rpred_at[b + 1] += rpred_at[b];
+    memcpy(rfill, rpred_at, sizeof(u32) * (n + 2));
+    for (u32 i = 0; i != reached; i++) {
+        u32 b = rpo[i];
+        const Block& blk = p.blocks[b];
+        if (blk.next[0] >= 0)
+            rpreds[rfill[b]++] = (u32)blk.next[0];
+        if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
+            rpreds[rfill[b]++] = (u32)blk.next[1];
+        if (!(blk.next[0] >= 0) && !(blk.next[1] >= 0))
+            rpreds[rfill[b]++] = exit_node;
+    }
+    free(rfill);
+    for (u32 b = 0; b != n + 1; b++)
+        ipdom[b] = NONE;
+    ipdom[exit_node] = exit_node;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 i = 1; i != done; i++) {
+            u32 b = rpo_rev[i];
+            u32 dom = NONE;
+            for (u32 k = rpred_at[b]; k != rpred_at[b + 1]; k++) {
+                u32 q = rpreds[k];
+                if (ipdom[q] == NONE || rev_pos[q] == NONE)
+                    continue;
+                if (dom == NONE) {
+                    dom = q;
+                    continue;
+                }
+                u32 a = q;
+                while (a != dom && a != NONE && dom != NONE) {
+                    while (a != NONE && dom != NONE && rev_pos[a] > rev_pos[dom])
+                        a = ipdom[a];
+                    while (a != NONE && dom != NONE && rev_pos[dom] > rev_pos[a])
+                        dom = ipdom[dom];
+                }
+                if (a != dom)
+                    dom = NONE;
+            }
+            if (dom != NONE && ipdom[b] != dom) {
+                ipdom[b] = dom;
+                changed = true;
+            }
+        }
+    }
+    tree_intervals(idom, 0, n, tin_d, tout_d);
+    tree_intervals(ipdom, exit_node, n + 1, tin_p, tout_p);
+    u32* saved_stack = (u32*)malloc(sizeof(u32) * (n + 1));
+    u32* entry_stack = (u32*)malloc(sizeof(u32) * (n + 1));
+    if (saved_stack && entry_stack) {
+        u32 sdepth = 0;
+        for (u32 oi = 0; oi != reached; oi++) {
+            u32 b = rpo[oi];
+            const Block& blk = p.blocks[b];
+            for (u32 i = blk.first; i != blk.end; i++) {
+                const RdnaInst& in = p.insts[i];
+                if (in.op == OP_S_AND_SAVEEXEC_B64 && in.dst[0].kind == OPND_SGPR) {
+                    if (sdepth != n + 1) {
+                        saved_stack[sdepth] = in.dst[0].reg;
+                        entry_stack[sdepth] = b;
+                        sdepth++;
+                    }
+                } else if (in.op == OP_S_MOV_B64 && in.dst[0].kind == OPND_SPECIAL &&
+                           in.dst[0].reg == SRC_EXEC_LO && in.src[0].kind == OPND_SGPR) {
+                    u32 found = NONE;
+                    for (u32 k = 0; k != sdepth; k++)
+                        if (saved_stack[k] == in.src[0].reg)
+                            found = k;
+                    if (found == NONE) {
+                        sdepth = 0;
+                        continue;
+                    }
+                    u32 e = entry_stack[found];
+                    for (u32 bb = 0; bb != n; bb++) {
+                        if (bb == e || bb == b || tin_d[bb] == NONE || tin_p[bb] == NONE)
+                            continue;
+                        if (tin_d[e] != NONE && tin_p[b] != NONE && !(tin_d[e] > tin_d[bb]) &&
+                            !(tout_d[bb] > tout_d[e]) && !(tin_p[b] > tin_p[bb]) &&
+                            !(tout_p[bb] > tout_p[b]))
+                            x.in_scope[bb] = 1;
+                    }
+                    sdepth = found;
+                }
+            }
+        }
+    }
+    free(saved_stack); free(entry_stack);
+    free(rev_post); free(rev_step); free(stack); free(rpo_rev); free(rev_pos);
+    free(rpred_at); free(rpreds);
+    x.idom_arr = idom;
+    x.ipdom_arr = ipdom;
+    free(pred_at); free(preds);
+    free(tin_d); free(tout_d); free(tin_p); free(tout_p);
+}
+static void emit_jump(IrTranslator& x, u32 b);
+static void emit_block_body(IrTranslator& x, u32 b);
+
+static bool dom_ancestor(const IrTranslator& x, u32 a, u32 b) {
+    // Whether a dominates b, by the immediate-dominator chain (compute_scope_info).
+    const u32 NONE = ~0u;
+    if (!x.idom_arr)
+        return false;
+    while (b != a && b != NONE && b != 0)
+        b = x.idom_arr[b];
+    return b == a;
+}
+
+static bool structured_sim(IrTranslator& x, u32 b, u32 stop, u32 header, u8* visited) {
+    // The structured walk over the block graph alone (see emit_structured_seq): covers b's
+    // region up to stop without revisiting a block. False on any shape it cannot emit.
+    const Program& p = x.t.program;
+    const u32 NONE = ~0u;
+    while (b != stop && b != NONE && dom_ancestor(x, header, b)) {
+        if (visited[b])
+            return false;
+        visited[b] = 1;
+        const Block& blk = p.blocks[b];
+        s32 s0 = blk.next[0], s1 = blk.next[1];
+        if (!(s0 >= 0))
+            return true;
+        if (!(s1 >= 0) || s1 == s0) {
+            if ((u32)s0 == header)
+                return true;
+            b = (u32)s0;
+            continue;
+        }
+        u32 join = x.ipdom_arr[b];
+        if (join == NONE || join == b || join >= p.block_count)
+            return false;
+        if (!structured_sim(x, (u32)s0, join, header, visited))
+            return false;
+        if (!structured_sim(x, (u32)s1, join, header, visited))
+            return false;
+        b = join;
+    }
+    return true;
+}
+static bool structured_cover(IrTranslator& x, const u32* rpo, u32 reached) {
+    // Whether the structured walk covers exactly the reached blocks, simulated on the graph
+    // first so emission never meets a shape it cannot represent. Anything else (capped
+    // loops, mesh, breaks) keeps the reverse-postorder emission.
+    const char* env = getenv("SLUDGE_STRUCTURED_EMIT");
+    if (!env || !*env || x.t.info->stage == SHADER_MESH || !x.idom_arr || !x.ipdom_arr ||
+        x.break_at_cap)
+        return false;
+    u8* visited = (u8*)calloc(x.t.program.block_count + 1, 1);
+    if (!visited)
+        return false;
+    bool ok = structured_sim(x, 0, ~0u, 0, visited);
+    u32 seen = 0;
+    for (u32 i = 0; i != reached; i++)
+        seen += visited[rpo[i]];
+    free(visited);
+    return ok && seen == reached;
+}
+
+static void emit_structured_seq(IrTranslator& x, u32 b, u32 stop, u32 header) {
+    // Structured emission walk: blocks in nested sequence/if order instead of flat RPO. The
+    // terminators (emit_jump) and per-block bodies are the legacy ones, so edge conversions
+    // and sealing behave as before; only the visiting order is structured.
+    const Program& p = x.t.program;
+    const u32 NONE = ~0u;
+    while (b != stop && b != NONE && dom_ancestor(x, header, b) && !x.t.failed) {
+        ir_set_block(x.m, x.block_ir[b]);
+        emit_block_body(x, b);
+        if (x.t.failed)
+            return;
+        const Block& blk = p.blocks[b];
+        s32 s0 = blk.next[0], s1 = blk.next[1];
+        if (!(s0 >= 0)) {
+            emit_jump(x, b);
+            return;
+        }
+        if (!(s1 >= 0) || s1 == s0) {
+            emit_jump(x, b);
+            if ((u32)s0 == header)
+                return;
+            b = (u32)s0;
+            continue;
+        }
+        u32 join = x.ipdom_arr[b];
+        emit_jump(x, b);
+        emit_structured_seq(x, (u32)s0, join, header);
+        emit_structured_seq(x, (u32)s1, join, header);
+        b = join;
+    }
 }
 
 // A block's instructions (emit_block); t.tags ends as the state where it ends.
@@ -1961,6 +2357,7 @@ static bool build(IrTranslator& x) {
     x.rpo_index = (u32*)calloc(p.block_count + 1, sizeof(u32));
     x.lds_written_at = (u8*)calloc(p.block_count + 1, 1);
     x.no_barrier = (u8*)calloc(p.block_count + 1, 1);
+    x.in_scope = (u8*)calloc(p.block_count + 1, 1);
     if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !x.loop_cap || !x.loop_counter ||
         !x.rpo_index || !x.lds_written_at || !analyze_scc(x)) {
         free(rpo);
@@ -1979,6 +2376,7 @@ static bool build(IrTranslator& x) {
         x.rpo_index[rpo[i]] = i;
         capped |= x.loop_cap[rpo[i]] != 0;
     }
+    compute_scope_info(x, rpo, reached);
     t.uses_lds = t.exact && program_uses_lds(t);
     plan_memory_ordering(x);
     // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
@@ -2061,12 +2459,16 @@ static bool build(IrTranslator& x) {
     plan_mesh_barriers(x);
     ir_br(m, x.block_ir[0]);
     edge_done(x, 0);
-    for (u32 i = 0; i < reached && !t.failed; i++) {
-        u32 b = rpo[i];
-        ir_set_block(m, x.block_ir[b]);
-        emit_block_body(x, b);
-        if (!t.failed)
-            emit_jump(x, b);
+    if (structured_cover(x, rpo, reached)) {
+        emit_structured_seq(x, 0, ~0u, 0);
+    } else {
+        for (u32 i = 0; i != reached && !t.failed; i++) {
+            u32 b = rpo[i];
+            ir_set_block(m, x.block_ir[b]);
+            emit_block_body(x, b);
+            if (!t.failed)
+                emit_jump(x, b);
+        }
     }
     free(rpo);
     if (!t.failed && x.capped_block != IR_NO_BLOCK)
@@ -2154,6 +2556,9 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->rpo_index);
     free(x->lds_written_at);
     free(x->no_barrier);
+    free(x->in_scope);
+    free(x->idom_arr);
+    free(x->ipdom_arr);
     free(x->scc_live_after);
     free(x);
     return ok;

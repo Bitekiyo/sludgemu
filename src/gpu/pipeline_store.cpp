@@ -6,6 +6,7 @@
 #include <wchar.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/shader_cache.h"
 
 #define STORE_MAGIC  0x50534c53u // "SLSP"
@@ -38,6 +39,30 @@ static struct {
     volatile long refused;
     volatile long other_descriptions;
 } g_store = {false, 0, {}, SRWLOCK_INIT, nullptr, 0, 0, 0, 0, 0};
+
+// Optional cap on driver pipeline creations in flight (SLUDGE_PSO_CREATE_CONCURRENCY; unset or 0:
+// unlimited, as before). Cached creates skip compile admission, so every shader worker can be inside
+// the driver at once; under full loading load that inflates each creation's latency. The cap is off
+// until a measurement says otherwise.
+static HANDLE g_create_semaphore = nullptr;
+static INIT_ONCE g_create_semaphore_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_create_semaphore(PINIT_ONCE, PVOID, PVOID*) {
+    wchar_t env[16] = {};
+    DWORD n = GetEnvironmentVariableW(L"SLUDGE_PSO_CREATE_CONCURRENCY", env, (DWORD)(sizeof(env) / sizeof(env[0])));
+    long cap = n ? _wtol(env) : 0;
+    if (cap > 0)
+        g_create_semaphore = CreateSemaphoreW(nullptr, (LONG)cap, (LONG)cap, nullptr);
+    return TRUE;
+}
+static void create_begin() {
+    InitOnceExecuteOnce(&g_create_semaphore_once, init_create_semaphore, nullptr, nullptr);
+    if (g_create_semaphore)
+        WaitForSingleObject(g_create_semaphore, INFINITE);
+}
+static void create_end() {
+    if (g_create_semaphore)
+        ReleaseSemaphore(g_create_semaphore, 1, nullptr);
+}
 
 #define HASH_BASIS 0xcbf29ce484222325ull
 
@@ -497,22 +522,33 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin) {
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
+    bool profiling = prof_enabled();
+    bool mismatch = false;
     bool use = key && pipeline_store_has(key);
     if (use) {
         u32 size = 0;
         u64 parts[PIPELINE_DIGEST_PARTS];
         bool has_parts = false;
+        u64 start = profiling ? prof_now_qpc() : 0;
         u8* blob = load(key, &size, parts, &has_parts);
+        if (profiling)
+            prof_record(PROF_PSO_BLOB_LOAD, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
         if (blob && has_parts && memcmp(parts, digest.parts, sizeof(parts)) != 0) {
             // Not the driver's to refuse: kept anew below, for this description.
             report_other_description(key, parts, digest);
             free(blob);
             blob = nullptr;
+            mismatch = true;
             *origin = PIPELINE_REFUSED;
         }
         if (blob) {
             D3D12_CACHED_PIPELINE_STATE cached = {blob, size};
+            start = profiling ? prof_now_qpc() : 0;
+            create_begin();
             HRESULT hr = create(context, cached, out);
+            if (profiling)
+                prof_record(PROF_PSO_CREATE_CACHED, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
+            create_end();
             free(blob);
             if (SUCCEEDED(hr)) {
                 *origin = PIPELINE_FROM_STORE;
@@ -536,7 +572,16 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
         }
     }
     D3D12_CACHED_PIPELINE_STATE none = {};
+    u64 start = profiling ? prof_now_qpc() : 0;
+    create_begin();
     HRESULT hr = create(context, none, out);
+    if (profiling) {
+        ProfStat stat = mismatch ? PROF_PSO_CREATE_MISMATCH
+                        : *origin == PIPELINE_REFUSED ? PROF_PSO_CREATE_REJECTED
+                                                      : PROF_PSO_CREATE_FRESH;
+        prof_record(stat, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
+    }
+    create_end();
     if (SUCCEEDED(hr) && key && g_store.open)
         keep(key, digest, *out);
     return hr;

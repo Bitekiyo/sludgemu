@@ -774,6 +774,8 @@ bool gpu_reopen_device() {
 static void stop_async_release_thread();
 
 void gpu_shutdown_helper() {
+    if (prof_enabled())
+        prof_dump_summary("helper_exit");
     stop_async_release_thread();
     if (!g_options.device_only)
         return;
