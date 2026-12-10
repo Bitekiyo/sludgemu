@@ -151,7 +151,7 @@ void test_shader_cache() {
     CHECK(load_matches(0xA, 64, b));
     CHECK(shader_cache_store(0xA, 64, a));
 
-    // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append-after-map recovery.
+    // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append recovery.
     wchar_t gen1_folder[MAX_PATH];
     wcscpy(gen1_folder, shader_cache_folder());
     shader_cache_close();
@@ -159,15 +159,15 @@ void test_shader_cache() {
     CHECK(damage_pack(gen1_folder, 0, -1));
     CHECK(shader_cache_open(root, gen1));
     CHECK(!load_matches(0xA, 64, a));
-    CHECK(load_matches(0xB, 96, b)); // earlier record via mapped view still valid
+    CHECK(load_matches(0xB, 96, b)); // earlier record still valid
     {
-        // Loads from the mapped view borrow its DXIL instead of copying it.
+        // Loads read the record at its offset and own a copy of its DXIL (no whole-pack mapping).
         ShaderBinary got;
         CHECK(shader_cache_load(0xB, 96, &got));
-        CHECK(got.dxil_borrowed);
+        CHECK(!got.dxil_borrowed);
         shader_binary_free(&got);
     }
-    // Storing again appends past the mapped view and restores 0xA immediately.
+    // Storing again appends and restores 0xA immediately.
     CHECK(shader_cache_store(0xA, 64, a));
     CHECK(load_matches(0xA, 64, a));
     shader_cache_close();
@@ -177,7 +177,7 @@ void test_shader_cache() {
     CHECK(load_matches(0xB, 96, b));
     CHECK(shader_cache_store(0xA, 64, a));
     CHECK(load_matches(0xA, 64, a));
-    // Reopen read-only (as warm_pool helpers do) and verify mapped loads work + legacy .prog fallback.
+    // Reopen read-only (as warm_pool helpers do) and verify loads work + legacy .prog fallback.
     shader_cache_close();
     CHECK(shader_cache_open(root, gen1, false));
     CHECK(load_matches(0xA, 64, a));
