@@ -473,99 +473,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
             ti_emit_one(x, i);
         return;
     }
-    // Pending lazy writes carry across the arms (as in ti_emit_view_region): each arm commits only
-    // the registers it writes, and the join blends those once. Anything ineligible keeps the flushes.
-    bool preserve_lazy = (x.guard_join == IR_NO_BLOCK && t.lanes == 1);
-    IrVal exec_val = IR_NONE;
-    IrVal exec_cond = IR_NONE;
-    u8 written_regs[64];
-    IrVal pre_old[64];
-    u32 written_count = 0;
-    if (preserve_lazy) {
-        exec_val = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(t));
-        u64 c;
-        if (ir_const_value(x.m, exec_val, &c))
-            preserve_lazy = false;
-    }
-    if (preserve_lazy) {
-        u8 seen[256] = {};
-        for (u32 i = first; i != end && preserve_lazy; i++) {
-            if (t.lane_write[i] != 0) {
-                preserve_lazy = false;
-                break;
-            }
-            const RdnaInst& in = t.program.insts[i];
-            if (in.dst[0].kind == OPND_VGPR) {
-                u32 cnt = in.dst[0].count ? in.dst[0].count : 4u;
-                for (u32 k = 0; k != cnt; k++) {
-                    u8 r = (u8)((in.dst[0].reg + k) & 255);
-                    if (!seen[r]) {
-                        if (written_count == ARRAY_COUNT(written_regs)) {
-                            preserve_lazy = false;
-                            break;
-                        }
-                        seen[r] = 1;
-                        written_regs[written_count++] = r;
-                    }
-                }
-            }
-        }
-    }
-    LazyVgprSnapshot snap;
-    if (!preserve_lazy) {
-        ti_flush_lazy_vgprs(x);
-    } else {
-        // Defensive: flush any stale lazy VGPR written under a different EXEC before snapshotting.
-        for (u32 i = 0; i != x.lazy_count; i++) {
-            u16 entry = x.lazy_list[i];
-            u32 r = entry >> 1, h = entry & 1;
-            if (x.lazy_vgpr[r][h].active && x.lazy_vgpr[r][h].exec_val != exec_val)
-                ti_flush_lazy_vgpr(x, r, h);
-        }
-        exec_cond = x.ne(exec_val, x.k(0));
-        save_lazy_state(x, snap);
-        for (u32 w = 0; w != written_count; w++) {
-            u8 r = written_regs[w];
-            const TiLazyVgpr& l = x.lazy_vgpr[r][0];
-            pre_old[w] = l.active ? l.old_val : ir_var_read(x.m, x.vgpr_var[r][0]);
-        }
-    }
-    auto commit_arm = [&]() {
-        if (!preserve_lazy) {
-            ti_flush_lazy_vgprs(x);
-            return;
-        }
-        for (u32 w = 0; w != written_count; w++) {
-            u8 r = written_regs[w];
-            const TiLazyVgpr& l = x.lazy_vgpr[r][0];
-            if (l.active)
-                ir_var_write(x.m, x.vgpr_var[r][0], l.new_val);
-        }
-    };
-    auto finish_join = [&]() {
-        if (!preserve_lazy)
-            return;
-        restore_lazy_state(x, snap);
-        for (u32 w = 0; w != written_count; w++) {
-            u8 r = written_regs[w];
-            IrVal joined = ir_var_read(x.m, x.vgpr_var[r][0]);
-            ir_var_write(x.m, x.vgpr_var[r][0], pre_old[w]);
-            TiLazyVgpr& l = x.lazy_vgpr[r][0];
-            if (joined == pre_old[w]) {
-                l.active = false;
-            } else {
-                l.old_val = pre_old[w];
-                l.exec_val = exec_val;
-                l.exec_cond = exec_cond;
-                l.new_val = joined;
-                l.active = true;
-                if (!l.in_list) {
-                    l.in_list = true;
-                    x.lazy_list[x.lazy_count++] = (u16)(r * 2);
-                }
-            }
-        }
-    };
+    ti_flush_lazy_vgprs(x);
     IrVal element = shadow_element(x, reg);
     // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, reg)), x.kbool(false),
@@ -587,20 +495,17 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     for (u32 a = 0; a < arm_count && !t.failed; a++) {
         t.tags = x.element_tags;
         ir_set_block(x.m, arms[a]);
-        if (preserve_lazy && a == 1)
-            restore_lazy_state(x, snap);
         x.element_integer = a == 1;
         x.element_float3 = a == 2;
         for (u32 i = first; i < end && !t.failed; i++)
             ti_emit_one(x, i);
-        commit_arm();
+        ti_flush_lazy_vgprs(x);
         ir_br(x.m, join);
     }
     x.element_float3 = false;
     x.element_forced = false;
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
-    finish_join();
 }
 
 bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
