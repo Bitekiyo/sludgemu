@@ -12,6 +12,7 @@
 #include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
 #include <dxcapi.h>
 
+#include "common/profile.h"
 #include "dxil_test_gpu.h"
 #include "gpu/graphics_pipeline.h"
 #include "gpu/pipeline_store.h"
@@ -94,6 +95,18 @@ static bool make(ID3D12Device* device, D3D12_COMPUTE_PIPELINE_STATE_DESC& d, u64
     return SUCCEEDED(hr) && pso;
 }
 
+static bool trace_has_event(const char* trace, const char* name, const char* key) {
+    const char* event = trace;
+    while ((event = strstr(event, name)) != nullptr) {
+        const char* end = strchr(event, '\n');
+        const char* found = strstr(event, key);
+        if (found && (!end || found < end))
+            return true;
+        event++;
+    }
+    return false;
+}
+
 void test_pipeline_store() {
     Gpu g = {};
     const char* why = nullptr;
@@ -133,6 +146,12 @@ void test_pipeline_store() {
     D3D12_COMPUTE_PIPELINE_STATE_DESC db = da;
     db.CS = {b->GetBufferPointer(), b->GetBufferSize()};
     const u64 key_a = 0xA11A, key_b = 0xB22B;
+    wchar_t trace_path[MAX_PATH];
+    _snwprintf(trace_path, MAX_PATH, L"%ssludgemu_store_prof_test_%lu.json", temp, GetCurrentProcessId());
+    trace_path[MAX_PATH - 1] = 0;
+    DeleteFileW(trace_path);
+    bool profiling_was_enabled = prof_enabled();
+    prof_init(true, trace_path);
     PipelineOrigin origin;
     CHECK(!pipeline_store_has(key_a));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED);
@@ -175,6 +194,28 @@ void test_pipeline_store() {
     CHECK(pipeline_store_has(key_a) && pipeline_store_has(key_b));
     CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_REFUSED);
     CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_FROM_STORE);
+
+    prof_dump_summary("pipeline_store_test");
+    HANDLE trace = CreateFileW(trace_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(trace != INVALID_HANDLE_VALUE);
+    if (trace != INVALID_HANDLE_VALUE) {
+        DWORD trace_size = GetFileSize(trace, nullptr), trace_read = 0;
+        char* contents = (char*)calloc(1, (usize)trace_size + 1);
+        CHECK(contents && trace_size > 0 &&
+              ReadFile(trace, contents, trace_size, &trace_read, nullptr) && trace_read == trace_size);
+        if (contents) {
+            CHECK(trace_has_event(contents, "\"pso_create_fresh\"", "0x000000000000a11a"));
+            CHECK(trace_has_event(contents, "\"pso_blob_load\"", "0x000000000000a11a"));
+            CHECK(trace_has_event(contents, "\"pso_create_cached\"", "0x000000000000a11a"));
+            CHECK(trace_has_event(contents, "\"pso_create_mismatch\"", "0x000000000000b22b"));
+            CHECK(trace_has_event(contents, "\"pso_create_cached\"", "0x000000000000b22b"));
+            free(contents);
+        }
+        CloseHandle(trace);
+    }
+    if (!profiling_was_enabled)
+        InterlockedExchange(&g_prof_enabled, 0);
+    DeleteFileW(trace_path);
 
     // A damaged file (one byte of the blob flipped): deleted unread by the driver, compiled again.
     f = CreateFileW(path_a, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);

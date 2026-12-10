@@ -232,6 +232,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             }
         }
         if (valid_args) {
+            prof_init(false, nullptr);
             gpu_set_options(helper);
             ID3D12Device* device = gpu_device();
             int code = warm_helper_main(argv[2], argv[3], device, gpu_driver_fingerprint(), helper_threads);

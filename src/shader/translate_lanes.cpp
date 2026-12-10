@@ -978,8 +978,9 @@ bool analyze_lane_writes(Translator& t) {
     // Out of memory, or an analysis that doesn't settle: every write keeps its guard.
     bool ok = a.exit && a.entry && a.reached && a.chains && a.chain_before && a.chain_after && a.live &&
               find_predecessors(p, a) && forward(t, a) && backward(t, a);
-    if (!ok)
+    if (!ok) {
         memset(t.lane_write, 0, p.count + 1);
+    }
     free(a.pred_first);
     free(a.preds);
     free(a.exit);
