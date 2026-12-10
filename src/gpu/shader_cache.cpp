@@ -82,9 +82,6 @@ static struct {
     u32 failed_cap;           // power of two
     u32 failed_count;
     HANDLE pack_file;         // INVALID_HANDLE_VALUE when unavailable
-    HANDLE pack_map_handle;   // read-only section over initial [0, pack_mapped_size)
-    const u8* pack_map;       // mapped view for lock-free, zero-syscall loads
-    u64 pack_mapped_size;
     u64 pack_write_pos;
     bool pack_writable;
     SRWLOCK pack_lock;
@@ -92,7 +89,7 @@ static struct {
     u32 pack_cap;             // power of two
     u32 pack_count;
 } g_cache = {false, 0, {}, {}, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT,
-             nullptr, 0, 0, INVALID_HANDLE_VALUE, nullptr, nullptr, 0, 0, false, SRWLOCK_INIT,
+             nullptr, 0, 0, INVALID_HANDLE_VALUE, 0, false, SRWLOCK_INIT,
              nullptr, 0, 0};
 
 static u64 hash_bytes(const void* data, usize size, u64 h) {
@@ -316,32 +313,16 @@ static void pack_open_locked(bool writable) {
         SetEndOfFile(f);
     }
     g_cache.pack_write_pos = pos;
-    if (pos > 0) {
-        HANDLE map = CreateFileMappingW(f, nullptr, PAGE_READONLY, (DWORD)(pos >> 32), (DWORD)pos, nullptr);
-        if (map) {
-            const void* view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, (SIZE_T)pos);
-            if (view) {
-                g_cache.pack_map_handle = map;
-                g_cache.pack_map = (const u8*)view;
-                g_cache.pack_mapped_size = pos;
-            } else {
-                CloseHandle(map);
-            }
-        }
-    }
+    // No mapping of the pack is kept: a whole-file view charges its full size to system commit and
+    // its touched pages to the working set for the process's life, while loads are one indexed
+    // pread each (the index above is built the same way). Programs loaded this way own a copy of
+    // their DXIL, shared across identical payloads by the interning in shader_programs.
 }
 
 static void pack_close_locked() {
-    if (g_cache.pack_map)
-        UnmapViewOfFile(g_cache.pack_map);
-    if (g_cache.pack_map_handle)
-        CloseHandle(g_cache.pack_map_handle);
     if (g_cache.pack_file != INVALID_HANDLE_VALUE)
         CloseHandle(g_cache.pack_file);
-    g_cache.pack_map = nullptr;
-    g_cache.pack_map_handle = nullptr;
     g_cache.pack_file = INVALID_HANDLE_VALUE;
-    g_cache.pack_mapped_size = 0;
     g_cache.pack_write_pos = 0;
     g_cache.pack_writable = false;
     free(g_cache.pack_slots);
@@ -503,9 +484,7 @@ void shader_binary_free(ShaderBinary* b) {
     b->dxil_borrowed = false;
 }
 
-// `file` stays readable while the cache is open (the mapped pack) if `borrow`: the DXIL then stays there.
-static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 code_size, bool borrow,
-                                 ShaderBinary* out) {
+static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 code_size, ShaderBinary* out) {
     if (file_size <= sizeof(ProgramHeader))
         return false;
     ProgramHeader h;
@@ -527,11 +506,7 @@ static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 c
             b.sampler_count <= SHADER_MAX_INLINE_SAMPLERS && take(&c, &b.vs_param_mask, 4) &&
             take(&c, &empty_structure, 4) && take(&c, b.element_format, sizeof(b.element_format)) &&
             take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers));
-    if (valid && borrow) {
-        valid = (usize)(c.end - c.at) >= dxil_size;
-        b.dxil = (void*)c.at;
-        b.dxil_borrowed = true;
-    } else if (valid) {
+    if (valid) {
         b.dxil = malloc(dxil_size);
         valid = b.dxil != nullptr && take(&c, b.dxil, dxil_size);
     }
@@ -643,24 +618,15 @@ bool shader_cache_has(u64 key, u32 code_size) {
 bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     if (!g_cache.open)
         return false;
-    // Fast path: indexed lookup in programs.pack (lock-free, zero-syscall mapped read for pre-existing entries).
+    // Indexed lookup in programs.pack, read at its offset.
     u64 offset = 0;
     u32 payload_size = 0;
-    const u8* mapped = nullptr;
-    u64 mapped_size = 0;
     AcquireSRWLockShared(&g_cache.pack_lock);
     bool found = pack_index_get_locked(key, code_size, &offset, &payload_size);
-    if (found) {
-        mapped = g_cache.pack_map;
-        mapped_size = g_cache.pack_mapped_size;
-    }
     ReleaseSRWLockShared(&g_cache.pack_lock);
     if (found) {
         usize total = sizeof(ProgramHeader) + (usize)payload_size;
-        if (mapped && offset + total <= mapped_size) {
-            if (decode_program_bytes(mapped + offset, total, key, code_size, true, out))
-                return true;
-        } else {
+        {
             u8* buf = (u8*)malloc(total);
             if (buf) {
                 bool got = false;
@@ -674,7 +640,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
                           read == (DWORD)total;
                 }
                 ReleaseSRWLockExclusive(&g_cache.pack_lock);
-                bool ok = got && decode_program_bytes(buf, total, key, code_size, false, out);
+                bool ok = got && decode_program_bytes(buf, total, key, code_size, out);
                 free(buf);
                 if (ok)
                     return true;
@@ -701,7 +667,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
         free(file);
         return false;
     }
-    bool ok = decode_program_bytes(file, (usize)size.QuadPart, key, code_size, false, out);
+    bool ok = decode_program_bytes(file, (usize)size.QuadPart, key, code_size, out);
     if (ok)
         pack_append_bytes(key, code_size, (u32)((usize)size.QuadPart - sizeof(ProgramHeader)), file,
                           (usize)size.QuadPart);
