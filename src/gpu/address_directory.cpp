@@ -17,7 +17,12 @@
 #define BLOCK_CHUNKS  (BLOCK_ENTRIES / CHUNK_ENTRIES)
 #define HEADER_DWORDS (SHADER_DIRECTORY_BLOCKS_OFFSET / 4)
 #define GRANULE_DWORD (SHADER_DIRECTORY_GRANULES_OFFSET / 4)
-#define DIRECTORY_BYTES ((u64)SHADER_DIRECTORY_BLOCKS_OFFSET + (u64)MAX_BLOCKS * SHADER_DIRECTORY_BLOCK_BYTES)
+#define BOTTOM_OFFSET   ((u64)SHADER_DIRECTORY_BLOCKS_OFFSET + (u64)MAX_BLOCKS * SHADER_DIRECTORY_BLOCK_BYTES)
+#define BOTTOM_DWORDS   (GPU_DIRECTORY_BOTTOM_ENTRIES * 4)
+#define BOTTOM_CHUNKS   (BOTTOM_DWORDS / CHUNK_ENTRIES)
+#define DIRECTORY_BYTES (BOTTOM_OFFSET + (u64)BOTTOM_DWORDS * 4)
+
+static_assert(BOTTOM_CHUNKS <= 64, "the bottom-level table's dirty chunks are bits of a u64");
 
 static_assert(BLOCK_CHUNKS <= 32, "a block's dirty chunks are bits of a u32");
 static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "the granule table fits");
@@ -48,6 +53,20 @@ struct View {
     bool used;              // ever held a view (else free right away)
 };
 
+// A view of a desktop acceleration structure (GPU_DIRECTORY_FIRST_STRUCTURE_VIEW on).
+struct StructureView {
+    u64 address;          // the title structure it is for, 0 for a free view
+    u64 location;         // the desktop structure it views
+    GpuRetirePoint freed; // free views: when the GPU is done with work that may still trace it
+    bool used;            // ever held a view
+};
+
+static_assert(GPU_DIRECTORY_FIRST_STRUCTURE_VIEW > 0 && SHADER_RT_EMPTY_VIEW == GPU_DIRECTORY_VIEWS - 1,
+              "structure views are the directory's last");
+static_assert(SHADER_RT_TABLE_OFFSET >= (SHADER_DIRECTORY_GRANULES_OFFSET + 4 * (SHADER_DIRECTORY_GRANULES + 1)) &&
+                  SHADER_RT_TABLE_OFFSET + SHADER_RT_TABLE_ENTRIES * 8 <= SHADER_DIRECTORY_BLOCKS_OFFSET,
+              "the structure table is in the header, after the granule table");
+
 #define MAX_HEAPS 16
 
 // Descriptor heap memory read from the shadow (gpu_directory_add_descriptors): title pages [first, end).
@@ -68,6 +87,8 @@ static struct {
     u64 views_cpu;
     u32 stride;
     View views[GPU_DIRECTORY_VIEWS];
+    StructureView structures[GPU_DIRECTORY_STRUCTURE_VIEWS];
+    bool structure_views; // the device traces rays: the structure views hold views
     u32 views_high; // slots below it have been used
     u32 last_view;  // the view the last change named (changes come in runs over one buffer)
     ID3D12DescriptorHeap* heaps[MAX_HEAPS];
@@ -81,6 +102,8 @@ static struct {
     u32* blocks[MAX_BLOCKS];
     u32 block_count;
     u32 dirty[MAX_BLOCKS]; // per block, a bit per chunk
+    u32* bottom;           // the bottom-level structure table (BOTTOM_DWORDS)
+    u64 bottom_dirty;      // a bit per chunk
     bool pending;
     // Reports.
     volatile s64 next_report;
@@ -125,7 +148,8 @@ void gpu_directory_init() {
                                    D3D12_RESOURCE_FLAG_NONE, "address directory miss copies");
     void* copies = nullptr;
     void* zeros = nullptr;
-    if (!directory || !g_dir.misses || !g_dir.misses_zeros || !g_dir.readback ||
+    g_dir.bottom = (u32*)calloc(BOTTOM_DWORDS, sizeof(u32));
+    if (!directory || !g_dir.bottom || !g_dir.misses || !g_dir.misses_zeros || !g_dir.readback ||
         FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dir.views_heap))) ||
         FAILED(g_dir.readback->Map(0, nullptr, &copies)) ||
         FAILED(g_dir.misses_zeros->Map(0, nullptr, &zeros))) {
@@ -147,11 +171,28 @@ void gpu_directory_init() {
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     device->CreateShaderResourceView(nullptr, &d, {g_dir.views_cpu});
+    // The null structure, and the structure views until they hold one: rays through them miss. Devices
+    // without ray tracing can't make such views; no program traces rays there.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
+    g_dir.structure_views =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))) &&
+        o5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+    for (u32 v = GPU_DIRECTORY_FIRST_STRUCTURE_VIEW; v <= SHADER_RT_EMPTY_VIEW && g_dir.structure_views; v++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC n = {};
+        n.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        n.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        device->CreateShaderResourceView(nullptr, &n, {g_dir.views_cpu + (u64)v * g_dir.stride});
+    }
+    // Free structure table entries name the empty structure: a key matching one (0, from a null descriptor)
+    // traces the null structure rather than view 0, which isn't one.
+    for (u32 e = 0; e < SHADER_RT_TABLE_ENTRIES; e++)
+        g_dir.header[SHADER_RT_TABLE_OFFSET / 4 + e * 2 + 1] = SHADER_RT_EMPTY_VIEW;
     g_dir.views[0].used = true;
     g_dir.views_high = 1;
     g_dir.block_count = 1; // block 0: zeros
     g_dir.header[0] = GPU_DIRECTORY_VIEW_BASE;
     g_dir.header_dirty = true;
+    g_dir.bottom_dirty = ~0ull >> (64 - BOTTOM_CHUNKS); // the buffer starts out undefined
     g_dir.pending = true;
     g_dir.directory = directory; // published last
 }
@@ -196,6 +237,8 @@ void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
         // Every slot ever used: free slots keep their last view, which work submitted before may still read.
         for (u32 i = 0; i < g_dir.views_high; i++)
             copy_view(heap, i);
+        for (u32 v = GPU_DIRECTORY_FIRST_STRUCTURE_VIEW; v <= SHADER_RT_EMPTY_VIEW && g_dir.structure_views; v++)
+            copy_view(heap, v);
     } else {
         // Its view slots get null views: an unwritten descriptor isn't safe to read through.
         u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)GPU_DIRECTORY_VIEW_BASE * g_dir.stride;
@@ -233,7 +276,7 @@ static u32 view_of(ID3D12Resource* buffer, u32 part) {
         if (!v.buffer && !free_slot && gpu_retire_point_reached(v.freed))
             free_slot = i;
     }
-    if (!free_slot && g_dir.views_high < GPU_DIRECTORY_VIEWS)
+    if (!free_slot && g_dir.views_high < GPU_DIRECTORY_FIRST_STRUCTURE_VIEW)
         free_slot = g_dir.views_high++;
     if (!free_slot) {
         LOG_W_ONCE("gpu", "the address directory is out of views; pages of further buffers read as zeros");
@@ -393,6 +436,131 @@ bool gpu_directory_pending() {
     return g_dir.directory && g_dir.pending;
 }
 
+// --- acceleration structures --------------------------------------------------------------------------
+
+// The table entry of title structure key `key` (address >> 8): the matching one of the probed entries,
+// else (with `free_ok`) the first free one, else ~0u. Directory lock held.
+static u32 structure_entry(u32 key, bool free_ok) {
+    u32 start = (key * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_RT_TABLE_BITS);
+    u32 free_entry = ~0u;
+    for (u32 p = 0; p < SHADER_RT_PROBES; p++) {
+        u32 e = (start + p) & (SHADER_RT_TABLE_ENTRIES - 1);
+        u32 at = SHADER_RT_TABLE_OFFSET / 4 + e * 2;
+        if (g_dir.header[at] == key)
+            return e;
+        if (!g_dir.header[at] && free_entry == ~0u)
+            free_entry = e;
+    }
+    return free_ok ? free_entry : ~0u;
+}
+
+// A view of the structure at `location` for title structure `address`; 0 if none is free. Directory lock
+// held.
+static u32 structure_view(u64 address, u64 location) {
+    for (u32 i = 0; i < GPU_DIRECTORY_STRUCTURE_VIEWS; i++) {
+        StructureView& s = g_dir.structures[i];
+        if (s.address || (s.used && !gpu_retire_point_reached(s.freed)))
+            continue;
+        u32 view = GPU_DIRECTORY_FIRST_STRUCTURE_VIEW + i;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+        d.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.RaytracingAccelerationStructure.Location = location;
+        gpu_device()->CreateShaderResourceView(nullptr, &d, {g_dir.views_cpu + (u64)view * g_dir.stride});
+        // The view is free of earlier work (its retire point passed): the heaps' copies can change now.
+        for (u32 h = 0; h < g_dir.heap_count; h++)
+            copy_view(g_dir.heaps[h], view);
+        s.address = address;
+        s.location = location;
+        s.used = true;
+        return view;
+    }
+    return 0;
+}
+
+static void free_structure_view(u32 view) {
+    if (view < GPU_DIRECTORY_FIRST_STRUCTURE_VIEW || view >= SHADER_RT_EMPTY_VIEW)
+        return;
+    StructureView& s = g_dir.structures[view - GPU_DIRECTORY_FIRST_STRUCTURE_VIEW];
+    s.address = 0;
+    gpu_retire_point(&s.freed); // work submitted until now may still trace through it
+}
+
+bool gpu_directory_set_structure(u64 address, u64 location) {
+    if (!g_dir.directory || !g_dir.structure_views)
+        return false;
+    u32 key = (u32)(address >> 8);
+    if (!key)
+        return false;
+    AcquireSRWLockExclusive(&g_dir.lock);
+    bool ok = true;
+    u32 e = structure_entry(key, location != 0);
+    if (e != ~0u) {
+        u32 at = SHADER_RT_TABLE_OFFSET / 4 + e * 2;
+        u32 old = g_dir.header[at] == key ? g_dir.header[at + 1] : 0;
+        if (old >= GPU_DIRECTORY_FIRST_STRUCTURE_VIEW && old < SHADER_RT_EMPTY_VIEW &&
+            g_dir.structures[old - GPU_DIRECTORY_FIRST_STRUCTURE_VIEW].location == location && location) {
+            ReleaseSRWLockExclusive(&g_dir.lock);
+            return true; // as it was (structures are rebuilt in place every frame)
+        }
+        free_structure_view(old);
+        u32 view = location ? structure_view(address, location) : 0;
+        g_dir.header[at] = view ? key : 0;
+        g_dir.header[at + 1] = view ? view : SHADER_RT_EMPTY_VIEW;
+        g_dir.header_dirty = true;
+        g_dir.pending = true;
+        ok = view || !location;
+    } else {
+        ok = !location;
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+    if (!ok)
+        LOG_W_ONCE("gpu", "no room for more top-level acceleration structures; rays through further ones miss");
+    return ok;
+}
+
+u64 gpu_directory_bottom_offset() {
+    return BOTTOM_OFFSET;
+}
+
+bool gpu_directory_set_bottom(u64 address, u64 location) {
+    if (!g_dir.directory)
+        return false;
+    u32 key = (u32)(address >> 8);
+    u32 lo = (u32)address, hi = (u32)(address >> 32);
+    AcquireSRWLockExclusive(&g_dir.lock);
+    u32 start = (key * SHADER_DIRECTORY_MISS_HASH) >> (32 - GPU_DIRECTORY_BOTTOM_BITS);
+    u32 found = ~0u, free_entry = ~0u;
+    for (u32 p = 0; p < GPU_DIRECTORY_BOTTOM_PROBES; p++) {
+        u32 e = (start + p) & (GPU_DIRECTORY_BOTTOM_ENTRIES - 1);
+        const u32* entry = &g_dir.bottom[e * 4];
+        if (entry[0] == lo && entry[1] == hi) {
+            found = e;
+            break;
+        }
+        if (free_entry == ~0u && (entry[0] == GPU_DIRECTORY_BOTTOM_FREED || (!entry[0] && !entry[1])))
+            free_entry = e;
+        if (!entry[0] && !entry[1])
+            break; // lookups stop at an entry never used: the address is in none past it
+    }
+    u32 e = found != ~0u ? found : location ? free_entry : ~0u;
+    if (e != ~0u) {
+        u32* entry = &g_dir.bottom[e * 4];
+        entry[0] = location ? lo : GPU_DIRECTORY_BOTTOM_FREED;
+        entry[1] = location ? hi : 0;
+        entry[2] = (u32)location;
+        entry[3] = (u32)(location >> 32);
+        g_dir.bottom_dirty |= 1ull << (e * 4 / CHUNK_ENTRIES);
+        g_dir.pending = true;
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+    bool ok = e != ~0u || !location;
+    if (!ok)
+        LOG_W_ONCE("gpu", "the bottom-level acceleration structure table is full; instances of further "
+                          "structures are left out of top-level builds");
+    return ok;
+}
+
 bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     if (!g_dir.directory)
         return false;
@@ -401,6 +569,8 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     for (u32 b = 1; b < g_dir.block_count; b++)
         for (u32 c = 0; c < BLOCK_CHUNKS; c++)
             bytes += (g_dir.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
+    for (u32 c = 0; c < BOTTOM_CHUNKS; c++)
+        bytes += (g_dir.bottom_dirty >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
     u64 at = 0;
     bool recorded = bytes && gpu_ring_alloc(staging, bytes, 256, &at);
     if (recorded) {
@@ -422,6 +592,15 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
             }
             g_dir.dirty[b] = 0;
         }
+        for (u32 c = 0; c < BOTTOM_CHUNKS; c++) {
+            if (!(g_dir.bottom_dirty >> c & 1))
+                continue;
+            memcpy(staging->mapped + at, &g_dir.bottom[c * CHUNK_ENTRIES], CHUNK_ENTRIES * 4);
+            list->CopyBufferRegion(g_dir.directory, BOTTOM_OFFSET + (u64)c * CHUNK_ENTRIES * 4, staging->buffer,
+                                   at, CHUNK_ENTRIES * 4);
+            at += CHUNK_ENTRIES * 4;
+        }
+        g_dir.bottom_dirty = 0;
         g_dir.header_dirty = false;
         g_dir.pending = false;
     } else if (!bytes) {

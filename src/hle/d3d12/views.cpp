@@ -1002,6 +1002,13 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
     bool image = r != nullptr;
     if (image)
         shadow_texture_srv(r->desc, r->gpu_address, d, 0, bits);
+    if (!r && d.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        // Translated programs read the structure's address >> 8 from the descriptor (as from the console's),
+        // which their lifted ray queries look the desktop structure up by (gpu/rt_structures.h).
+        u64 at = d.RaytracingAccelerationStructure.Location;
+        bits[0] = (u32)(at >> 8);
+        bits[1] = (u32)(at >> 40) & 0xFFu;
+    }
     srv_cube_as_array(&d);
     ID3D12Resource* desktop = texture_srv(self, r, &d);
     ViewKey key;

@@ -14,10 +14,12 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
 #include "gpu/presenter.h"
+#include "gpu/rt_structures.h"
 #include "gpu/shader_programs.h"
 #include "gpu/streamline.h"
 #include "hle/d3d12/frame_pacing.h"
@@ -830,6 +832,14 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                 prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - dm0), list->table_count,
                             "d3d12", "DescMirror");
         }
+        // Structures the list builds: traceable from its submission on (uploaded before it runs).
+        for (u32 s = 0; s < list->built_structure_count; s++) {
+            const ConsoleCommandList::BuiltStructure& bs = list->built_structures[s];
+            if (bs.top)
+                gpu_directory_set_structure(bs.address, bs.location);
+            else
+                gpu_directory_set_bottom(bs.address, bs.location);
+        }
         u32 write_cursor = 0; // the list's first target texture write not handed on yet
         for (u32 s = 0; s < list->segment_count; s++) {
             const ListSegment& seg = list->segments[s];
@@ -891,8 +901,10 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     last = flush(self, &b, last);
     u64 submission = last ? last : submit(self, 0, nullptr, GPU_NO_QUEUE, 0, 0);
     bool held_back = self->backlog.count != 0;
+    bool built = false;
     for (UINT i = 0; i < count; i++) {
         if (lists[i]) {
+            built |= lists[i]->built_structure_count != 0;
             lists[i]->submitted_slot = self->slot;
             lists[i]->submitted_generation = self->generation;
             lists[i]->submitted_number = submission;
@@ -900,6 +912,8 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         }
     }
     ReleaseSRWLockExclusive(&self->lock);
+    if (built)
+        rt_structures_submitted(); // structures the lists dropped: after the work given now
     if (exec_t0 && target_prelude_ticks)
         prof_record(PROF_TARGET_PRELUDE, prof_qpc_to_us(target_prelude_ticks), 0, "d3d12", "TargetPrelude");
     if (gpu_options().serialize)

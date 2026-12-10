@@ -786,6 +786,7 @@ static void list_destroy(void* object) {
         gpu_retire(self->segments[i].list);
     free(self->segments);
     free(self->tables);
+    free(self->built_structures);
     list_targets_free(self);
 }
 
@@ -851,6 +852,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
+    self->built_structure_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));
         self->table_seen_gen = 1;

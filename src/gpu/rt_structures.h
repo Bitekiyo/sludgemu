@@ -1,0 +1,63 @@
+#pragma once
+
+#include "gpu/gpu.h"
+
+// Desktop acceleration structures for the title's (hle/d3d12/bvh_builder.cpp). The console builder writes
+// structures into title memory, in the console GPU's format; desktop GPUs build their own, which must live in
+// buffers of their own (made for acceleration structures). So each title structure address has a desktop
+// structure here, kept while the title builds or copies into that address again, and dropped when a build
+// or copy writes over its title memory (title structures can't overlap while both are in use).
+//
+// Title shaders find the desktop structures through the address directory (gpu/address_directory.h): lifted
+// ray queries look top-level ones up by title address, and the instance pass below bottom-level ones.
+//
+// Desktop structures are suballocated from large buffers of video memory; memory a dropped structure held
+// is reused once the GPU is done with the work submitted until it was dropped.
+
+// The desktop structure title structure `address` gets for a build or copy that writes `title_bytes` there
+// (what the title gave it) and needs `capacity` bytes on desktop: the one it has if it holds as much and of
+// the same level (`top`), else a new one, every structure over its title memory dropped (out of the
+// directory's tables too). The new one is in no table yet (see gpu_directory_set_structure,
+// gpu_directory_set_bottom). False (logged) without memory.
+bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u64* location);
+
+// The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
+// is done with it. Called after submitting lists that build or copy structures.
+void rt_structures_submitted();
+
+// The desktop structure of title structure `address`: its location, capacity, title memory and level; false
+// if it has none.
+bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top);
+
+// Records the copy of `count` instance descriptions at desktop address `src` (title memory) to `dst` (16-byte
+// aligned unordered access memory), bottom-level structures named by desktop address (see
+// shaders/rt_instances.hlsl), on `list`: sets its compute pipeline and root signature, which the caller
+// restores. The caller orders the copy with its reads. False (logged once) if the pass can't run.
+bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u32 count);
+
+// Records the copy of a bottom-level build's index buffer at desktop address `src` (title memory; 32-bit
+// indices if `wide`, else 16-bit) to `dst` (4-byte aligned unordered access memory, 12 bytes per triangle) as
+// 32-bit indices, triangles with an index at or past `vertices` made degenerate (see
+// shaders/rt_indices.hlsl), on `list`: sets its compute pipeline and root signature, which the caller
+// restores. False (logged once) if the pass can't run.
+bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, bool wide, u32 triangles, u32 vertices,
+                       u64 dst);
+
+// Vertex position formats the vertex pass decodes (shaders/rt_vertices.hlsl).
+enum RtVertexKind : u32 {
+    RT_VERTEX_FLOAT3,
+    RT_VERTEX_FLOAT2,
+    RT_VERTEX_HALF4,
+    RT_VERTEX_HALF2,
+    RT_VERTEX_SNORM4,
+    RT_VERTEX_SNORM2,
+};
+// Records the copy of `count` vertex positions of `kind`, `stride` bytes apart from desktop address `src`
+// (title memory, 2-byte aligned), to `dst` (4-byte aligned unordered access memory) as packed float3, on
+// `list`: sets its compute pipeline and root signature, which the caller restores. False (logged once) if the
+// pass can't run.
+bool rt_vertices_record(ID3D12GraphicsCommandList* list, u64 src, u32 stride, RtVertexKind kind, u32 count,
+                        u64 dst);
+
+// Bytes of video memory held for desktop structures (memory reports).
+u64 rt_structures_bytes();

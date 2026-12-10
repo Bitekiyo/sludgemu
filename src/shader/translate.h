@@ -319,6 +319,17 @@ enum ShadowElement : u32 {
 // (SHADER_DIRECTORY_DESCRIPTORS << 16) | the page's index in the heap's memory: translated code reads such
 // a page from the descriptor shadow, where the slot's console descriptor is (heap byte address
 // index << 16 | the address' low 16 bits).
+// Lifted ray queries (shader/translate_rt.h) trace desktop acceleration structures through views of the
+// directory too. The directory's header holds a table, from SHADER_RT_TABLE_OFFSET, of
+// SHADER_RT_TABLE_ENTRIES entries of two dwords: a top-level structure's title address >> 8 and the
+// directory view of its desktop structure (free entries: 0 and SHADER_RT_EMPTY_VIEW). A structure's entry is the first free or
+// matching one of SHADER_RT_PROBES from (key * SHADER_DIRECTORY_MISS_HASH) >> (32 -
+// SHADER_RT_TABLE_BITS); keys the table doesn't hold trace view SHADER_RT_EMPTY_VIEW, an empty structure.
+#define SHADER_RT_TABLE_OFFSET  3072
+#define SHADER_RT_TABLE_BITS    7
+#define SHADER_RT_TABLE_ENTRIES (1u << SHADER_RT_TABLE_BITS)
+#define SHADER_RT_PROBES        4
+#define SHADER_RT_EMPTY_VIEW    4095u
 #define SHADER_DIRECTORY_DESCRIPTORS     0xFFFFu
 #define SHADER_DIRECTORY_SPACE           104
 #define SHADER_DIRECTORY_PAGE_SHIFT      16

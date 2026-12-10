@@ -22,6 +22,7 @@
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
 #include "gpu/page_tables.h"
+#include "gpu/rt_structures.h"
 #include "gpu/tile_pool.h"
 #include "hle/xmem/xmem.h"
 
@@ -1872,8 +1873,9 @@ void console_memory_report(const char* why) {
           chunks >> 20, block_windows >> 20);
     LOG_I("d3d12",
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
-          "own; %llu MiB as textures of their own",
-          targets.textures, targets.shared >> 20, targets.own >> 20, targets.referenced >> 20);
+          "own; %llu MiB as textures of their own; acceleration structures %llu MiB",
+          targets.textures, targets.shared >> 20, targets.own >> 20, targets.referenced >> 20,
+          rt_structures_bytes() >> 20);
     LOG_I("d3d12",
           "memory:   views of placed memory at render target, depth and UAV textures (so far): %ld show the "
           "texture (%ld through castable formats, %ld matched an older one too), %ld at one in a format it "

@@ -402,6 +402,16 @@ struct ConsoleCommandList {
     }* tables;
     u32 table_count;
     u32 table_capacity;
+    // Acceleration structures the recording builds or copies into (bvh_builder.cpp): the address
+    // directory's tables name them when the list is submitted, not before (rays through a structure not built
+    // yet would read whatever its memory holds). Reused across resets.
+    struct BuiltStructure {
+        u64 address;  // the title's
+        u64 location; // the desktop structure
+        bool top;
+    }* built_structures;
+    u32 built_structure_count;
+    u32 built_structure_capacity;
     // Relocated tables of this recording, by console slot (see console_descriptor_place): a table bound
     // again takes the same place (the newest of the tables sharing an entry).
     struct Relocation {
