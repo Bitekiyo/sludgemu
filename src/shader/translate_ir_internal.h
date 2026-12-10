@@ -491,6 +491,10 @@ IrVal ti_root_handle(IrTranslator& x, u32 parameter);
 // The address directory (see translate.h): a dword of it at a byte offset, and the miss record's handle.
 IrVal ti_directory_dword(IrTranslator& x, IrVal offset);
 IrVal ti_directory_misses(IrTranslator& x);
+// `dwords` dwords at title GPU address (lo, hi) through the directory, into `out`; `record` (i1): whether the
+// lane's read counts (notes a page the directory lacks). Opens guards of its own: call outside one.
+// translate_ir_memory.cpp
+void ti_directory_load(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, IrVal record, IrVal* out);
 // A view in the resource heap at slot `index` with the shape `shape` (its class, kind and formats; the
 // binding fields are unused), or a sampler in the sampler heap.
 IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform);

@@ -57,16 +57,12 @@ enum RtVariant : u8 {
 enum RtOutputKind : u8 {
     RT_OUT_KEEP,     // nothing: state the desktop query has no counterpart of (the iteration count, stack)
     RT_OUT_T,        // the committed hit distance
-    RT_OUT_LEAF,     // the committed leaf's node pointer (a token: nonzero, a triangle node's type)
-    RT_OUT_INSTANCE, // the committed instance's node pointer (a token of an instance node's type)
+    RT_OUT_LEAF,     // the committed triangle's node pointer (to a stand-in: see SHADER_RT_NODE_BYTES)
+    RT_OUT_INSTANCE, // the committed instance's node pointer (likewise)
     RT_OUT_BARY_I,   // the committed barycentrics
     RT_OUT_BARY_J,
     RT_OUT_HIT_KIND, // 0xFE for a front face, else 0xFF
 };
-
-// Node pointer tokens the lifting writes for a hit: the title tests them for zero and their type bits only.
-#define RT_LEAF_TOKEN     8u  // type 0: a triangle
-#define RT_INSTANCE_TOKEN 14u // type 6: an instance
 
 struct RtOutput {
     u16 reg;   // RegSet numbering

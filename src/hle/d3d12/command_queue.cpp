@@ -838,7 +838,7 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             if (bs.top)
                 gpu_directory_set_structure(bs.address, bs.location);
             else
-                gpu_directory_set_bottom(bs.address, bs.location);
+                gpu_directory_set_bottom(bs.address, bs.location, bs.nodes);
         }
         u32 write_cursor = 0; // the list's first target texture write not handed on yet
         for (u32 s = 0; s < list->segment_count; s++) {

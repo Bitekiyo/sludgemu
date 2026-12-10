@@ -418,11 +418,12 @@ enum RtRole : u32 {
     ROLE_MEMORY = 1u << 14,     // loaded from memory (structure data, the LDS stack)
     ROLE_OTHER = 1u << 15,      // computed some other way
     ROLE_NODE_TOP = 1u << 16,   // an HT TLAS intersection's node pointer (an instance)
+    ROLE_CLEARED = 1u << 17,    // cleared in place (v_cndmask r, r, 0): ShortStack's pending instance
 };
 
 static const char* const k_role_names[] = {"entry", "zero", "const", "node",  "res0", "res1",
                                            "res2",  "res3", "rcp",   "t",     "bi",   "bj",
-                                           "hk",    "iter", "mem",   "other", "top"};
+                                           "hk",    "iter", "mem",   "other", "top",  "clr"};
 
 struct Scan {
     const Translator* t;
@@ -443,6 +444,9 @@ struct Scan {
     // Per intersection: the register holding its node pointer and the instruction reading it there.
     u32 node_reg[2];
     u32 node_at[2];
+    // HT: the scalar register the TLAS intersection's node pointer is copied from (the TLAS walk's current
+    // node, an instance while the BLAS loop runs); ~0u if none.
+    u32 top_scalar;
 };
 
 #define DEF_ENTRY 0xFFFFFFFFu
@@ -574,6 +578,18 @@ static void find_node_pointers(Scan& s) {
             }
         }
     }
+    // HT walks the TLAS a wave at a time: its node pointer is a scalar, moved into the intersection's
+    // address.
+    s.top_scalar = ~0u;
+    if (s.ix_count == 2 && s.node_reg[0] != ~0u) {
+        u32 defs[MAX_DEFS];
+        u32 n = reaching_defs(s, s.node_reg[0], s.ix[0], defs);
+        if (n == 1 && defs[0] != DEF_ENTRY && p.insts[defs[0]].op == OP_V_MOV_B32) {
+            u32 src = operand_register(p.insts[defs[0]].src[0]);
+            if (src != ~0u && src < REG_VGPR(0))
+                s.top_scalar = src;
+        }
+    }
 }
 
 // Whether every path within one iteration into instruction `at` passes instruction `from` and no write of
@@ -625,6 +641,9 @@ static u32 eval_source(Scan& s, const RdnaInst& in, u32 j, u32 at) {
         return ROLE_OTHER;
     if (o.neg || o.abs)
         return ROLE_OTHER;
+    // Copies of the TLAS walk's node into BLAS hits are the hit's instance.
+    if (reg == s.top_scalar)
+        return ROLE_NODE_TOP;
     u32 node = node_pointer_read(s, reg, at);
     return node ? node : eval_register(s, reg, at);
 }
@@ -651,9 +670,14 @@ static u32 eval_def(Scan& s, u32 i, u32 reg) {
     case OP_S_MOV_B32:
         r = eval_source(s, in, 0, i);
         break;
-    case OP_V_CNDMASK_B32:
+    case OP_V_CNDMASK_B32: {
         r = eval_source(s, in, 0, i) | eval_source(s, in, 1, i);
+        u32 value;
+        for (u32 j = 0; j < 2; j++)
+            if (operand_constant(in.src[j], &value) && value == 0 && operand_register(in.src[1 - j]) == reg)
+                r |= ROLE_CLEARED;
         break;
+    }
     case OP_S_CSELECT_B32:
         r = eval_source(s, in, 0, i) | eval_source(s, in, 1, i);
         break;
@@ -730,7 +754,7 @@ static u32 eval_at_exit(Scan& s, u32 reg, u32 b) {
 static void put_roles(Text& out, u32 roles) {
     out.put("{");
     bool first = true;
-    for (u32 k = 0; k < 17; k++)
+    for (u32 k = 0; k < ARRAY_COUNT(k_role_names); k++)
         if (roles & (1u << k)) {
             out.put(first ? "%s" : ",%s", k_role_names[k]);
             first = false;
@@ -1086,7 +1110,7 @@ static bool region_liveness(const Translator& t, RtAnalysis& a, RegSet* live_in)
 }
 
 // What the lifting writes into a live-out, from what it may hold. ShortStack keeps the pending instance in a
-// register the traversal clears on its way back to the TLAS, which tells it from the leaf.
+// register the traversal clears in place on its way back to the TLAS, which tells it from the leaf.
 static RtOutputKind classify_output(const RtQuery& q, u32 reg, u32 roles) {
     if (reg == q.tmax)
         return RT_OUT_T;
@@ -1101,7 +1125,7 @@ static RtOutputKind classify_output(const RtQuery& q, u32 reg, u32 roles) {
     if (roles & ROLE_NODE_TOP)
         return RT_OUT_INSTANCE;
     if (roles & ROLE_NODE)
-        return q.variant == RT_VARIANT_SHORT_STACK && (roles & ROLE_ZERO) ? RT_OUT_INSTANCE : RT_OUT_LEAF;
+        return q.variant == RT_VARIANT_SHORT_STACK && (roles & ROLE_CLEARED) ? RT_OUT_INSTANCE : RT_OUT_LEAF;
     if (roles & ROLE_T)
         return RT_OUT_T;
     return RT_OUT_KEEP;

@@ -409,6 +409,7 @@ struct ConsoleCommandList {
     struct BuiltStructure {
         u64 address;  // the title's
         u64 location; // the desktop structure
+        u64 nodes;    // bottom-level: its stand-in nodes' title GPU address (0: none)
         bool top;
     }* built_structures;
     u32 built_structure_count;

@@ -1,8 +1,9 @@
 // Lifted ray queries (see translate_rt.h): each liftable traversal region becomes one desktop inline ray
 // query at its header block, which then goes straight to where the region exits. The region's live-outs
 // get what the console traversal leaves in them, from the desktop query's committed hit: the hit distance,
-// barycentrics, hit kind and node pointer tokens (see RtOutputKind); where it misses they keep their
-// values, as the console traversal leaves them.
+// barycentrics, hit kind and pointers to the hit's instance and triangle nodes, stand-ins builds write into
+// the title structures' memory (see SHADER_RT_NODE_BYTES in shader/translate.h); where it misses they keep
+// their values, as the console traversal leaves them.
 //
 // Each desktop thread runs a console lane per half (two for wave64 programs on wave32 desktop waves), so
 // each query has a desktop ray query object per half, allocated in the prologue (where it dominates every
@@ -121,42 +122,85 @@ void ti_rt_emit(IrTranslator& x, u32 index) {
         IrVal old[RT_MAX_OUTPUTS];
         for (u32 o = 0; o < q.output_count; o++)
             old[o] = q.outputs[o].kind == RT_OUT_KEEP ? IR_NONE : ti_vgpr(x, q.outputs[o].reg - REG_VGPR(0));
+        // What leaf pointers are made of: its bottom-level structure's nodes' address >> 8 (in the desktop
+        // instance), geometry and primitive.
+        bool leaf = false;
+        for (u32 o = 0; o < q.output_count; o++)
+            leaf |= q.outputs[o].kind == RT_OUT_LEAF;
+        IrVar leaf_key = IR_NONE, leaf_geometry = IR_NONE, leaf_primitive = IR_NONE;
+        if (leaf) {
+            leaf_key = ir_var(x.m, IR_I32);
+            leaf_geometry = ir_var(x.m, IR_I32);
+            leaf_primitive = ir_var(x.m, IR_I32);
+            ir_var_write(x.m, leaf_key, x.k(0));
+            ir_var_write(x.m, leaf_geometry, x.k(0));
+            ir_var_write(x.m, leaf_primitive, x.k(0));
+        }
+        // The query, for the lanes that run it; then what it committed, read only where it committed a
+        // triangle (committed hit data is undefined otherwise, and drivers may read through null records).
+        IrVar committed = ir_var(x.m, IR_I32);
+        ir_var_write(x.m, committed, x.k(0));
         ti_begin_guard(x, live);
         IrVal rq = x.rt_query[index][h];
         IrVal args[12] = {rq,        structure, x.k(0),       x.k(0xFF),    origin[0],    origin[1],
                           origin[2], tmin,      direction[0], direction[1], direction[2], tmax};
         ir_dxop(x.m, DXOP_RayQuery_TraceRayInline, IR_VOID, args, 12);
         x.dx(DXOP_RayQuery_Proceed, IR_I1, rq);
-        IrVal hit = x.eq(x.dx(DXOP_RayQuery_CommittedStatus, IR_I32, rq), x.k(COMMITTED_TRIANGLE_HIT));
+        ir_var_write(
+            x.m, committed,
+            x.bool32(x.eq(x.dx(DXOP_RayQuery_CommittedStatus, IR_I32, rq), x.k(COMMITTED_TRIANGLE_HIT))));
+        ti_end_guard(x);
+        IrVal hit = x.ne(ir_var_read(x.m, committed), x.k(0));
+        ti_begin_guard(x, hit);
         for (u32 o = 0; o < q.output_count; o++) {
             const RtOutput& out = q.outputs[o];
-            IrVal value = IR_NONE;
+            IrVal v = IR_NONE;
             switch (out.kind) {
             case RT_OUT_KEEP:
+            case RT_OUT_LEAF: // after the guard
                 continue;
             case RT_OUT_T:
-                value = as_bits(x, x.dx(DXOP_RayQuery_CommittedRayT, IR_F32, rq));
-                break;
-            case RT_OUT_LEAF:
-                value = x.k(RT_LEAF_TOKEN);
+                v = as_bits(x, x.dx(DXOP_RayQuery_CommittedRayT, IR_F32, rq));
                 break;
             case RT_OUT_INSTANCE:
-                value = x.k(RT_INSTANCE_TOKEN);
+                // Instance i's node is the (i + 1)th of SHADER_RT_INSTANCE_NODE_BYTES (pointer units: 8
+                // bytes).
+                v = x.bor(x.shli(x.add(x.dx(DXOP_RayQuery_CommittedInstanceIndex, IR_I32, rq), x.k(1)), 4),
+                          x.k(SHADER_RT_INSTANCE_TYPE));
                 break;
             case RT_OUT_BARY_I:
             case RT_OUT_BARY_J:
-                value = as_bits(x, x.dx(DXOP_RayQuery_CommittedTriangleBarycentrics, IR_F32, rq,
-                                        ir_const_i8(x.m, out.kind == RT_OUT_BARY_J ? 1 : 0)));
+                v = as_bits(x, x.dx(DXOP_RayQuery_CommittedTriangleBarycentrics, IR_F32, rq,
+                                    ir_const_i8(x.m, out.kind == RT_OUT_BARY_J ? 1 : 0)));
                 break;
             case RT_OUT_HIT_KIND:
-                value =
-                    x.sel(x.dx(DXOP_RayQuery_CommittedTriangleFrontFace, IR_I1, rq), x.k(0xFE), x.k(0xFF));
+                v = x.sel(x.dx(DXOP_RayQuery_CommittedTriangleFrontFace, IR_I1, rq), x.k(0xFE), x.k(0xFF));
                 break;
             }
-            ir_var_write(x.m, x.vgpr_var[out.reg - REG_VGPR(0)][t.lanes == 2 ? h : 0],
-                         x.sel(hit, value, old[o]));
+            ir_var_write(x.m, x.vgpr_var[out.reg - REG_VGPR(0)][t.lanes == 2 ? h : 0], v);
+        }
+        if (leaf) {
+            IrVal id = x.dx(DXOP_RayQuery_CommittedInstanceID, IR_I32, rq);
+            IrVal high = x.dx(DXOP_RayQuery_CommittedInstanceContributionToHitGroupIndex, IR_I32, rq);
+            ir_var_write(x.m, leaf_key, x.bor(x.band(id, x.k(0xFFFFFFu)), x.shli(high, 24)));
+            ir_var_write(x.m, leaf_geometry, x.dx(DXOP_RayQuery_CommittedGeometryIndex, IR_I32, rq));
+            ir_var_write(x.m, leaf_primitive, x.dx(DXOP_RayQuery_CommittedPrimitiveIndex, IR_I32, rq));
         }
         ti_end_guard(x);
+        if (leaf) {
+            // The triangle's node: its geometry's first one (the structure's table dword) plus the primitive.
+            IrVal key = ir_var_read(x.m, leaf_key);
+            IrVal lo = x.add(x.shli(key, 8),
+                             x.add(x.shli(ir_var_read(x.m, leaf_geometry), 2), x.k(SHADER_RT_NODE_BYTES)));
+            IrVal hi = x.add(x.lshri(key, 24), x.bool32(x.icmp(IR_ICMP_ULT, lo, x.shli(key, 8))));
+            IrVal first;
+            ti_directory_load(x, lo, hi, 1, hit, &first);
+            IrVal pointer = x.shli(x.add(first, ir_var_read(x.m, leaf_primitive)), 3);
+            for (u32 o = 0; o < q.output_count; o++)
+                if (q.outputs[o].kind == RT_OUT_LEAF)
+                    ir_var_write(x.m, x.vgpr_var[q.outputs[o].reg - REG_VGPR(0)][t.lanes == 2 ? h : 0],
+                                 x.sel(hit, pointer, old[o]));
+        }
     }
     t.half = 0;
 }

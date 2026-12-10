@@ -1072,6 +1072,10 @@ static void directory_read_dwords(IrTranslator& x, IrVal lo, IrVal hi, u32 dword
     }
 }
 
+void ti_directory_load(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, IrVal record, IrVal* out) {
+    directory_read_dwords(x, lo, hi, dwords, nullptr, record, out);
+}
+
 // The 64-bit address (lo, hi) plus a sign-extended 32-bit `offset` and an unsigned `add`.
 static void address_sum(IrTranslator& x, IrVal lo, IrVal hi, s32 offset, IrVal add, IrVal* out_lo,
                         IrVal* out_hi) {

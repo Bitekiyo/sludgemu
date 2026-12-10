@@ -14,26 +14,52 @@
 // Desktop structures are suballocated from large buffers of video memory; memory a dropped structure held
 // is reused once the GPU is done with the work submitted until it was dropped.
 
+// A bottom-level structure's stand-in nodes (SHADER_RT_NODE_BYTES in shader/translate.h): memory of their
+// own, which passes write at `desktop` and title code reads at title GPU address `title`.
+struct RtNodes {
+    u64 title;
+    u64 desktop;
+    u64 bytes; // 0: none
+};
+
 // The desktop structure title structure `address` gets for a build or copy that writes `title_bytes` there
-// (what the title gave it) and needs `capacity` bytes on desktop: the one it has if it holds as much and of
-// the same level (`top`), else a new one, every structure over its title memory dropped (out of the
-// directory's tables too). The new one is in no table yet (see gpu_directory_set_structure,
-// gpu_directory_set_bottom). False (logged) without memory.
-bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u64* location);
+// (what the title gave it) and needs `capacity` bytes on desktop, with `node_bytes` of stand-in nodes
+// (bottom-level structures): the one it has if it holds as much and of the same level (`top`), else a new
+// one, every structure over its title memory dropped (out of the directory's tables too). The new one is in
+// no table yet (see gpu_directory_set_structure, gpu_directory_set_bottom). `*nodes` gets none (logged) if
+// there is no room for them. False (logged) without memory.
+bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u64 node_bytes, u64* location,
+                         RtNodes* nodes);
 
 // The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
 // is done with it. Called after submitting lists that build or copy structures.
 void rt_structures_submitted();
 
-// The desktop structure of title structure `address`: its location, capacity, title memory and level; false
-// if it has none.
-bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top);
+// The desktop structure of title structure `address`: its location, capacity, title memory, level and
+// (`nodes` may be null) stand-in nodes; false if it has none.
+bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
+                       RtNodes* nodes);
 
 // Records the copy of `count` instance descriptions at desktop address `src` (title memory) to `dst` (16-byte
-// aligned unordered access memory), bottom-level structures named by desktop address (see
+// aligned unordered access memory), bottom-level structures named by desktop address, and their stand-in
+// nodes to `nodes` (the title structure's memory, SHADER_RT_INSTANCE_NODE_BYTES per instance; see
 // shaders/rt_instances.hlsl), on `list`: sets its compute pipeline and root signature, which the caller
 // restores. The caller orders the copy with its reads. False (logged once) if the pass can't run.
-bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u32 count);
+bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 nodes, u32 count);
+
+// Records the writing of a bottom-level build's geometry's stand-in triangle nodes and its table dword (with
+// `header`, the header node too) to `nodes` (the title structure's memory; see SHADER_RT_NODE_BYTES in
+// shader/translate.h): `triangles` from node `first` on, for geometry `geometry` ((index << 8) | flags),
+// from the index and vertex passes' copies at `indices` (0 without indices) and `vertices`, on `list`: sets
+// its compute pipeline and root signature, which the caller restores. False (logged once) if the pass can't
+// run.
+bool rt_leaves_record(ID3D12GraphicsCommandList* list, u64 nodes, u64 vertices, u64 indices, u32 triangles,
+                      u32 first, u32 geometry, bool header);
+
+// Records the copy of a structure's `bytes` of title memory at desktop address `src` to `dst` (both 16-byte
+// aligned; the stand-in nodes of a structure copy), on `list`: sets its compute pipeline and root signature,
+// which the caller restores. False (logged once) if the pass can't run.
+bool rt_nodes_copy_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 bytes);
 
 // Index buffer formats the index pass decodes (shaders/rt_indices.hlsl).
 enum RtIndexKind : u32 {

@@ -292,6 +292,8 @@ sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_c
 sludge_shader(sludgemu gpu/shaders/rt_instances.hlsl cs_main cs_6_0 rt_instances_cs)
 sludge_shader(sludgemu gpu/shaders/rt_indices.hlsl cs_main cs_6_0 rt_indices_cs)
 sludge_shader(sludgemu gpu/shaders/rt_vertices.hlsl cs_main cs_6_0 rt_vertices_cs)
+sludge_shader(sludgemu gpu/shaders/rt_nodes.hlsl cs_leaves cs_6_0 rt_leaves_cs)
+sludge_shader(sludgemu gpu/shaders/rt_nodes.hlsl cs_copy cs_6_0 rt_node_copy_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs WIDE_DISPATCH_X)
 sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dump_thumb_cs)
 sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dump_thumb_int_cs INTEGER_TEXTURE)

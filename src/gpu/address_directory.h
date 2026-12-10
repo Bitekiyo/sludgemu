@@ -32,7 +32,7 @@
 // The last views are the desktop acceleration structures lifted ray queries trace (SHADER_RT_TABLE_OFFSET):
 // GPU_DIRECTORY_STRUCTURE_VIEWS of them, then the null structure (SHADER_RT_EMPTY_VIEW), which every ray
 // misses.
-#define GPU_DIRECTORY_STRUCTURE_VIEWS 255u
+#define GPU_DIRECTORY_STRUCTURE_VIEWS      255u
 #define GPU_DIRECTORY_FIRST_STRUCTURE_VIEW (SHADER_RT_EMPTY_VIEW - GPU_DIRECTORY_STRUCTURE_VIEWS)
 
 // Makes the directory and its miss record; once, with the device. Logged and left without on failure
@@ -66,20 +66,23 @@ void gpu_directory_remove_descriptors(u64 address);
 bool gpu_directory_set_structure(u64 address, u64 location);
 
 // Bottom-level acceleration structures: a table after the blocks, of GPU_DIRECTORY_BOTTOM_ENTRIES entries of
-// four dwords, from title structure address to desktop structure address (low dwords first). Instance
-// descriptions name bottom-level structures by title address; the pass that copies them for desktop builds
-// (gpu/rt_structures.h) looks them up here. An entry's place: as for the top-level table, the first free or
-// matching one of GPU_DIRECTORY_BOTTOM_PROBES from the hash of address >> 8 (an address of 1 is an entry
-// that was freed: lookups go on past it, insertions take it).
-#define GPU_DIRECTORY_BOTTOM_BITS    14
-#define GPU_DIRECTORY_BOTTOM_ENTRIES (1u << GPU_DIRECTORY_BOTTOM_BITS)
-#define GPU_DIRECTORY_BOTTOM_PROBES  32
-#define GPU_DIRECTORY_BOTTOM_FREED   1u
+// GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS dwords: the title structure address, the desktop structure address and
+// the title GPU address of its stand-in nodes (0 if it has none; see gpu/rt_structures.h), low dwords first,
+// then unused dwords. Instance descriptions name bottom-level structures by title address; the pass that
+// copies them for desktop builds (gpu/rt_structures.h) looks them up here. An entry's place: as for the
+// top-level table, the first free or matching one of GPU_DIRECTORY_BOTTOM_PROBES from the hash of address >>
+// 8 (an address of 1 is an entry that was freed: lookups go on past it, insertions take it).
+#define GPU_DIRECTORY_BOTTOM_BITS         14
+#define GPU_DIRECTORY_BOTTOM_ENTRIES      (1u << GPU_DIRECTORY_BOTTOM_BITS)
+#define GPU_DIRECTORY_BOTTOM_PROBES       32
+#define GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS 8
+#define GPU_DIRECTORY_BOTTOM_FREED        1u
 // Where the table starts in the directory (bytes).
 u64 gpu_directory_bottom_offset();
-// Title structure `address` (256-byte aligned) is the desktop structure at `location` from the next
-// gpu_directory_record on (0: no longer). False (logged once) when its probes are all taken.
-bool gpu_directory_set_bottom(u64 address, u64 location);
+// Title structure `address` (256-byte aligned) is the desktop structure at `location`, with its stand-in
+// nodes at title GPU address `nodes`, from the next gpu_directory_record on (0 `location`: no longer). False
+// (logged once) when its probes are all taken.
+bool gpu_directory_set_bottom(u64 address, u64 location, u64 nodes);
 
 // Records the upload of the entries changed since the last call on `list`, a list of the page tables'
 // queue, staged in `staging`; true if it recorded any.

@@ -17,12 +17,14 @@
 #define BLOCK_CHUNKS  (BLOCK_ENTRIES / CHUNK_ENTRIES)
 #define HEADER_DWORDS (SHADER_DIRECTORY_BLOCKS_OFFSET / 4)
 #define GRANULE_DWORD (SHADER_DIRECTORY_GRANULES_OFFSET / 4)
-#define BOTTOM_OFFSET   ((u64)SHADER_DIRECTORY_BLOCKS_OFFSET + (u64)MAX_BLOCKS * SHADER_DIRECTORY_BLOCK_BYTES)
-#define BOTTOM_DWORDS   (GPU_DIRECTORY_BOTTOM_ENTRIES * 4)
-#define BOTTOM_CHUNKS   (BOTTOM_DWORDS / CHUNK_ENTRIES)
-#define DIRECTORY_BYTES (BOTTOM_OFFSET + (u64)BOTTOM_DWORDS * 4)
+#define BOTTOM_OFFSET ((u64)SHADER_DIRECTORY_BLOCKS_OFFSET + (u64)MAX_BLOCKS * SHADER_DIRECTORY_BLOCK_BYTES)
+#define BOTTOM_DWORDS (GPU_DIRECTORY_BOTTOM_ENTRIES * GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS)
+#define BOTTOM_CHUNKS 64 // uploaded in 64 parts
+#define BOTTOM_CHUNK_DWORDS (BOTTOM_DWORDS / BOTTOM_CHUNKS)
+#define DIRECTORY_BYTES     (BOTTOM_OFFSET + (u64)BOTTOM_DWORDS * 4)
 
 static_assert(BOTTOM_CHUNKS <= 64, "the bottom-level table's dirty chunks are bits of a u64");
+static_assert(BOTTOM_DWORDS % BOTTOM_CHUNKS == 0, "the bottom-level table's chunks are equal");
 
 static_assert(BLOCK_CHUNKS <= 32, "a block's dirty chunks are bits of a u32");
 static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "the granule table fits");
@@ -523,7 +525,7 @@ u64 gpu_directory_bottom_offset() {
     return BOTTOM_OFFSET;
 }
 
-bool gpu_directory_set_bottom(u64 address, u64 location) {
+bool gpu_directory_set_bottom(u64 address, u64 location, u64 nodes) {
     if (!g_dir.directory)
         return false;
     u32 key = (u32)(address >> 8);
@@ -533,7 +535,7 @@ bool gpu_directory_set_bottom(u64 address, u64 location) {
     u32 found = ~0u, free_entry = ~0u;
     for (u32 p = 0; p < GPU_DIRECTORY_BOTTOM_PROBES; p++) {
         u32 e = (start + p) & (GPU_DIRECTORY_BOTTOM_ENTRIES - 1);
-        const u32* entry = &g_dir.bottom[e * 4];
+        const u32* entry = &g_dir.bottom[e * GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS];
         if (entry[0] == lo && entry[1] == hi) {
             found = e;
             break;
@@ -545,12 +547,14 @@ bool gpu_directory_set_bottom(u64 address, u64 location) {
     }
     u32 e = found != ~0u ? found : location ? free_entry : ~0u;
     if (e != ~0u) {
-        u32* entry = &g_dir.bottom[e * 4];
+        u32* entry = &g_dir.bottom[e * GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS];
         entry[0] = location ? lo : GPU_DIRECTORY_BOTTOM_FREED;
         entry[1] = location ? hi : 0;
         entry[2] = (u32)location;
         entry[3] = (u32)(location >> 32);
-        g_dir.bottom_dirty |= 1ull << (e * 4 / CHUNK_ENTRIES);
+        entry[4] = location ? (u32)nodes : 0;
+        entry[5] = location ? (u32)(nodes >> 32) : 0;
+        g_dir.bottom_dirty |= 1ull << (e * GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS / BOTTOM_CHUNK_DWORDS);
         g_dir.pending = true;
     }
     ReleaseSRWLockExclusive(&g_dir.lock);
@@ -570,7 +574,7 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         for (u32 c = 0; c < BLOCK_CHUNKS; c++)
             bytes += (g_dir.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
     for (u32 c = 0; c < BOTTOM_CHUNKS; c++)
-        bytes += (g_dir.bottom_dirty >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
+        bytes += (g_dir.bottom_dirty >> c & 1) ? BOTTOM_CHUNK_DWORDS * 4 : 0;
     u64 at = 0;
     bool recorded = bytes && gpu_ring_alloc(staging, bytes, 256, &at);
     if (recorded) {
@@ -595,10 +599,10 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         for (u32 c = 0; c < BOTTOM_CHUNKS; c++) {
             if (!(g_dir.bottom_dirty >> c & 1))
                 continue;
-            memcpy(staging->mapped + at, &g_dir.bottom[c * CHUNK_ENTRIES], CHUNK_ENTRIES * 4);
-            list->CopyBufferRegion(g_dir.directory, BOTTOM_OFFSET + (u64)c * CHUNK_ENTRIES * 4, staging->buffer,
-                                   at, CHUNK_ENTRIES * 4);
-            at += CHUNK_ENTRIES * 4;
+            memcpy(staging->mapped + at, &g_dir.bottom[c * BOTTOM_CHUNK_DWORDS], BOTTOM_CHUNK_DWORDS * 4);
+            list->CopyBufferRegion(g_dir.directory, BOTTOM_OFFSET + (u64)c * BOTTOM_CHUNK_DWORDS * 4,
+                                   staging->buffer, at, BOTTOM_CHUNK_DWORDS * 4);
+            at += BOTTOM_CHUNK_DWORDS * 4;
         }
         g_dir.bottom_dirty = 0;
         g_dir.header_dirty = false;

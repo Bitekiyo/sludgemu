@@ -8,6 +8,10 @@
 // Sizes reported to the title are the desktop driver's. Postbuild information reports a structure's
 // largest size: compacted copies get as much title memory as the structure, and are clones on desktop.
 //
+// Title code reads what a hit names from console nodes the traversal left pointers to; builds write
+// stand-ins for them (see SHADER_RT_NODE_BYTES in shader/translate.h): a top-level structure's into its
+// title memory, which reported sizes make room for, a bottom-level structure's into memory of their own.
+//
 // The console builder takes geometry DXR doesn't: index buffers of R16_TYPELESS hold clustered triangles,
 // vertex buffers of R32G32_FLOAT quantized positions after a header, and bit 15 of a vertex stride flips
 // clustered triangles (the stride is its low 15 bits). The index and vertex passes decode them
@@ -21,6 +25,7 @@
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/hle.h"
+#include "shader/translate.h"
 
 // Build flags desktop DXR knows; the console adds one for dehydrated (serialized) structures.
 #define DESKTOP_BUILD_FLAGS          0x3Fu
@@ -172,6 +177,36 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
 }
 
 // Sizes of the structure `inputs` describe, as the desktop driver builds it.
+// Triangles of console triangle geometry `t`.
+static u32 triangle_count(const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t) {
+    return (t.IndexFormat != DXGI_FORMAT_UNKNOWN ? t.IndexCount : t.VertexCount) / 3;
+}
+
+// The node index of a bottom-level structure's first triangle node: past the header node and the geometry
+// table (a dword per geometry).
+static u32 first_leaf_node(u32 geometries) {
+    return 1 + (geometries * 4 + SHADER_RT_NODE_BYTES - 1) / SHADER_RT_NODE_BYTES;
+}
+
+// Title memory the stand-in nodes of a structure of console `inputs` take, rounded to the structure
+// alignment.
+static u64 node_bytes(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inputs) {
+    u64 bytes;
+    if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+        bytes = ((u64)inputs.NumDescs + 1) * SHADER_RT_INSTANCE_NODE_BYTES; // the header, then the instances
+    } else {
+        u64 nodes = first_leaf_node(inputs.NumDescs);
+        for (u32 g = 0; g < inputs.NumDescs; g++) {
+            const D3D12_RAYTRACING_GEOMETRY_DESC& d = console_geometry(inputs, g);
+            if (d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+                nodes += triangle_count(d.Triangles);
+        }
+        bytes = nodes * SHADER_RT_NODE_BYTES;
+    }
+    const u64 a = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+    return (bytes + a - 1) & ~(a - 1);
+}
+
 static void prebuild_info(const BvhBuilder* self,
                           const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS* inputs,
                           D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO* info) {
@@ -192,6 +227,12 @@ static void prebuild_info(const BvhBuilder* self,
     }
     self->device->GetRaytracingAccelerationStructurePrebuildInfo(&d, info);
     free(geometries);
+    // A top-level structure's title memory holds its stand-in nodes (bottom-level ones have memory of their
+    // own).
+    u64 nodes =
+        inputs->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL ? node_bytes(*inputs) : 0;
+    if (info->ResultDataMaxSizeInBytes < nodes)
+        info->ResultDataMaxSizeInBytes = nodes;
 }
 
 static void bvh_get_prebuild_info(BvhBuilder* self,
@@ -254,7 +295,7 @@ struct ConsoleBatchedBuildDesc {
 static_assert(sizeof(ConsoleBatchedBuildDesc) == 80, "console batched build description layout");
 
 // The desktop structures a recording builds or copies into become traceable when it is submitted.
-static void note_structure(ConsoleCommandList* list, u64 address, u64 location, bool top) {
+static void note_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes, bool top) {
     if (list->built_structure_count == list->built_structure_capacity) {
         u32 capacity = list->built_structure_capacity ? list->built_structure_capacity * 2 : 16;
         void* grown = realloc(list->built_structures, capacity * sizeof(*list->built_structures));
@@ -265,7 +306,7 @@ static void note_structure(ConsoleCommandList* list, u64 address, u64 location, 
         list->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
         list->built_structure_capacity = capacity;
     }
-    list->built_structures[list->built_structure_count++] = {address, location, top};
+    list->built_structures[list->built_structure_count++] = {address, location, nodes, top};
 }
 
 static void global_barrier(ConsoleCommandList* list, D3D12_BARRIER_SYNC sync_before,
@@ -291,17 +332,19 @@ static void barrier_before(ConsoleCommandList* list) {
                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE);
 }
 
-// Later work (title shaders tracing rays, builds reading these structures) sees what the builds wrote.
+// Later work (title shaders tracing rays, builds reading these structures) sees what the builds wrote, and
+// title code the stand-in nodes.
 static void barrier_after(ConsoleCommandList* list) {
-    global_barrier(list,
-                   D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
-                       D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                   D3D12_BARRIER_SYNC_ALL_SHADING |
-                       D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
-                       D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                   D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                   D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ |
-                       D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE);
+    global_barrier(
+        list,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ |
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE |
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 }
 
 // `bytes` of the allocator's unordered access memory at `alignment` (a power of two): a desktop address.
@@ -319,14 +362,18 @@ struct PreparedBuild {
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc;
     D3D12_RAYTRACING_GEOMETRY_DESC* geometries; // malloc'd
     u64 address;                                // the title structure
+    u64 nodes;       // bottom-level: desktop address of its stand-in nodes (0: none)
+    u64 nodes_title; // and their title GPU address
     bool top;
 };
 
 // Prepares the build of title structure `b.DestAccelerationStructureData`; for a top-level one, records
-// the copy of its instance descriptions (setting `*pass_ran`). False (logged once) if it can't be built.
+// the copy of its instance descriptions (setting `*pass_ran`). A rehydration (`rehydrate`) builds into the
+// console structure the title loaded there, of `console_bytes` (0 if unknown). False (logged once) if it
+// can't be built.
 static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
                           const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& b, bool rehydrate,
-                          PreparedBuild* out, bool* pass_ran) {
+                          u64 console_bytes, PreparedBuild* out, bool* pass_ran) {
     const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in = b.Inputs;
     bool top = in.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     if (top && in.NumDescs && in.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY) {
@@ -427,28 +474,51 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
                                                            : b.DestAccelerationStructureData;
     u64 source = 0, capacity = 0, source_bytes = 0;
     bool source_top = false;
-    if (update && (!rt_structure_find(source_address, &source, &capacity, &source_bytes, &source_top) ||
-                   source_top != top || capacity < info.ResultDataMaxSizeInBytes))
+    if (update &&
+        (!rt_structure_find(source_address, &source, &capacity, &source_bytes, &source_top, nullptr) ||
+         source_top != top || capacity < info.ResultDataMaxSizeInBytes))
         update = false;
     // The title memory the structure covers: what the title was told it takes (bvh_get_prebuild_info), from
     // its own inputs (the desktop build of the copied inputs may take more). A rehydrated structure is where
-    // the title loaded the console's dehydrated one, of a size only the console builder knows (smaller): only
-    // its start is certain.
+    // the title loaded the console's dehydrated one, of the size its header gives (smaller than the
+    // desktop's); where that is unknown, only its start is certain.
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO told = {};
     if (rehydrate)
-        told.ResultDataMaxSizeInBytes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+        told.ResultDataMaxSizeInBytes = console_bytes;
     else
         prebuild_info(self, &in, &told);
+    if (!told.ResultDataMaxSizeInBytes)
+        told.ResultDataMaxSizeInBytes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+    // Where the stand-in nodes go: a top-level structure's in its title memory (title code reads the
+    // instance node at the structure's address), a bottom-level one's in memory of their own (a rehydrated
+    // structure's title memory holds the console's own nodes, which title code must not read as ours).
+    u64 nodes = 0, nodes_bytes = node_bytes(in);
+    if (top && nodes_bytes > told.ResultDataMaxSizeInBytes) {
+        LOG_W_ONCE("d3d12",
+                   "top-level acceleration structure 0x%llx (%llu bytes) can't hold the %llu bytes of hit "
+                   "data title code reads; it finds none there",
+                   (unsigned long long)b.DestAccelerationStructureData,
+                   (unsigned long long)told.ResultDataMaxSizeInBytes, (unsigned long long)nodes_bytes);
+    } else if (top && nodes_bytes &&
+               !console_translate_gpu_address(b.DestAccelerationStructureData, nodes_bytes, GPU_WRITE,
+                                              &nodes)) {
+        LOG_W_ONCE("d3d12",
+                   "acceleration structure 0x%llx is not GPU-writable title memory; title code finds no "
+                   "hit data in it",
+                   (unsigned long long)b.DestAccelerationStructureData);
+        nodes = 0;
+    }
     u64 location;
+    RtNodes leaves;
     if (!rt_structure_target(b.DestAccelerationStructureData, told.ResultDataMaxSizeInBytes,
-                             info.ResultDataMaxSizeInBytes, top, &location)) {
+                             info.ResultDataMaxSizeInBytes, top, top ? 0 : nodes_bytes, &location, &leaves)) {
         free(out->geometries);
         return false;
     }
     // The target may have taken the source's place (an update into memory over it).
     u64 still = 0;
     if (update && source_address != b.DestAccelerationStructureData &&
-        (!rt_structure_find(source_address, &still, &capacity, &source_bytes, &source_top) ||
+        (!rt_structure_find(source_address, &still, &capacity, &source_bytes, &source_top, nullptr) ||
          still != source))
         update = false;
     if (!update)
@@ -466,10 +536,11 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     }
     if (top && in.NumDescs) {
         u64 bytes = (u64)in.NumDescs * INSTANCE_DESC_BYTES;
-        u64 src = in.InstanceDescs, copy;
+        u64 src = in.InstanceDescs, copy, instance_nodes = nodes;
         if (!input_address(&src, bytes) ||
             !scratch(list, bytes, D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT, &copy) ||
-            !rt_instances_record(list->desktop, src, copy, in.NumDescs)) {
+            (!instance_nodes && !scratch(list, nodes_bytes, 16, &instance_nodes)) ||
+            !rt_instances_record(list->desktop, src, copy, instance_nodes, in.NumDescs)) {
             // Built without instances rather than left unbuilt: its memory holds a structure either way.
             d.Inputs.NumDescs = 0;
             d.Inputs.InstanceDescs = 0;
@@ -479,13 +550,51 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         }
     }
     out->address = b.DestAccelerationStructureData;
+    out->nodes = leaves.desktop; // top-level nodes come with the instance pass
+    out->nodes_title = leaves.title;
     out->top = top;
     return true;
 }
 
+// Records the leaf pass of prepared bottom-level build `b` (after the index and vertex passes, whose copies
+// it reads): its header node, its geometries' table and triangle nodes, in geometry order.
+static void record_leaves(ConsoleCommandList* list, const PreparedBuild& b) {
+    const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in = b.desc.Inputs;
+    u32 first = first_leaf_node(in.NumDescs);
+    bool header = true;
+    for (u32 g = 0; g < in.NumDescs; g++) {
+        const D3D12_RAYTRACING_GEOMETRY_DESC& d = b.geometries[g];
+        if (d.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+            continue;
+        const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t = d.Triangles;
+        u32 triangles = triangle_count(t);
+        if (!triangles || !t.VertexCount)
+            continue;
+        u64 indices = t.IndexFormat != DXGI_FORMAT_UNKNOWN ? t.IndexBuffer : 0;
+        if (!rt_leaves_record(list->desktop, b.nodes, t.VertexBuffer.StartAddress, indices, triangles, first,
+                              (g << 8) | (u32)d.Flags, header))
+            return;
+        header = false;
+        first += triangles;
+    }
+}
+
+// The size of the console structure at `source` (CPU-readable), from its header; 0 if it can't be read.
+static __declspec(noinline) u64 console_structure_bytes(const void* source) {
+    u32 nodes = 0;
+    __try {
+        nodes = ((const u32*)source)[1]; // the header's size in 64-byte nodes
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nodes = 0;
+    }
+    return nodes <= (1u << 22) ? (u64)nodes * 64 : 0; // a structure of more than 256 MiB isn't one
+}
+
 // Records the builds of `count` descriptions (`stride` bytes apart from `descs`) on the list, in one batch.
+// Rehydrations (`rehydrate`) build into the console structures the title loaded, at `sources` (CPU
+// addresses, or nullptr: the descriptions' sources).
 static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count, const u8* descs,
-                          usize stride, bool rehydrate) {
+                          usize stride, bool rehydrate, const u64* sources) {
     if (!self->device || !list->recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY || !count)
         return;
     PreparedBuild* builds = (PreparedBuild*)malloc(count * sizeof(PreparedBuild));
@@ -500,14 +609,24 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
     for (u32 i = 0; i < count; i++) {
         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& b =
             *(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*)(descs + i * stride);
-        if (prepare_build(self, list, b, rehydrate, &builds[ready], &pass_ran))
+        u64 console_bytes = 0;
+        if (rehydrate) {
+            u64 source = sources ? sources[i] : b.SourceAccelerationStructureData;
+            console_bytes = source ? console_structure_bytes((const void*)source) : 0;
+        }
+        if (prepare_build(self, list, b, rehydrate, console_bytes, &builds[ready], &pass_ran))
             ready++;
     }
     if (pass_ran) {
         global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                       D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                       D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+                           D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-        list_restore_state(list); // the pass set its own pipeline and root signature
+        // The leaf passes read the copies the passes made (and write title memory only).
+        for (u32 i = 0; i < ready; i++)
+            if (builds[i].nodes)
+                record_leaves(list, builds[i]);
+        list_restore_state(list); // the passes set their own pipeline and root signature
     }
     // Bottom-level structures first, then the top-level ones, which may name them: builds between two
     // barriers run together on desktop, while the console's batched builder orders a batch's levels.
@@ -523,7 +642,8 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
         if (builds[i].top != (n >= ready))
             continue;
         list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, 0, nullptr);
-        note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData, builds[i].top);
+        note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
+                       builds[i].nodes_title, builds[i].top);
         free(builds[i].geometries);
     }
     barrier_after(list);
@@ -534,7 +654,8 @@ static void bvh_build_batched2(BvhBuilder* self, ConsoleCommandList* list, u32 c
                                const ConsoleBatchedBuildDesc* descs) {
     if (!list || !list->recording || !descs)
         return;
-    record_builds(self, list, count, (const u8*)&descs[0].desc, sizeof(ConsoleBatchedBuildDesc), false);
+    record_builds(self, list, count, (const u8*)&descs[0].desc, sizeof(ConsoleBatchedBuildDesc), false,
+                  nullptr);
     for (u32 i = 0; i < count; i++) {
         const ConsoleBatchedBuildDesc& b = descs[i];
         if (!b.postbuild_count || !b.postbuild)
@@ -557,30 +678,44 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     }
     u64 from, capacity, title_bytes, location;
     bool top;
-    if (!rt_structure_find(source, &from, &capacity, &title_bytes, &top)) {
+    RtNodes source_nodes, nodes;
+    if (!rt_structure_find(source, &from, &capacity, &title_bytes, &top, &source_nodes)) {
         LOG_W_ONCE("d3d12", "copy of acceleration structure 0x%llx, which was never built; not recorded",
                    (unsigned long long)source);
         return;
     }
     // The title gave the copy as much memory as the source (the postbuild sizes reported say so).
-    if (!rt_structure_target(dest, title_bytes, capacity, top, &location))
+    if (!rt_structure_target(dest, title_bytes, capacity, top, source_nodes.bytes, &location, &nodes))
         return;
     list_end_indirect_batch(list);
     barrier_before(list);
     list->desktop->CopyRaytracingAccelerationStructure(location, from, mode);
+    // The stand-in nodes go along: a top-level structure's in the title memory both have, a bottom-level
+    // one's from memory of their own to memory of their own.
+    // (A destination kept from before may have room for more than the source holds.)
+    u64 nodes_from = source_nodes.desktop, nodes_to = nodes.desktop;
+    u64 nodes_bytes = source_nodes.bytes < nodes.bytes ? source_nodes.bytes : nodes.bytes;
+    if (top) {
+        nodes_bytes = title_bytes;
+        if (!console_translate_gpu_address(source, title_bytes, GPU_READ, &nodes_from) ||
+            !console_translate_gpu_address(dest, title_bytes, GPU_WRITE, &nodes_to))
+            nodes_bytes = 0;
+    }
+    if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes))
+        list_restore_state(list);
     barrier_after(list);
-    note_structure(list, dest, location, top);
+    note_structure(list, dest, location, nodes.title, top);
 }
 
 // Rehydration builds structures the title serialized offline; their descriptions carry the inputs, so they
-// are built from those.
+// are built from those. `dehydrated`: CPU addresses of the serialized structures (nullptr: the descriptions'
+// sources).
 static HRESULT bvh_rehydrate_batched2(BvhBuilder* self, ConsoleCommandList* list, u32 count,
                                       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* descs,
                                       const u64* dehydrated) {
-    (void)dehydrated;
     LOG_W_ONCE("d3d12", "acceleration structure rehydration builds the structures from their inputs");
     if (list && list->recording && descs)
-        record_builds(self, list, count, (const u8*)descs, sizeof(*descs), true);
+        record_builds(self, list, count, (const u8*)descs, sizeof(*descs), true, dehydrated);
     return S_OK;
 }
 

@@ -336,6 +336,28 @@ enum ShadowElement : u32 {
 #define SHADER_RT_TABLE_ENTRIES (1u << SHADER_RT_TABLE_BITS)
 #define SHADER_RT_PROBES        4
 #define SHADER_RT_EMPTY_VIEW    4095u
+
+// Title code reads what a hit names from the console structures' nodes: after a query, from the instance and
+// triangle nodes the traversal leaves pointers to (a node pointer is the node's offset in the structure / 8,
+// with the node's type in its low 3 bits). Desktop structures have no such nodes, so builds write stand-ins
+// (gpu/shaders/rt_instances.hlsl, rt_nodes.hlsl) and lifted queries name them: a top-level structure's in
+// its title memory, which the desktop structure leaves unused; a bottom-level structure's in memory of their
+// own that title code reads at title GPU addresses no title memory has (gpu/rt_structures.h), as a loaded
+// structure's title memory holds the console's own nodes:
+// - top-level structures: a zeroed header of SHADER_RT_INSTANCE_NODE_BYTES, then instance i's node at
+//   (i + 1) times that: the transform, the InstanceID and mask dword, the hit group contribution and flags
+//   dword, 0, the address >> 8 of its bottom-level structure's nodes, the inverse transform, then i;
+// - bottom-level structures (nodes of SHADER_RT_NODE_BYTES): a zeroed header node (which title code reads
+//   as an unscaled structure), from SHADER_RT_NODE_BYTES a dword per geometry, the node index of its first
+//   triangle's node, then a node per triangle of each geometry in order (a pointer type of 0): its vertices
+//   in the first three of the node's four vertex slots, (geometry index << 8) | geometry flags, the
+//   primitive index twice, then SHADER_RT_LEAF_ORDER (vertex slots 0, 1 and 2 make the triangle).
+// The desktop instances hold the address >> 8 of their bottom-level structure's nodes: bits 0-23 in
+// InstanceID, the rest in the hit group contribution.
+#define SHADER_RT_NODE_BYTES          64u
+#define SHADER_RT_INSTANCE_NODE_BYTES 128u
+#define SHADER_RT_INSTANCE_TYPE       6u
+#define SHADER_RT_LEAF_ORDER          1u
 #define SHADER_DIRECTORY_DESCRIPTORS     0xFFFFu
 #define SHADER_DIRECTORY_SPACE           104
 #define SHADER_DIRECTORY_PAGE_SHIFT      16
