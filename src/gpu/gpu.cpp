@@ -1178,6 +1178,198 @@ static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12
     q.exec_hist[idx] = {number, count, q.tiles_waited, first, last, bc_slot, bc_gen, bc_active};
     q.exec_hist_next++;
 }
+// --- GPU submission timing (SLUDGE_GPU_TIMING=1) -----------------------------------------------------
+// Brackets each desktop submission on its queue with two timestamp queries (from static one-query
+// lists submitted around the caller's lists) and resolves them into a readback ring; spans are
+// harvested once the fence passes and summarised to the log. Ping-pong pair, sampled: a submission
+// whose pair is still busy runs untimed. Zero cost (one flag check) when the env var is unset.
+struct GpuSubmitTiming {
+    ID3D12QueryHeap* heap = nullptr;
+    ID3D12GraphicsCommandList* begin_list[8] = {};
+    ID3D12GraphicsCommandList* end_list[8] = {};
+    ID3D12CommandAllocator* resolve_alloc[8] = {};
+    ID3D12GraphicsCommandList* resolve_list[8] = {};
+    ID3D12Resource* readback = nullptr;
+    u64 freq = 0;
+    u32 next = 0;
+    u64 last_slot[8] = {};
+    u64 last_num[8] = {};
+    ID3D12Fence* last_fence[8] = {};
+    bool last_upload[8] = {};
+    u64 batches = 0, skipped = 0, total_us = 0, max_us = 0, lists_total = 0;
+    u64 up_batches = 0, up_total_us = 0, up_max_us = 0, harvested = 0;
+    bool logged_fail = false;
+};
+static GpuSubmitTiming g_gpu_timing;
+static bool g_gpu_timing_tried = false;
+
+static void gpu_timing_create(GpuQueueSlot& q) {
+    GpuSubmitTiming& T = g_gpu_timing;
+    ID3D12Device* device = nullptr;
+    if (FAILED(q.queue->GetDevice(IID_PPV_ARGS(&device))))
+        return;
+    D3D12_QUERY_HEAP_DESC qhd = {};
+    qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qhd.Count = 16;
+    bool ok = SUCCEEDED(device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&T.heap)));
+    for (u32 idx = 0; ok && idx != 8; idx++) {
+        ID3D12CommandAllocator* balloc = nullptr;
+        ID3D12CommandAllocator* ealloc = nullptr;
+        ok = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&balloc))) &&
+             SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ealloc))) &&
+             SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, balloc, nullptr,
+                                                 IID_PPV_ARGS(&T.begin_list[idx]))) &&
+             SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ealloc, nullptr,
+                                                 IID_PPV_ARGS(&T.end_list[idx])));
+        if (ok) {
+            T.begin_list[idx]->EndQuery(T.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx * 2);
+            ok = SUCCEEDED(T.begin_list[idx]->Close());
+        }
+        if (ok) {
+            T.end_list[idx]->EndQuery(T.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx * 2 + 1);
+            ok = SUCCEEDED(T.end_list[idx]->Close());
+        }
+        if (balloc)
+            balloc->Release();
+        if (ealloc)
+            ealloc->Release();
+        if (ok)
+            ok = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          IID_PPV_ARGS(&T.resolve_alloc[idx]))) &&
+                 SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, T.resolve_alloc[idx],
+                                                     nullptr, IID_PPV_ARGS(&T.resolve_list[idx])));
+        if (ok)
+            ok = SUCCEEDED(T.resolve_list[idx]->Close());
+    }
+    if (ok) {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 8 * 2 * sizeof(u64);
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ok = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&T.readback)));
+    }
+    if (ok)
+        ok = SUCCEEDED(q.queue->GetTimestampFrequency(&T.freq)) && T.freq != 0;
+    if (device)
+        device->Release();
+    if (ok)
+        LOG_I("gpu", "GPU timing enabled (timestamp frequency %llu)", (unsigned long long)T.freq);
+    else
+        LOG_W("gpu", "GPU timing unavailable");
+    if (!ok && T.heap) {
+        T.heap->Release();
+        T.heap = nullptr;
+    }
+}
+
+static void gpu_timing_harvest() {
+    GpuSubmitTiming& T = g_gpu_timing;
+    if (!T.heap)
+        return;
+    for (u32 idx = 0; idx != 8; idx++) {
+        if (!T.last_num[idx])
+            continue;
+        u32 s = (u32)T.last_slot[idx];
+        if (s >= GPU_MAX_QUEUES || g_queues[s].fence != T.last_fence[idx]) {
+            T.last_num[idx] = 0;
+            continue;
+        }
+        if (((g_queues[s].fence->GetCompletedValue() - T.last_num[idx]) >> 63) != 0)
+            continue;
+        u64 ts[2] = {};
+        D3D12_RANGE range = {(usize)idx * 2 * sizeof(u64), 2 * sizeof(u64)};
+        u8* mapped = nullptr;
+        if (SUCCEEDED(T.readback->Map(0, &range, (void**)&mapped))) {
+            memcpy(ts, mapped + idx * 2 * sizeof(u64), sizeof(ts));
+            D3D12_RANGE empty_range = {0, 0};
+            T.readback->Unmap(0, &empty_range);
+        }
+        T.last_num[idx] = 0;
+        if (ts[1] == ts[0] || T.freq == 0)
+            continue;
+        u64 us = (ts[1] - ts[0]) * 1000000 / T.freq;
+        T.total_us += us;
+        T.harvested++;
+        if (((us - T.max_us) >> 63) == 0 && us != T.max_us)
+            T.max_us = us;
+        if (T.last_upload[idx]) {
+            T.up_batches++;
+            T.up_total_us += us;
+            if (((us - T.up_max_us) >> 63) == 0 && us != T.up_max_us)
+                T.up_max_us = us;
+        }
+    }
+}
+
+// Caller holds g_submit_lock. Executes the caller's lists, bracketed by timestamp lists and a
+// resolve when timing is on and a ping-pong pair is free; plain execution otherwise.
+static void execute_lists_timed(GpuQueueSlot& q, u32 slot, u64 number, u32 count,
+                                ID3D12CommandList* const* lists) {
+    GpuSubmitTiming& T = g_gpu_timing;
+    if (!g_gpu_timing_tried) {
+        g_gpu_timing_tried = true;
+        const char* e = getenv("SLUDGE_GPU_TIMING");
+        if (e != nullptr && e[0] == '1')
+            gpu_timing_create(q);
+    }
+    if (!T.heap || count == 0 || (count >> 6) != 0 || q.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        q.queue->ExecuteCommandLists(count, lists);
+        return;
+    }
+    gpu_timing_harvest();
+    u32 idx = T.next & 7;
+    T.next++;
+    if (T.last_num[idx]) {
+        T.skipped++;
+        q.queue->ExecuteCommandLists(count, lists);
+        return;
+    }
+    bool recorded = SUCCEEDED(T.resolve_alloc[idx]->Reset()) &&
+                    SUCCEEDED(T.resolve_list[idx]->Reset(T.resolve_alloc[idx], nullptr));
+    if (recorded) {
+        T.resolve_list[idx]->ResolveQueryData(T.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx * 2, 2, T.readback,
+                                              idx * 2 * sizeof(u64));
+        recorded = SUCCEEDED(T.resolve_list[idx]->Close());
+    }
+    if (!recorded) {
+        if (!T.logged_fail) {
+            T.logged_fail = true;
+            LOG_W("gpu", "GPU timing: resolve list record failed; submission ran untimed");
+        }
+        q.queue->ExecuteCommandLists(count, lists);
+        return;
+    }
+    ID3D12CommandList* all[68];
+    all[0] = T.begin_list[idx];
+    for (u32 i = 0; i != count; i++)
+        all[1 + i] = lists[i];
+    all[1 + count] = T.end_list[idx];
+    all[2 + count] = T.resolve_list[idx];
+    q.queue->ExecuteCommandLists(count + 3, all);
+    T.last_slot[idx] = slot;
+    T.last_num[idx] = number;
+    T.last_fence[idx] = q.fence;
+    T.last_upload[idx] = slot == gpu_tile_queue_slot();
+    T.batches++;
+    T.lists_total += count;
+    if (T.batches % 512 == 0)
+        LOG_I("gpu",
+              "GPU timing: %llu batches timed (%llu skipped), avg %.2f us, max %.1f us, %.2f lists/batch; "
+              "tile queue: %llu batches, avg %.2f us, max %.1f us",
+              (unsigned long long)T.batches, (unsigned long long)T.skipped,
+              (f64)T.total_us / (f64)(T.harvested != 0 ? T.harvested : 1),
+              (f64)T.max_us / 1.0, (f64)T.lists_total / (f64)T.batches, (unsigned long long)T.up_batches,
+              T.up_batches ? (f64)T.up_total_us / (f64)T.up_batches : 0.0, (f64)T.up_max_us);
+}
 
 u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists) {
     if (slot >= GPU_MAX_QUEUES) {
@@ -1190,11 +1382,11 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     AcquireSRWLockExclusive(&g_submit_lock);
     u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
+    u64 number = ++q.submitted;
     if (count) {
         follow_tiles_locked(q);
-        q.queue->ExecuteCommandLists(count, lists);
+        execute_lists_timed(q, slot, number, count, lists);
     }
-    u64 number = ++q.submitted;
     q.queue->Signal(q.fence, number);
     u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
@@ -1240,7 +1432,7 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     GpuQueueSlot& q = g_queues[slot];
     if (count) {
         follow_tiles_locked(q);
-        q.queue->ExecuteCommandLists(count, lists);
+        execute_lists_timed(q, slot, number, count, lists);
     }
     q.queue->Signal(q.fence, number);
     u64 t_exec1 = prof ? prof_now_qpc() : 0;
