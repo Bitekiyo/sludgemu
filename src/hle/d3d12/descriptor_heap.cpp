@@ -18,6 +18,7 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/view_records.h"
+#include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/views.h"
 #include "hle/xmem/xmem.h"
 
@@ -1813,6 +1814,12 @@ static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE t
         flush_copy_batch(b, type);
 }
 
+// Tile-eviction LRU: a mirrored record whose view names a synced texture counts as a use of it.
+static void touch_entry_for_record(const ViewRecord* r, u32 epoch) {
+    if (r && r->state == VIEW_RECORD_LIVE && r->key.resource)
+        texture_sync_touch_desktop((ID3D12Resource*)(uintptr_t)r->key.resource, epoch);
+}
+
 static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
                                u32 type_word, u64 id, DescriptorCopyBatch* batch,
                                PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr) {
@@ -1821,6 +1828,10 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     bool same = seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD;
+    if (same && seen->epoch != rec_epoch) {
+        touch_entry_for_record(view_record_at(&t->records, (u32)raw_id), rec_epoch);
+        seen->epoch = rec_epoch;
+    }
     if (same && rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u) {
         // Touched within the last 8 epochs (<=2.0 s; grace is 16 epochs = 4.0 s): guaranteed live, skip
         // ViewRecord lookup.
@@ -1838,6 +1849,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
+    touch_entry_for_record(r, rec_epoch);
     if (r && same) {
         seen->epoch = rec_epoch;
         if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
@@ -2284,8 +2296,15 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
                     u32 shard = (u32)((q[1] >> RECORD_SHARD_SHIFT) & (RESOURCE_RECORD_SHARDS - 1));
                     u32 rec_epoch = *(const volatile u32*)&g_resource_records[shard].records.epoch;
                     if (rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u &&
-                        ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3])))
+                        ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3]))) {
+                        if (seen->epoch != rec_epoch) {
+                            u64 raw = q[1] & ~((u64)RECORD_SHARD_MASK << RECORD_SHARD_SHIFT);
+                            touch_entry_for_record(view_record_at(&g_resource_records[shard].records, (u32)raw),
+                                                   rec_epoch);
+                            seen->epoch = rec_epoch;
+                        }
                         continue;
+                    }
                 }
                 kind = FAST_REC;
             } else {
