@@ -739,8 +739,10 @@ static StoreNeed store_need(u64 key) {
 struct DxilIntern {
     u64 hash;
     u32 size;
+    u32 refs; // programs referencing dxil (owner + joiners); freed at zero
     const void* dxil;
 };
+#define DXIL_INTERN_TOMBSTONE ((const void*)(uintptr_t)1)
 #define DXIL_INTERN_SIZE 32768
 #define DXIL_INTERN_MAX  24576
 static DxilIntern g_dxil_intern[DXIL_INTERN_SIZE];
@@ -757,24 +759,95 @@ static void intern_dxil(ShaderBinary& b) {
     }
     AcquireSRWLockExclusive(&g_dxil_intern_lock);
     u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
-    while (g_dxil_intern[slot].dxil) {
+    u32 tombstone = DXIL_INTERN_SIZE;
+    for (;;) {
         DxilIntern& e = g_dxil_intern[slot];
-        if (e.hash == hash && e.size == b.dxil_size && memcmp(e.dxil, b.dxil, b.dxil_size) == 0) {
+        if (!e.dxil) {
+            if (g_dxil_intern_count < DXIL_INTERN_MAX) {
+                u32 at = tombstone != DXIL_INTERN_SIZE ? tombstone : slot;
+                g_dxil_intern[at] = {hash, (u32)b.dxil_size, 1, b.dxil};
+                g_dxil_intern_count++;
+            }
+            break;
+        }
+        if (e.dxil == DXIL_INTERN_TOMBSTONE) {
+            if (tombstone == DXIL_INTERN_SIZE)
+                tombstone = slot;
+        } else if (e.hash == hash && e.size == b.dxil_size && memcmp(e.dxil, b.dxil, b.dxil_size) == 0) {
             free(b.dxil);
             b.dxil = (void*)e.dxil;
             b.dxil_borrowed = true;
+            e.refs++;
             InterlockedIncrement(&g_stats.interned);
             InterlockedExchangeAdd(&g_stats.interned_bytes, (long)(b.dxil_size >> 10));
             break;
         }
         slot = (slot + 1) & (DXIL_INTERN_SIZE - 1);
     }
-    if (!b.dxil_borrowed && g_dxil_intern_count < DXIL_INTERN_MAX) {
-        g_dxil_intern[slot] = {hash, (u32)b.dxil_size, b.dxil};
-        g_dxil_intern_count++;
-    }
     ReleaseSRWLockExclusive(&g_dxil_intern_lock);
 }
+
+static u64 dxil_hash(const void* dxil, usize size) {
+    u64 hash = 0xcbf29ce484222325ull;
+    const u8* bytes = (const u8*)dxil;
+    for (usize i = 0; i < size; i++) {
+        hash ^= bytes[i];
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+
+// Drops one reference to an interned payload (or frees a never-interned one). The caller holds the
+// owning program's binary_lock.
+static void intern_release(const void* ptr, usize size) {
+    u64 hash = dxil_hash(ptr, size);
+    AcquireSRWLockExclusive(&g_dxil_intern_lock);
+    u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
+    while (g_dxil_intern[slot].dxil) {
+        DxilIntern& e = g_dxil_intern[slot];
+        if (e.dxil != DXIL_INTERN_TOMBSTONE && e.dxil == ptr) {
+            if (--e.refs == 0) {
+                free((void*)ptr);
+                e.dxil = DXIL_INTERN_TOMBSTONE;
+                g_dxil_intern_count--;
+            }
+            ReleaseSRWLockExclusive(&g_dxil_intern_lock);
+            return;
+        }
+        slot = (slot + 1) & (DXIL_INTERN_SIZE - 1);
+    }
+    ReleaseSRWLockExclusive(&g_dxil_intern_lock);
+    free((void*)ptr); // never interned (tiny, or table full): sole owner
+}
+
+const ShaderBinary* shader_program_binary_lock(ShaderProgram* p) {
+    AcquireSRWLockExclusive(&p->binary_lock);
+    InterlockedExchange64((volatile LONG64*)&p->last_use_ms, (LONG64)GetTickCount64());
+    if (!p->binary.dxil && p->state == PROGRAM_READY) {
+        bool got = false;
+        if (p->stored) {
+            ShaderBinary b = {};
+            if (shader_cache_load(p->key, p->code_size, &b)) {
+                intern_dxil(b);
+                p->binary = b;
+                got = true;
+            }
+        }
+        if (!got) {
+            // Not on disk (or unreadable): build again on the next request instead of handing null DXIL out.
+            InterlockedExchange((volatile LONG*)&p->state, PROGRAM_PENDING);
+            WakeByAddressAll((void*)&p->state);
+            return nullptr;
+        }
+    }
+    return p->binary.dxil ? &p->binary : nullptr;
+}
+
+void shader_program_binary_unlock(ShaderProgram* p) {
+    ReleaseSRWLockExclusive(&p->binary_lock);
+}
+
+
 
 // The program is built (or failed): waiters are woken and the jobs waiting for it queued.
 static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) {
@@ -787,6 +860,7 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
     p->binary = b;
     if (ready)
         intern_dxil(p->binary);
+    p->stored = ready && shader_cache_has(p->key, p->code_size);
     release_code(p);
     shader_compile_progress();
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
@@ -1121,6 +1195,14 @@ static void report_drained(const LARGE_INTEGER& start) {
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
           g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20),
           g_stats.interned, g_stats.interned_bytes);
+    // Bounded retained DXIL: at most every 15 s, let go of stored payloads idle for 30 s
+    // (variant creation reloads them from the disk cache under binary_lock).
+    static volatile LONG64 last_shrink_ms = 0;
+    u64 now_ms = GetTickCount64();
+    LONG64 prev_shrink = last_shrink_ms;
+    if (now_ms - (u64)prev_shrink >= 15000 &&
+        InterlockedCompareExchange64(&last_shrink_ms, (LONG64)now_ms, prev_shrink) == prev_shrink)
+        shader_programs_shrink_dxil();
 }
 
 static DWORD WINAPI worker_main(void* param) {
@@ -1424,6 +1506,36 @@ static void choose_backend(ID3D12Device* device) {
     }
     LOG_I("gpu", "shader backend: DXIL for every program (HLSL where it can't yet); %s container hash%s",
           bypass_ok ? "bypass" : "retail", g_dxil_create ? "; every program validated by dxil.dll" : "");
+}
+
+void shader_programs_shrink_dxil() {
+    u64 freed = 0;
+    u32 shrunk = 0;
+    u64 now = GetTickCount64();
+    AcquireSRWLockShared(&g_program_lock);
+    for (u32 i = 0; i < PROGRAM_TABLE_SIZE; i++) {
+        ShaderProgram* p = g_programs[i];
+        if (!p || p->state != PROGRAM_READY || !p->stored)
+            continue;
+        // Only programs no pipeline creation has needed lately: hot ones keep their DXIL resident.
+        if (p->last_use_ms && now - (u64)p->last_use_ms < 30000)
+            continue;
+        AcquireSRWLockExclusive(&p->binary_lock);
+        ShaderBinary& b = p->binary;
+        if (b.dxil) {
+            intern_release(b.dxil, b.dxil_size);
+            freed += b.dxil_size;
+            shrunk++;
+            b.dxil = nullptr;
+            b.dxil_borrowed = false;
+        }
+        ReleaseSRWLockExclusive(&p->binary_lock);
+    }
+    ReleaseSRWLockShared(&g_program_lock);
+    if (shrunk)
+        LOG_I("gpu",
+              "shader DXIL shrink: %u programs let go, %llu MiB freed (reloaded from the disk cache on demand)",
+              shrunk, (unsigned long long)(freed >> 20));
 }
 
 bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, const wchar_t* cache_root) {

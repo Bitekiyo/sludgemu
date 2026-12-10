@@ -1064,12 +1064,25 @@ static void dump_failed_pso_blob(u64 pso_key, const char* stage, u64 prog_key, c
 static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
                                           ID3D12RootSignature* signature, u64 key, HRESULT* result,
                                           PipelineOrigin* origin) {
-    const ShaderBinary& first = pso->programs[0]->binary;
-    const ShaderBinary* ps = pso->programs[1] ? &pso->programs[1]->binary : nullptr;
+    const ShaderBinary* firstp = shader_program_binary_lock(pso->programs[0]);
+    const ShaderBinary* psp = pso->programs[1] ? shader_program_binary_lock(pso->programs[1]) : nullptr;
+    if (!firstp || (pso->programs[1] && !psp)) {
+        if (psp)
+            shader_program_binary_unlock(pso->programs[1]);
+        if (firstp)
+            shader_program_binary_unlock(pso->programs[0]);
+        *result = E_OUTOFMEMORY; // must be rebuilt (or its DXIL reload failed): build_variant retries
+        return nullptr;
+    }
+    const ShaderBinary& first = *firstp;
+    const ShaderBinary* ps = psp;
     const D3D12_SHADER_BYTECODE* gs = nullptr;
     if (o.rect_list && !pso->mesh) {
         gs = shader_rect_list_gs(first.vs_param_mask);
         if (!gs) {
+            shader_program_binary_unlock(pso->programs[0]);
+            if (pso->programs[1])
+                shader_program_binary_unlock(pso->programs[1]);
             *result = E_FAIL;
             return nullptr;
         }
@@ -1106,6 +1119,9 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
         if (ps && pso->programs[1])
             dump_failed_pso_blob(key, "ps", pso->programs[1]->key, ps->dxil, ps->dxil_size);
     }
+    shader_program_binary_unlock(pso->programs[0]);
+    if (pso->programs[1])
+        shader_program_binary_unlock(pso->programs[1]);
     return desktop;
 }
 
@@ -1125,7 +1141,13 @@ static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const P
 
 static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature,
                                            u64 key, HRESULT* result, PipelineOrigin* origin) {
-    const ShaderBinary& cs = pso->programs[0]->binary;
+    const ShaderBinary* csp = shader_program_binary_lock(pso->programs[0]);
+    if (!csp) {
+        shader_program_binary_unlock(pso->programs[0]);
+        *result = E_OUTOFMEMORY; // must be rebuilt (or its DXIL reload failed): build_variant retries
+        return nullptr;
+    }
+    const ShaderBinary& cs = *csp;
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
@@ -1148,6 +1170,7 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
               cs.dxil_size);
         dump_failed_pso_blob(key, "cs", pso->programs[0]->key, cs.dxil, cs.dxil_size);
     }
+    shader_program_binary_unlock(pso->programs[0]);
     return desktop;
 }
 
@@ -1487,8 +1510,13 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                       (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
                       (unsigned)(pso->programs[0]->binary.dxil_size >> 10), isolated_status_text(iso_status),
                       iso_ms);
-                dump_failed_pso_blob(key, "cs", pso->programs[0]->key, pso->programs[0]->binary.dxil,
-                                     pso->programs[0]->binary.dxil_size);
+                {
+                    const ShaderBinary* db = shader_program_binary_lock(pso->programs[0]);
+                    if (db && db->dxil)
+                        dump_failed_pso_blob(key, "cs", pso->programs[0]->key, db->dxil, db->dxil_size);
+                    if (db)
+                        shader_program_binary_unlock(pso->programs[0]);
+                }
                 u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
                 warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
                 return nullptr;
