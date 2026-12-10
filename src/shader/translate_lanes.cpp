@@ -899,30 +899,79 @@ static bool backward(Translator& t, LaneAnalysis& a) {
     const Program& p = t.program;
     u32 live[256];
     // Liveness only widens, through a lattice a few chain entries high: a handful of rounds settle it.
+    // The backward transfer over a block is a pure function of its successors' live sets, so cache its
+    // result keyed on their versions (bumped whenever a live set changes); settling rounds then mostly
+    // reuse it instead of re-walking the block.
+    u32* live_ver = (u32*)calloc(p.block_count, sizeof(u32));
+    u32(*cache_in)[256] = (u32(*)[256])malloc((usize)p.block_count * sizeof(u32[256]));
+    u32(*cache_key)[2] = (u32(*)[2])calloc(p.block_count, sizeof(u32[2]));
+    bool cache_ok = live_ver != nullptr && cache_in != nullptr && cache_key != nullptr;
+    if (!cache_ok) {
+        free(live_ver);
+        free(cache_in);
+        free(cache_key);
+        live_ver = nullptr;
+        cache_in = nullptr;
+        cache_key = nullptr;
+    }
     for (u32 round = 0;; round++) {
-        if (round == 64)
+        if (round == 64) {
+            free(live_ver);
+            free(cache_in);
+            free(cache_key);
             return false;
+        }
         bool changed = false;
-        for (u32 b = p.block_count; b-- > 0;) {
+        for (u32 b = p.block_count; b-- != 0;) {
             if (!a.reached[b])
                 continue;
             live_out(t, a, b, live);
-            for (u32 i = p.blocks[b].end; i-- > p.blocks[b].first;)
-                live_transfer(t, a, i, live, false);
+            bool cached = false;
+            if (cache_ok) {
+                s32 n0 = p.blocks[b].next[0], n1 = p.blocks[b].next[1];
+                u32 key0 = n0 == -1 ? 0 : live_ver[n0];
+                u32 key1 = n1 == -1 ? 0 : live_ver[n1];
+                if (live_ver[b] != 0 && cache_key[b][0] == key0 && cache_key[b][1] == key1) {
+                    memcpy(live, cache_in[b], sizeof(live));
+                    cached = true;
+                } else {
+                    for (u32 i = p.blocks[b].end; i != p.blocks[b].first;) {
+                        i--;
+                        live_transfer(t, a, i, live, false);
+                    }
+                    memcpy(cache_in[b], live, sizeof(live));
+                    cache_key[b][0] = key0;
+                    cache_key[b][1] = key1;
+                    cached = true;
+                }
+            }
+            if (!cached) {
+                for (u32 i = p.blocks[b].end; i != p.blocks[b].first;) {
+                    i--;
+                    live_transfer(t, a, i, live, false);
+                }
+            }
             if (memcmp(live, a.live[b], sizeof(live)) != 0) {
                 memcpy(a.live[b], live, sizeof(live));
+                if (cache_ok)
+                    live_ver[b]++;
                 changed = true;
             }
         }
         if (!changed)
             break;
     }
-    for (u32 b = 0; b < p.block_count; b++) {
+    free(live_ver);
+    free(cache_in);
+    free(cache_key);
+    for (u32 b = 0; b != p.block_count; b++) {
         if (!a.reached[b])
             continue;
         live_out(t, a, b, live);
-        for (u32 i = p.blocks[b].end; i-- > p.blocks[b].first;)
+        for (u32 i = p.blocks[b].end; i != p.blocks[b].first;) {
+            i--;
             live_transfer(t, a, i, live, true);
+        }
     }
     return true;
 }
