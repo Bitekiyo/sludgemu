@@ -133,6 +133,8 @@ static struct {
     volatile long cached, built, failed;
     volatile long dxil;      // of the built ones, programs written as DXIL directly
     volatile long fallbacks; // programs the DXIL backend refused, built through HLSL instead
+    volatile long interned;  // owned DXIL payloads that joined an earlier identical payload (copy freed)
+    volatile long interned_bytes;
     long reported;           // cached + built + failed at the last report (under g_job_lock)
     LARGE_INTEGER start;     // when the queue last went from idle to busy (under g_job_lock)
     long compile_waits;      // compiles that waited for memory (under g_job_lock)
@@ -729,6 +731,51 @@ static StoreNeed store_need(u64 key) {
     }
 }
 
+// Identical DXIL payloads under different program keys are common (the disk pack holds ~28%
+// duplicate bytes): share one owned allocation per distinct payload. The first program keeps
+// ownership (dxil_borrowed false, freed with it at shutdown); joiners point at the same bytes as
+// borrowed and free their own copy here, before the program is published READY below, so no reader
+// can race the free. Byte-compare on hash+size hit, so collisions cannot alias distinct payloads.
+struct DxilIntern {
+    u64 hash;
+    u32 size;
+    const void* dxil;
+};
+#define DXIL_INTERN_SIZE 32768
+#define DXIL_INTERN_MAX 24576
+static DxilIntern g_dxil_intern[DXIL_INTERN_SIZE];
+static u32 g_dxil_intern_count;
+static SRWLOCK g_dxil_intern_lock = SRWLOCK_INIT;
+
+static void intern_dxil(ShaderBinary& b) {
+    if (!b.dxil || b.dxil_borrowed || b.dxil_size < 16)
+        return;
+    u64 hash = 0xcbf29ce484222325ull;
+    for (u32 i = 0; i < b.dxil_size; i++) {
+        hash ^= ((const u8*)b.dxil)[i];
+        hash *= 0x100000001b3ull;
+    }
+    AcquireSRWLockExclusive(&g_dxil_intern_lock);
+    u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
+    while (g_dxil_intern[slot].dxil) {
+        DxilIntern& e = g_dxil_intern[slot];
+        if (e.hash == hash && e.size == b.dxil_size && memcmp(e.dxil, b.dxil, b.dxil_size) == 0) {
+            free(b.dxil);
+            b.dxil = (void*)e.dxil;
+            b.dxil_borrowed = true;
+            InterlockedIncrement(&g_stats.interned);
+            InterlockedExchangeAdd(&g_stats.interned_bytes, (long)(b.dxil_size >> 10));
+            break;
+        }
+        slot = (slot + 1) & (DXIL_INTERN_SIZE - 1);
+    }
+    if (!b.dxil_borrowed && g_dxil_intern_count < DXIL_INTERN_MAX) {
+        g_dxil_intern[slot] = {hash, (u32)b.dxil_size, b.dxil};
+        g_dxil_intern_count++;
+    }
+    ReleaseSRWLockExclusive(&g_dxil_intern_lock);
+}
+
 // The program is built (or failed): waiters are woken and the jobs waiting for it queued.
 static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) {
     // Once per program and run, built or from the cache: what it draws or computes lacks every hit.
@@ -738,6 +785,8 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
               "(every ray misses) until ray tracing is translated",
               (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
+    if (ready)
+        intern_dxil(p->binary);
     release_code(p);
     shader_compile_progress();
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
@@ -1067,9 +1116,9 @@ static void report_drained(const LARGE_INTEGER& start) {
     LOG_I("gpu",
           "shader queue drained (busy %.1f s): %ld programs since the last report; in all %ld from the disk "
           "cache, %ld translated (%ld written as DXIL directly, %ld through HLSL after the DXIL path refused "
-          "them), %ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at once",
+          "them), %ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at once; %ld DXIL payloads shared (%ld KiB not duplicated)",
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
-          g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20));
+          g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20), g_stats.interned, g_stats.interned_bytes);
 }
 
 static DWORD WINAPI worker_main(void* param) {
