@@ -1831,6 +1831,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
     if (alloc_ticks)
         *alloc_ticks += pt3 - pt2;
     bool recorded = false;
+    bool used_wc = false;
     ID3D12Resource* run_pool = nullptr;
     u64 run_dst = 0, run_src = 0, run_bytes = 0;
     auto flush_whole_run = [&]() {
@@ -1853,7 +1854,9 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                 // Copy title memory into the cached snapshot first, then stage from the snapshot so we
                 // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
                 memcpy((u8*)snapshot + offset, up.host + offset, size);
-                mem_copy_wc(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
+                mem_copy_wc_nofence(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
+                if (size >= 128)
+                    used_wc = true;
                 list->CopyBufferRegion(pool, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
                 g_pt.counters.changed_dwords += size / 4;
@@ -1864,7 +1867,8 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             continue;
         }
         if (up.host && staged) {
-            mem_copy_wc(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
+            mem_copy_wc_nofence(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
+            used_wc = true;
             if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
                 run_bytes += GPU_TILE_SIZE;
             } else {
@@ -1905,6 +1909,8 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             list_unit(u, up.key);
         }
     }
+    if (used_wc)
+        mem_wc_fence();
     flush_whole_run();
     if (copy_ticks)
         *copy_ticks += prof_now_qpc() - pt3;
@@ -2140,26 +2146,34 @@ static void flush_locked() {
     for (u32 i = upload_pos; i < s_uploads.count; i++)
         rem_bytes += s_uploads.items[i].staged_bytes;
     CopyList& l = g_pt.lists[g_pt.next_list];
-    u64 pt_t0 = prof ? prof_now_qpc() : 0;
-    bool recording = begin_list(l);
-    u64 pt_t1 = prof ? prof_now_qpc() : 0;
-    if (prof)
-        begin_ticks += pt_t1 - pt_t0;
-    bool copied = record_upload_slice(recording ? l.list : nullptr, upload_pos, s_uploads.count, rem_bytes,
-                                      prof ? &alloc_ticks : nullptr, prof ? &copy_ticks : nullptr);
-    // The directory takes a second region of the staging ring. Growing the ring for it retires the buffer
-    // the units' copies read, so the list holds that buffer until it is submitted.
-    ID3D12Resource* units_staging = copied ? g_pt.staging.buffer : nullptr;
-    if (units_staging)
-        units_staging->AddRef();
-    copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
-    u32 returned = recording ? record_returns(l.list) : 0;
-    copied = copied || returned;
-    if (recording)
-        l.list->Close();
+    bool has_list_work = (upload_pos < s_uploads.count) || gpu_directory_pending() || returning;
+    bool recording = false;
+    bool copied = false;
+    ID3D12Resource* units_staging = nullptr;
+    u32 returned = 0;
+    if (has_list_work) {
+        u64 pt_t0 = prof ? prof_now_qpc() : 0;
+        recording = begin_list(l);
+        u64 pt_t1 = prof ? prof_now_qpc() : 0;
+        if (prof)
+            begin_ticks += pt_t1 - pt_t0;
+        copied = record_upload_slice(recording ? l.list : nullptr, upload_pos, s_uploads.count, rem_bytes,
+                                     prof ? &alloc_ticks : nullptr, prof ? &copy_ticks : nullptr);
+        // The directory takes a second region of the staging ring. Growing the ring for it retires the buffer
+        // the units' copies read, so the list holds that buffer until it is submitted.
+        units_staging = copied ? g_pt.staging.buffer : nullptr;
+        if (units_staging)
+            units_staging->AddRef();
+        copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
+        returned = recording ? record_returns(l.list) : 0;
+        copied = copied || returned;
+        if (recording)
+            l.list->Close();
+    }
     u64 pt_t2 = prof ? prof_now_qpc() : 0;
     if (prof) {
-        prof_record(PROF_PT_BEGIN_LIST, prof_qpc_to_us(begin_ticks), 0, "gpu", "PTBeginList");
+        if (begin_ticks || has_list_work)
+            prof_record(PROF_PT_BEGIN_LIST, prof_qpc_to_us(begin_ticks), 0, "gpu", "PTBeginList");
         prof_record(PROF_PT_REC_WORK, prof_qpc_to_us(work_ticks), s_uploads.count);
         prof_record(PROF_PT_REC_DIFF, prof_qpc_to_us(diff_ticks), s_runs.count);
         prof_record(PROF_PT_REC_ALLOC, prof_qpc_to_us(alloc_ticks), total_bytes);
