@@ -238,6 +238,7 @@ static s64 g_qpc_offset = 0;
 static s64 g_qpc_freeze_start = 0;
 static volatile LONG64 g_qpc_last_returned = 0;
 static volatile long g_qpc_frozen = 0;
+static volatile long g_qpc_ever_dilated = 0;
 
 static s64 bump_monotonic_qpc(s64 candidate) {
     for (;;) {
@@ -256,6 +257,12 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
     if (!QueryPerformanceCounter(&raw))
         return FALSE;
     bool stalled = shader_translation_stall_active();
+    // Lock-free fast path while no shader/PSO stall dilation has ever occurred: hardware QPC is already
+    // monotonic, avoiding shared-SRWLOCK and global atomic CAS cache-line ping-pong across game threads.
+    if (!stalled && !*(const volatile long*)&g_qpc_ever_dilated) {
+        out->QuadPart = raw.QuadPart;
+        return TRUE;
+    }
     // Steady-state shared-lock fast path for both normal (1x) and dilated (1/16x) modes so
     // hot QPC spin loops never contend on an exclusive lock and always make forward progress.
     if ((!stalled && !g_qpc_frozen) || (stalled && g_qpc_frozen)) {
@@ -277,6 +284,14 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
     }
     AcquireSRWLockExclusive(&g_qpc_lock);
     if (stalled && !g_qpc_frozen) {
+        if (!g_qpc_ever_dilated) {
+            InterlockedExchange(&g_qpc_ever_dilated, 1);
+            // Re-read raw QPC after publishing g_qpc_ever_dilated so freeze_start >= any value returned
+            // by a concurrent lock-free caller that read QPC before observing the flag.
+            QueryPerformanceCounter(&raw);
+            if (raw.QuadPart > g_qpc_last_returned)
+                g_qpc_last_returned = raw.QuadPart;
+        }
         g_qpc_freeze_start = raw.QuadPart;
         g_qpc_frozen = 1;
     } else if (!stalled && g_qpc_frozen) {
@@ -313,6 +328,7 @@ static u64 g_tick_offset = 0;
 static u64 g_tick_freeze_start = 0;
 static volatile LONG64 g_tick_last_returned = 0;
 static volatile long g_tick_frozen = 0;
+static volatile long g_tick_ever_dilated = 0;
 
 static u64 bump_monotonic_tick(u64 candidate) {
     for (;;) {
@@ -327,6 +343,8 @@ static u64 bump_monotonic_tick(u64 candidate) {
 static ULONGLONG WINAPI hk_GetTickCount64() {
     u64 raw = GetTickCount64();
     bool stalled = shader_translation_stall_active();
+    if (!stalled && !*(const volatile long*)&g_tick_ever_dilated)
+        return raw;
     if ((!stalled && !g_tick_frozen) || (stalled && g_tick_frozen)) {
         AcquireSRWLockShared(&g_tick_lock);
         if (!stalled && !g_tick_frozen) {
@@ -345,6 +363,12 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
     }
     AcquireSRWLockExclusive(&g_tick_lock);
     if (stalled && !g_tick_frozen) {
+        if (!g_tick_ever_dilated) {
+            InterlockedExchange(&g_tick_ever_dilated, 1);
+            raw = GetTickCount64();
+            if ((s64)raw > g_tick_last_returned)
+                g_tick_last_returned = (LONG64)raw;
+        }
         g_tick_freeze_start = raw;
         g_tick_frozen = 1;
     } else if (!stalled && g_tick_frozen) {
