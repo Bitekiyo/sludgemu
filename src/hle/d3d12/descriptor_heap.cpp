@@ -1892,8 +1892,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
             same = false;
         }
     }
-    if (type_word & DESCRIPTOR_MARKER_IMAGE)
-        touch_entry_for_record(r, rec_epoch);
+    touch_entry_for_record(r, rec_epoch); // every record bind refreshes the texture LRU (eviction)
     if (r && same) {
         seen->epoch = rec_epoch;
         if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
