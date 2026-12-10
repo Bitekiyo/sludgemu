@@ -115,6 +115,8 @@ static bool begin_exec_guard(IrTranslator& x) {
     u64 all;
     if (ir_const_value(x.m, cond, &all) && all)
         return false;
+    if (x.guard_join != IR_NO_BLOCK && x.in_exec_scope)
+        return false; // the enclosing scope branch already restricts execution to these lanes
     ti_begin_guard(x, cond);
     return true;
 }

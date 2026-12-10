@@ -138,6 +138,13 @@ struct IrTranslator {
     u8* in_scope;       // per block: inside a recovered divergence scope (see compute_scope_info)
     u32* idom_arr;    // immediate dominators per block (compute_scope_info)
     u32* ipdom_arr;   // immediate post-dominators per block, block_count = pseudo exit
+    u8* struct_seen;     // structured walk scratch: 0 unseen, 1 queued exit, 2 emitted
+    u32* struct_exits;   // labeled exits collected by the structured walk
+    u32 struct_exit_count;
+    u32* scope_restore_arr; // per entry block: its divergence scope's restore block
+    u8* scope_ok_arr;       // per entry block: the scope may emit under a branch guard
+    u32 struct_guard_stack[64]; // restore blocks of scopes enclosing the structured walk
+    u32 struct_guard_depth;
     u32 block;
     IrVar* loop_counter;
     u32* rpo_index;
