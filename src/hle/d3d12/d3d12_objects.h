@@ -32,6 +32,7 @@
 
 // Size of one console descriptor of a heap type, 0 for an unknown type.
 u32 console_descriptor_size(u32 heap_type);
+u64 console_descriptor_records_bytes(u64* live, u64* highwater);
 
 struct ConsoleDevice {
     ConsoleObjectHeader header;

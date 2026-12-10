@@ -55,8 +55,8 @@ static_assert(sizeof(ViewKey) == 120, "view key layout");
 // Record ids: the index in the low half, the record's generation (never 0) in the high half. 0 is no record.
 #define VIEW_RECORD_NONE 0xFFFFFFFFu // no index
 
-// Records live in chunks that are never freed (lock-free lookups), up to 4M of them.
-#define VIEW_RECORD_CHUNK_SHIFT 12
+// Records live in chunks that are never freed (lock-free lookups), up to 256K per shard (1024 x 256).
+#define VIEW_RECORD_CHUNK_SHIFT 8 // 256 records (48 KiB) per chunk to avoid 256-shard tail waste
 #define VIEW_RECORD_CHUNK       (1u << VIEW_RECORD_CHUNK_SHIFT)
 #define VIEW_RECORD_MAX_CHUNKS  1024
 
