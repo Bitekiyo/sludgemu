@@ -1055,7 +1055,7 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
         bool done = true;
         for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
             u64 need = r.point.after[q];
-            if (!need || !g_queues[q].queue)
+            if (!need || !g_queues[q].queue || g_queues[q].generation != r.point.generation[q])
                 continue;
             if (need > g_queues[q].completed) {
                 u64 comp = g_queues[q].fence->GetCompletedValue();
@@ -1530,8 +1530,10 @@ void gpu_retire_batch(IUnknown* const* objects, u32 count) {
         return;
     }
     GpuRetirePoint point = {};
-    for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         point.after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
+        point.generation[q] = g_queues[q].generation;
+    }
     u32 mask = g_retired_capacity - 1;
     for (u32 i = 0; i < count; i++) {
         if (!objects[i])
