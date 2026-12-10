@@ -17,8 +17,8 @@
 #include "gpu/page_tables.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
-#include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
+#include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/views.h"
 #include "hle/xmem/xmem.h"
 
@@ -1828,6 +1828,10 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     bool same = seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD;
+    if (same && seen->epoch != rec_epoch) {
+        touch_entry_for_record(view_record_at(&t->records, (u32)raw_id), rec_epoch);
+        seen->epoch = rec_epoch;
+    }
     if (same && rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u) {
         // Touched within the last 8 epochs (<=2.0 s; grace is 16 epochs = 4.0 s): guaranteed live, skip
         // ViewRecord lookup.
@@ -1845,8 +1849,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
-    if (type_word & DESCRIPTOR_MARKER_IMAGE)
-        touch_entry_for_record(r, rec_epoch);
+    touch_entry_for_record(r, rec_epoch);
     if (r && same) {
         seen->epoch = rec_epoch;
         if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
@@ -1865,14 +1868,6 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     if (r && !psb && !show_record(heap, desktop_index, id, t, raw_id))
         r = nullptr;
-    if (seen) {
-        seen->address = id;
-        seen->records = SEEN_RECORD;
-        if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
-            memcpy(seen->tail, console + 16, 16);
-        seen->generation = r ? 1 : 0; // a null view is written again, the record may be named anew
-        seen->epoch = r ? rec_epoch : 0;
-    }
     if (r) {
         push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, view_record_index(raw_id)), seen, id);
         write_shadow(heap, desktop_index, console, r->key.bits);
@@ -1886,6 +1881,14 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word), seen, id);
         write_shadow(heap, desktop_index, console, nullptr);
         queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
+    }
+    if (seen) {
+        seen->address = id;
+        seen->records = SEEN_RECORD;
+        if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
+            memcpy(seen->tail, console + 16, 16);
+        seen->generation = r ? 1 : 0; // a null view is written again, the record may be named anew
+        seen->epoch = r ? rec_epoch : 0;
     }
     return true;
 }
@@ -1931,12 +1934,6 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
     bool null_view = seen && seen->generation && seen->records == SEEN_DATA;
     if (null_view && seen->address == fingerprint)
         return false;
-    if (seen) {
-        seen->address = fingerprint;
-        seen->records = SEEN_DATA;
-        seen->generation = 1;
-        seen->epoch = 0;
-    }
     if (!null_view) {
         u64 q0, q1;
         memcpy(&q0, console, 8);
@@ -1953,6 +1950,12 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
     }
     write_shadow(heap, desktop_index, console, nullptr);
     queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
+    if (seen) {
+        seen->address = fingerprint;
+        seen->records = SEEN_DATA;
+        seen->generation = 1;
+        seen->epoch = 0;
+    }
     return true;
 }
 
@@ -1983,7 +1986,7 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
                 if (pr && pr->hash == hash && pr->key.bits[0] == key.bits[0] &&
                     pr->key.resource == key.resource && memcmp(&pr->key, &key, sizeof(ViewKey)) == 0) {
                     u32 prev_gen = (u32)(prev_raw >> 32);
-                    if (view_record_generation(pr) == prev_gen && pr->state == VIEW_RECORD_LIVE &&
+                    if (pr->generation == prev_gen && pr->state == VIEW_RECORD_LIVE &&
                         *(const volatile u64*)&heap->records[index] == prev_id) {
                         id = prev_id;
                         raw_id = prev_raw;
@@ -2159,11 +2162,9 @@ static bool mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* con
 }
 
 void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
-    ConsoleDescriptorHeap* heap = slot.heap;
-    if (!heap || !heap->visible || !count || slot.index >= heap->identity_count)
+    if (!slot.visible_cpu.ptr || !count)
         return;
-    if (count > heap->identity_count - slot.index)
-        count = heap->identity_count - slot.index;
+    ConsoleDescriptorHeap* heap = slot.heap;
     u32 window_gen = gpu_window_generation();
     u32 bytes =
         heap->stride < CONSOLE_DESCRIPTOR_SIZE_RESOURCE ? heap->stride : CONSOLE_DESCRIPTOR_SIZE_RESOURCE;
@@ -2295,8 +2296,15 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
                     u32 shard = (u32)((q[1] >> RECORD_SHARD_SHIFT) & (RESOURCE_RECORD_SHARDS - 1));
                     u32 rec_epoch = *(const volatile u32*)&g_resource_records[shard].records.epoch;
                     if (rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u &&
-                        ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3])))
+                        ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3]))) {
+                        if (seen->epoch != rec_epoch) {
+                            u64 raw = q[1] & ~((u64)RECORD_SHARD_MASK << RECORD_SHARD_SHIFT);
+                            touch_entry_for_record(view_record_at(&g_resource_records[shard].records, (u32)raw),
+                                                   rec_epoch);
+                            seen->epoch = rec_epoch;
+                        }
                         continue;
+                    }
                 }
                 kind = FAST_REC;
             } else {
