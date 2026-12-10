@@ -354,16 +354,16 @@ bool rt_vertices_record(ID3D12GraphicsCommandList* list, u64 src, u32 stride, Rt
     return true;
 }
 
-bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, bool wide, u32 triangles, u32 vertices,
-                       u64 dst) {
+bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, RtIndexKind kind, bool flip, u32 triangles,
+                       u32 vertices, u64 dst) {
     if (!triangles)
         return true;
     if (!pass_ready(g_index_pass))
         return false;
-    u32 params[4] = {triangles, vertices, wide ? 1u : 0u, (u32)(src & 3)};
+    u32 params[5] = {triangles, vertices, (u32)kind, (u32)(src & 3), flip ? 1u : 0u};
     list->SetComputeRootSignature(g_index_pass.signature);
     list->SetPipelineState(g_index_pass.pipeline);
-    list->SetComputeRoot32BitConstants(0, 4, params, 0);
+    list->SetComputeRoot32BitConstants(0, 5, params, 0);
     list->SetComputeRootShaderResourceView(1, src & ~3ull);
     list->SetComputeRootUnorderedAccessView(2, dst);
     list->Dispatch((triangles + 63) / 64, 1, 1);

@@ -35,18 +35,24 @@ bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_byt
 // restores. The caller orders the copy with its reads. False (logged once) if the pass can't run.
 bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u32 count);
 
-// Records the copy of a bottom-level build's index buffer at desktop address `src` (title memory; 32-bit
-// indices if `wide`, else 16-bit) to `dst` (4-byte aligned unordered access memory, 12 bytes per triangle) as
-// 32-bit indices, triangles with an index at or past `vertices` made degenerate (see
-// shaders/rt_indices.hlsl), on `list`: sets its compute pipeline and root signature, which the caller
-// restores. False (logged once) if the pass can't run.
-bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, bool wide, u32 triangles, u32 vertices,
-                       u64 dst);
+// Index buffer formats the index pass decodes (shaders/rt_indices.hlsl).
+enum RtIndexKind : u32 {
+    RT_INDEX_16,
+    RT_INDEX_32,
+    RT_INDEX_CLUSTERS, // the console builder's clustered triangles (see the pass)
+};
+// Records the copy of a bottom-level build's index buffer of `kind` at desktop address `src` (title memory)
+// to `dst` (4-byte aligned unordered access memory, 12 bytes per triangle) as 32-bit indices, triangles with
+// an index at or past `vertices` made degenerate and, with `flip`, clustered triangles' first and last
+// corners swapped (see shaders/rt_indices.hlsl), on `list`: sets its compute pipeline and root signature,
+// which the caller restores. False (logged once) if the pass can't run.
+bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, RtIndexKind kind, bool flip, u32 triangles,
+                       u32 vertices, u64 dst);
 
 // Vertex position formats the vertex pass decodes (shaders/rt_vertices.hlsl).
 enum RtVertexKind : u32 {
     RT_VERTEX_FLOAT3,
-    RT_VERTEX_FLOAT2,
+    RT_VERTEX_QUANTIZED, // the console builder's quantized positions, `src` at their header (see the pass)
     RT_VERTEX_HALF4,
     RT_VERTEX_HALF2,
     RT_VERTEX_SNORM4,

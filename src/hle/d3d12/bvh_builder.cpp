@@ -7,6 +7,11 @@
 //
 // Sizes reported to the title are the desktop driver's. Postbuild information reports a structure's
 // largest size: compacted copies get as much title memory as the structure, and are clones on desktop.
+//
+// The console builder takes geometry DXR doesn't: index buffers of R16_TYPELESS hold clustered triangles,
+// vertex buffers of R32G32_FLOAT quantized positions after a header, and bit 15 of a vertex stride flips
+// clustered triangles (the stride is its low 15 bits). The index and vertex passes decode them
+// (gpu/shaders/rt_indices.hlsl, rt_vertices.hlsl) into what the desktop build reads.
 
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +27,16 @@
 #define CONSOLE_BUILD_FLAG_DEHYDRATE 0x40000000u
 
 #define INSTANCE_DESC_BYTES 64u
+
+// The console builder's own geometry (see the top of the file).
+#define CONSOLE_INDEX_CLUSTERS   DXGI_FORMAT_R16_TYPELESS
+#define CONSOLE_VERTEX_QUANTIZED DXGI_FORMAT_R32G32_FLOAT
+#define CONSOLE_STRIDE_MASK      0x7FFFu
+#define CONSOLE_STRIDE_FLIP      0x8000u
+#define QUANTIZED_HEADER_BYTES   32u
+// Clustered index buffers: a 12-byte header, then at most a 16-byte cluster per triangle (each has one at
+// least), a dword per triangle and three 16-bit indices per triangle at most.
+#define CLUSTERED_BYTES(triangles) (12 + 26ull * (triangles))
 
 // The title allocates the object (24 bytes) and runs our constructor on it; only we read it.
 struct BvhBuilder {
@@ -89,10 +104,18 @@ static bool input_address(u64* address, u64 bytes) {
     return true;
 }
 
-// Desktop inputs of console build inputs: index formats made the integer ones desktop wants (console
-// titles name them by their typeless formats), geometries in one array; with `translate`, the geometries'
-// title addresses made desktop ones (top-level inputs keep theirs: the instance pass reads them). `out`'s
-// geometries are malloc'd (free them). False if an address can't be translated or without memory.
+// Geometry `i` of console bottom-level build inputs.
+static const D3D12_RAYTRACING_GEOMETRY_DESC&
+console_geometry(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inputs, u32 i) {
+    return inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? inputs.pGeometryDescs[i]
+                                                             : *inputs.ppGeometryDescs[i];
+}
+
+// Desktop inputs of console build inputs, geometries in one array: clustered indices stand as the 32-bit
+// ones the index pass makes of them, strides lose the console's flag bit; with `translate`, the geometries'
+// title addresses made desktop ones (top-level inputs keep theirs: the instance pass reads them), quantized
+// vertex buffers' covering their header. `out`'s geometries are malloc'd (free them). False if an address
+// can't be translated or without memory.
 static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS* inputs, bool translate,
                            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS* out,
                            D3D12_RAYTRACING_GEOMETRY_DESC** geometries) {
@@ -108,24 +131,28 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
     bool ok = true;
     for (u32 i = 0; i < inputs->NumDescs && ok; i++) {
         D3D12_RAYTRACING_GEOMETRY_DESC& d = g[i];
-        d = inputs->DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? inputs->pGeometryDescs[i]
-                                                               : *inputs->ppGeometryDescs[i];
+        d = console_geometry(*inputs, i);
         if (d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
             D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t = d.Triangles;
-            if (t.IndexFormat == DXGI_FORMAT_R16_TYPELESS)
-                t.IndexFormat = DXGI_FORMAT_R16_UINT;
-            else if (t.IndexFormat == DXGI_FORMAT_R32_TYPELESS)
+            bool clusters = t.IndexFormat == CONSOLE_INDEX_CLUSTERS;
+            if (clusters)
                 t.IndexFormat = DXGI_FORMAT_R32_UINT;
+            t.VertexBuffer.StrideInBytes &= CONSOLE_STRIDE_MASK;
             if (!translate)
                 continue;
-            u64 vertices = t.VertexCount ? (u64)(t.VertexCount - 1) * t.VertexBuffer.StrideInBytes +
+            u64 header = t.VertexFormat == CONSOLE_VERTEX_QUANTIZED ? QUANTIZED_HEADER_BYTES : 0;
+            u64 vertices = t.VertexCount ? header + (u64)(t.VertexCount - 1) * t.VertexBuffer.StrideInBytes +
                                                vertex_bytes(t.VertexFormat)
                                          : 0;
-            u64 indices = t.IndexFormat == DXGI_FORMAT_UNKNOWN
-                              ? 0
-                              : (u64)t.IndexCount * (t.IndexFormat == DXGI_FORMAT_R16_UINT ? 2 : 4);
+            u64 indices = t.IndexFormat == DXGI_FORMAT_UNKNOWN ? 0
+                          : clusters ? CLUSTERED_BYTES(t.IndexCount / 3)
+                                     : (u64)t.IndexCount * (t.IndexFormat == DXGI_FORMAT_R16_UINT ? 2 : 4);
+            if (vertices && t.VertexBuffer.StartAddress)
+                t.VertexBuffer.StartAddress -= header;
             ok = input_address(&t.VertexBuffer.StartAddress, vertices) &&
                  input_address(&t.IndexBuffer, indices) && input_address(&t.Transform3x4, 48);
+            if (vertices && t.VertexBuffer.StartAddress)
+                t.VertexBuffer.StartAddress += header;
         } else if (translate) {
             D3D12_RAYTRACING_GEOMETRY_AABBS_DESC& a = d.AABBs;
             u64 bytes = a.AABBCount
@@ -323,11 +350,15 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
             t.IndexCount = 0;
             continue;
         }
+        const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& c = console_geometry(in, g).Triangles;
+        RtIndexKind kind = c.IndexFormat == CONSOLE_INDEX_CLUSTERS ? RT_INDEX_CLUSTERS
+                           : t.IndexFormat == DXGI_FORMAT_R32_UINT ? RT_INDEX_32
+                                                                   : RT_INDEX_16;
+        bool flip = kind == RT_INDEX_CLUSTERS && (c.VertexBuffer.StrideInBytes & CONSOLE_STRIDE_FLIP);
         u32 triangles = t.IndexCount / 3;
         u64 copy;
         if (!scratch(list, triangles ? triangles * 12ull : 12, 16, &copy) ||
-            !rt_indices_record(list->desktop, t.IndexBuffer, t.IndexFormat == DXGI_FORMAT_R32_UINT, triangles,
-                               t.VertexCount, copy)) {
+            !rt_indices_record(list->desktop, t.IndexBuffer, kind, flip, triangles, t.VertexCount, copy)) {
             free(out->geometries);
             return false;
         }
@@ -343,12 +374,14 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         if (out->geometries[g].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || !t.VertexCount)
             continue;
         RtVertexKind kind;
+        u64 src = t.VertexBuffer.StartAddress;
         switch (t.VertexFormat) {
         case DXGI_FORMAT_R32G32B32_FLOAT:
             kind = RT_VERTEX_FLOAT3;
             break;
-        case DXGI_FORMAT_R32G32_FLOAT:
-            kind = RT_VERTEX_FLOAT2;
+        case CONSOLE_VERTEX_QUANTIZED:
+            kind = RT_VERTEX_QUANTIZED;
+            src -= QUANTIZED_HEADER_BYTES;
             break;
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
             kind = RT_VERTEX_HALF4;
@@ -375,8 +408,8 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         }
         u64 copy;
         if (!scratch(list, t.VertexCount * 12ull, 16, &copy) ||
-            !rt_vertices_record(list->desktop, t.VertexBuffer.StartAddress, (u32)t.VertexBuffer.StrideInBytes,
-                                kind, t.VertexCount, copy)) {
+            !rt_vertices_record(list->desktop, src, (u32)t.VertexBuffer.StrideInBytes, kind, t.VertexCount,
+                                copy)) {
             free(out->geometries);
             return false;
         }
