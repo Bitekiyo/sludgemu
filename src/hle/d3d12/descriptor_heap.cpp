@@ -2514,6 +2514,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     ShowRecordBatch sb = {};
     WindowCache wc = {};
     SRWLOCK* held_lock = nullptr;
+    u32 stripe_end = 0;
 
     for (u32 i = 0; i < work_count; i++) {
         const MirrorWork& w = work[i];
@@ -2534,6 +2535,16 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
             }
             AcquireSRWLockExclusive(lock);
             held_lock = lock;
+            stripe_end = 0;
+        } else if ((copy_batch.count || (use_psb && psb.count)) && w.desktop_first < stripe_end) {
+            // Overlapping tables in the same stripe must flush pending copies and shown-slot updates first;
+            // otherwise prepare_shown_slot() reads stale heap->shown[d] (or a deferred copy overwrites an
+            // immediate CBV write) and can leave a desktop descriptor unreferenced after its view record
+            // dies.
+            flush_copy_batch(&copy_batch, heap->desktop_type);
+            if (use_psb)
+                flush_pending_show(heap, &psb, &sb);
+            stripe_end = 0;
         }
         u32 wg = w.mark_stripe != ~0u ? gpu_window_generation() : 0;
         mirror_range(heap, w.first, w.count, w.desktop_first, &copy_batch, use_psb ? &psb : nullptr,
@@ -2543,6 +2554,11 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
             if (use_psb)
                 flush_pending_show(heap, &psb, &sb);
             mark_stripe_synced(heap, w.mark_stripe, wg);
+            stripe_end = 0;
+        } else {
+            u32 wend = w.desktop_first + w.count;
+            if (wend > stripe_end)
+                stripe_end = wend;
         }
     }
 
