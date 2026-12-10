@@ -3077,6 +3077,22 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
     bool* then_reached = else_count ? (bool*)calloc(else_count, sizeof(bool)) : nullptr;
     if (else_count && (!then_entry || !then_reached))
         else_count = 0;
+    // Exit-state cache: tags_transfer is a pure function of the entry state, so a block whose entry
+    // has not changed since it was last processed reuses its exit state; merges still run every round.
+    TagState* exit_cache = (TagState*)malloc((usize)p.block_count * sizeof(TagState));
+    u32* entry_ver = (u32*)calloc(p.block_count, sizeof(u32));
+    u32* done_ver = (u32*)calloc(p.block_count, sizeof(u32));
+    bool cache_ok = p.block_count != 0 && exit_cache != nullptr && entry_ver != nullptr && done_ver != nullptr;
+    if (!cache_ok) {
+        free(exit_cache);
+        free(entry_ver);
+        free(done_ver);
+        exit_cache = nullptr;
+        entry_ver = nullptr;
+        done_ver = nullptr;
+    } else {
+        entry_ver[0] = 1; // block 0's entry is set below, before any processing
+    }
 
     u64 added = 0;
     tags_entry(t, *t.info, t.block_entry[0]);
@@ -3088,9 +3104,18 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
         for (u32 b = 0; b < p.block_count; b++) {
             if (!reached[b])
                 continue;
-            TagState s = t.block_entry[b];
-            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-                tags_transfer(t, s, p.insts[i], i);
+            TagState s;
+            if (cache_ok && done_ver[b] == entry_ver[b]) {
+                s = exit_cache[b];
+            } else {
+                s = t.block_entry[b];
+                for (u32 i = p.blocks[b].first; i != p.blocks[b].end; i++)
+                    tags_transfer(t, s, p.insts[i], i);
+                if (cache_ok) {
+                    exit_cache[b] = s;
+                    done_ver[b] = entry_ver[b];
+                }
+            }
             passed[b] = true;
             for (u32 k = 0; k < 2; k++) {
                 s32 n = p.blocks[b].next[k];
@@ -3125,13 +3150,16 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                 }
                 if (!reached[n]) {
                     tags_first_entry(t.block_entry[n], *out, late[n]);
+                    if (cache_ok) entry_ver[n]++;
                     reached[n] = true;
                     changed = true;
                     continue;
                 }
                 JoinValues made = {};
-                if (tags_merge(t, t.block_entry[n], *out, (u32)n, made))
+                if (tags_merge(t, t.block_entry[n], *out, (u32)n, made)) {
                     changed = true;
+                    if (cache_ok) entry_ver[n]++;
+                }
                 if (passed[n]) {
                     for (u32 w = 0; w < 2; w++) {
                         added |= made.sgpr[w] & ~late[n].sgpr[w];
@@ -3150,6 +3178,9 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
     free(else_slot);
     free(save_branch);
     free(else_saved);
+    free(exit_cache);
+    free(entry_ver);
+    free(done_ver);
     return added != 0;
 }
 
