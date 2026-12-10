@@ -1311,6 +1311,21 @@ static void tree_intervals(const u32* parent, u32 root, u32 nn, u32* tin, u32* t
     }
     free(cat); free(kids); free(fill); free(stack);
 }
+static u64 bitmask_of(u32 r) {
+    u64 v = 1;
+    for (u32 k = 0; k != (r & 63); k++)
+        v *= 2;
+    return v;
+}
+
+static u32 popcount64(u64 v) {
+    u32 c = 0;
+    while (v) {
+        v &= v - 1;
+        c++;
+    }
+    return c;
+}
 static bool scope_inst_ok(const IrTranslator& x, const RdnaInst& in, bool terminator, bool is_opener,
                           bool is_closer) {
     // Whether an instruction may emit inside a branch-guarded divergence scope: nothing that
@@ -1563,6 +1578,59 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     }
     tree_intervals(idom, 0, n, tin_d, tout_d);
     tree_intervals(ipdom, exit_node, n + 1, tin_p, tout_p);
+    // VGPR live-in per block (backward gen/kill over src/dst operands): the phi cost a
+    // guarded scope adds at its restore block is its written-and-live set, sized below.
+    u64* livein = (u64*)calloc((n + 1) * 4, sizeof(u64));
+    u64* blk_use = (u64*)calloc((n + 1) * 4, sizeof(u64));
+    u64* blk_kill = (u64*)calloc((n + 1) * 4, sizeof(u64));
+    if (livein && blk_use && blk_kill) {
+        for (u32 oi = 0; oi != reached; oi++) {
+            u32 b = rpo[oi];
+            const Block& blk = p.blocks[b];
+            for (u32 i = blk.first; i != blk.end; i++) {
+                const RdnaInst& in = p.insts[i];
+                for (u32 k = 0; k != in.num_src; k++) {
+                    const RdnaOperand& s = in.src[k];
+                    if (s.kind == OPND_VGPR) {
+                        u32 r = s.reg & 255;
+                        if (!(blk_kill[b * 4 + (r >> 6)] & bitmask_of(r)))
+                            blk_use[b * 4 + (r >> 6)] |= bitmask_of(r);
+                    }
+                }
+                for (u32 d = 0; d != 2; d++) {
+                    const RdnaOperand& dst = in.dst[d];
+                    if (dst.kind == OPND_VGPR) {
+                        u32 cnt = dst.count ? dst.count : 1u;
+                        for (u32 r = 0; r != cnt; r++) {
+                            u32 reg = (dst.reg + r) & 255;
+                            blk_kill[b * 4 + (reg >> 6)] |= bitmask_of(reg);
+                        }
+                    }
+                }
+            }
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (u32 oi = reached; oi-- != 0;) {
+                u32 b = rpo[oi];
+                u64 outv[4] = {};
+                const Block& blk = p.blocks[b];
+                for (u32 k = 0; k != 2; k++) {
+                    s32 s = blk.next[k];
+                    if (s >= 0 && (k == 0 || blk.next[0] != blk.next[1]))
+                        for (u32 w = 0; w != 4; w++)
+                            outv[w] |= livein[s * 4 + w];
+                }
+                for (u32 w = 0; w != 4; w++) {
+                    u64 nv = blk_use[b * 4 + w] | (outv[w] & ~blk_kill[b * 4 + w]);
+                    if (nv != livein[b * 4 + w]) {
+                        livein[b * 4 + w] = nv;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
     u32* saved_stack = (u32*)malloc(sizeof(u32) * (n + 1));
     u32* entry_stack = (u32*)malloc(sizeof(u32) * (n + 1));
     u32* opener_stack = (u32*)malloc(sizeof(u32) * (n + 1));
@@ -1636,6 +1704,7 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
                         {
                             bool ok = x.scope_open_restore && x.scope_open_restore[oi_at] == NONE;
                             u32 body_count = 0;
+                            u64 wset[4] = {};
                             u32 body_writes = 0;
                             if (ok && capped_back_edge(x, e, (s32)b))
                                 ok = false;
@@ -1667,19 +1736,31 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
                                     else if (!scope_inst_ok(x, p.insts[i2], i2 + 1 == bb_blk.end,
                                                             opener_at[i2] != NONE, closer_at[i2] != NONE))
                                         ok = false;
-                                    else if (p.insts[i2].dst[0].kind == OPND_VGPR)
+                                    else if (p.insts[i2].dst[0].kind == OPND_VGPR) {
                                         body_writes++;
+                                        for (u32 r = 0; r != (p.insts[i2].dst[0].count ? p.insts[i2].dst[0].count : 1u); r++) {
+                                            u32 reg = (p.insts[i2].dst[0].reg + r) & 255;
+                                            wset[reg >> 6] |= bitmask_of(reg);
+                                        }
+                                    }
                                 }
                             }
                             if (!body_count)
                                 ok = false;
                             {
-                                static int min_writes = -1;
-                                if (min_writes == -1) {
-                                    const char* e = getenv("SLUDGE_SCOPE_MINWRITES");
-                                    min_writes = e ? atoi(e) : 8;
+                                // Hybrid profitability: a guarded scope trades its lazy selects for
+                                // branch phis at the restore block (one per written-and-live
+                                // register). Guard only when the writes clearly outnumber those.
+                                static int margin = -1;
+                                if (margin == -1) {
+                                    const char* e = getenv("SLUDGE_SCOPE_MARGIN");
+                                    margin = e ? atoi(e) : 4;
                                 }
-                                if (!(body_writes >= (u32)min_writes))
+                                u32 written_live = 0;
+                                if (livein)
+                                    for (u32 w = 0; w != 4; w++)
+                                        written_live += popcount64(wset[w] & livein[b * 4 + w]);
+                                if (!livein || !(written_live >= 2) || !(body_writes >= written_live + (u32)margin))
                                     ok = false;
                             }
                             if (x.scope_open_restore) {
@@ -1696,6 +1777,7 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
         }
     }
     free(saved_stack); free(entry_stack); free(opener_stack);
+    free(livein); free(blk_use); free(blk_kill);
     free(pending_save); free(opener_at); free(closer_at);
     free(rev_post); free(rev_step); free(stack); free(rpo_rev); free(rev_pos);
     free(rpred_at); free(rpreds);
@@ -2674,7 +2756,8 @@ static bool build(IrTranslator& x) {
         x.rpo_index[rpo[i]] = i;
         capped |= x.loop_cap[rpo[i]] != 0;
     }
-    compute_scope_info(x, rpo, reached);
+    if (getenv("SLUDGE_STRUCTURED_EMIT"))
+        compute_scope_info(x, rpo, reached);
     t.uses_lds = t.exact && program_uses_lds(t);
     plan_memory_ordering(x);
     // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
