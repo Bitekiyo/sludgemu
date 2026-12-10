@@ -715,6 +715,8 @@ struct ConsoleDescriptorHeap {
     // write-watched in chunks (see console_descriptor_sync_written): a bit per chunk the title wrote since
     // its last mirror.
     volatile s64* written;
+    volatile u32*
+        chunk_gen; // gpu_window_generation() when each watched chunk was last fully mirrored (0: dirty)
     u32 watch_chunks;
     volatile long written_pending;
     // Writable host-alias page cache for watched identity slots (see console_descriptor_write_bytes):
