@@ -39,7 +39,10 @@ struct ShaderProgram {
     u64 key;
     u32 code_tag; // shader_code_tag of the code: how translated programs name themselves to the host
 
-    ShaderBinary binary; // ready programs
+    ShaderBinary binary; // ready programs (dxil null after a shrink: see binary_lock)
+    SRWLOCK binary_lock; // guards binary.dxil shrink/reload
+    bool stored;         // binary is in the disk cache: dxil may be let go and reloaded
+    volatile s64 last_use_ms; // last pipeline creation needing the DXIL (GetTickCount64)
 
     // The translation inputs, kept until the program is built and kept in the code store
     // (gpu/code_store.h): `code` is freed by the last of the two (code_refs counts them).
@@ -92,6 +95,14 @@ struct ShaderWait {
 // Microseconds on a monotonic clock.
 u64 shader_wait_now_us();
 // Starts a wait for a dispatch or a draw, within the wait budget (gpu/shader_schedule.h).
+// Locks the program's binary for a pipeline creation and returns it, reloading its DXIL from the
+// disk cache when a shrink let it go (nullptr when it must be rebuilt: the caller retries as for
+// out-of-memory). Pairs with shader_program_binary_unlock; the lock is held on return either way.
+const ShaderBinary* shader_program_binary_lock(ShaderProgram* p);
+void shader_program_binary_unlock(ShaderProgram* p);
+// Lets go of retained DXIL of every ready program whose binary is on disk (post-warmup shrink):
+// variant creation reloads it from the cache on demand, with no translation repeated.
+void shader_programs_shrink_dxil();
 void shader_wait_begin(ShaderWait* wait, bool dispatch);
 void shader_wait_end(ShaderWait* wait);
 
