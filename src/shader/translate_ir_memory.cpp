@@ -437,10 +437,11 @@ static u32 run_end(Translator& t, u32 first, u32 block_end, u32 reg, RunContinue
 // slot's view holds, once per arm with the type forced; the registers the arms write meet at the join.
 static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     Translator& t = x.t;
-    bool elements = false;
-    for (u32 i = first; i < end && !elements; i++) {
+    bool elements = false, buffers = false;
+    for (u32 i = first; i < end; i++) {
         const RdnaInst& in = t.program.insts[i];
-        elements = (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
+        buffers |= typed_buffer_access(in);
+        elements |= (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
     }
     if (!elements || x.element_forced) {
         for (u32 i = first; i < end && !t.failed; i++)
@@ -452,21 +453,31 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, reg)), x.kbool(false),
          x.kbool(false));
-    IrBlock float_arm = ir_block(x.m), integer_arm = ir_block(x.m), join = ir_block(x.m);
-    ir_cbr(x.m, x.eq(element, x.k(SHADOW_ELEMENT_FLOAT)), float_arm, integer_arm);
-    ir_seal(x.m, float_arm);
-    ir_seal(x.m, integer_arm);
+    // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
+    IrBlock arms[3] = {ir_block(x.m), ir_block(x.m), ir_block(x.m)}, join = ir_block(x.m);
+    u32 arm_count = buffers ? 3 : 2;
+    if (buffers) {
+        u32 cases[2] = {SHADOW_ELEMENT_FLOAT, SHADOW_ELEMENT_FLOAT3};
+        IrBlock targets[2] = {arms[0], arms[2]};
+        ir_switch(x.m, element, arms[1], cases, targets, 2);
+    } else {
+        ir_cbr(x.m, x.eq(element, x.k(SHADOW_ELEMENT_FLOAT)), arms[0], arms[1]);
+    }
+    for (u32 a = 0; a < arm_count; a++)
+        ir_seal(x.m, arms[a]);
     x.element_tags = t.tags;
     x.element_forced = true;
-    for (u32 integer = 0; integer < 2 && !t.failed; integer++) {
+    for (u32 a = 0; a < arm_count && !t.failed; a++) {
         t.tags = x.element_tags;
-        ir_set_block(x.m, integer ? integer_arm : float_arm);
-        x.element_integer = integer != 0;
+        ir_set_block(x.m, arms[a]);
+        x.element_integer = a == 1;
+        x.element_float3 = a == 2;
         for (u32 i = first; i < end && !t.failed; i++)
             ti_emit_one(x, i);
         ti_flush_lazy_vgprs(x);
         ir_br(x.m, join);
     }
+    x.element_float3 = false;
     x.element_forced = false;
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
@@ -1400,8 +1411,54 @@ static void write_mtbuf_load(IrTranslator& x, const RdnaInst& in, const MtbufFmt
 // integer bits travelling as floats can be flushed as denormals. 16-bit data through integer views moves as
 // integers, the low 16 bits (stores sign-extend for signed views, which clamp), as console hardware does;
 // through float views as halves.
+enum ElementArm : u32 { ELEMENT_ARM_FLOAT, ELEMENT_ARM_INTEGER, ELEMENT_ARM_FLOAT3 };
+
+// A formatted access through a SHADOW_ELEMENT_FLOAT3 view (a raw view of 3-channel 32-bit floats) of the
+// heap buffer descriptor in `rsrc`: the element's three dwords at index * 12, a missing fourth component
+// 1.0. The raw view ends where the console's range does, so elements past it read zeros and take no
+// stores; the index is bounded first so that the product can't wrap back into the view.
+static void emit_float3_heap_access(IrTranslator& x, const RdnaInst& in, u32 rsrc, IrVal index, u32 comps,
+                                    bool store, bool d16) {
+    IrVal handle = heap_view(x, rsrc, raw_shape(true));
+    IrVal at = view_offset(x, rsrc, x.mul(x.umin(index, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT / 12)), x.k(12)));
+    if (store) {
+        IrVal values[4] = {x.k(0), x.k(0), x.k(0), x.k(0)};
+        for (u32 i = 0; i < 3; i++) {
+            if (i >= comps)
+                values[i] = x.k(0);
+            else if (d16)
+                values[i] = x.as_u(x.f16tof32(x.band(x.lshri(ti_vgpr(x, in.dst[0].reg + i / 2), 16 * (i & 1)),
+                                                     x.k(0xFFFFu))));
+            else
+                values[i] = ti_vgpr(x, in.dst[0].reg + i);
+        }
+        bool guarded = begin_exec_guard(x);
+        ti_raw_store(x, handle, at, values, 7);
+        end_exec_guard(x, guarded);
+        return;
+    }
+    IrVal ret = ti_raw_load(x, handle, at, 7);
+    IrVal v[4];
+    for (u32 i = 0; i < comps; i++) {
+        IrVal bits = i < 3 ? ir_extract(x.m, ret, i) : x.k(0x3F800000u);
+        v[i] = d16 ? x.f32tof16(x.as_f(bits)) : bits;
+    }
+    if (d16) {
+        for (u32 i = 0; i < comps; i += 2)
+            ti_write_vgpr(x, in, in.dst[0].reg + i / 2, i + 1 < comps ? x.bor(v[i], x.shli(v[i + 1], 16)) : v[i]);
+    } else {
+        for (u32 i = 0; i < comps; i++)
+            ti_write_vgpr(x, in, in.dst[0].reg + i, v[i]);
+    }
+}
+
 static void emit_typed_heap_access(IrTranslator& x, const RdnaInst& in, bool read_write, u32 rsrc,
-                                   IrVal element, IrVal index, u32 comps, bool store, bool d16, bool integer) {
+                                   IrVal element, IrVal index, u32 comps, bool store, bool d16, ElementArm arm) {
+    if (arm == ELEMENT_ARM_FLOAT3) {
+        emit_float3_heap_access(x, in, rsrc, index, comps, store, d16);
+        return;
+    }
+    bool integer = arm == ELEMENT_ARM_INTEGER;
     DxilComponentType type = integer ? DXIL_COMP_U32 : DXIL_COMP_F32;
     IrType value_type = integer ? IR_I32 : IR_F32;
     IrVal handle = heap_view(x, rsrc, view_shape(read_write, DXIL_KIND_TYPED_BUFFER, type, 4));
@@ -1515,19 +1572,23 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
         IrVal element = shadow_element(x, rsrc);
         if (x.element_forced) {
             emit_typed_heap_access(x, in, read_write, rsrc, element, element_index, comps, store, d16,
-                                   x.element_integer);
+                                   x.element_float3 ? ELEMENT_ARM_FLOAT3
+                                   : x.element_integer ? ELEMENT_ARM_INTEGER
+                                                       : ELEMENT_ARM_FLOAT);
             return true;
         }
         x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, rsrc)), x.kbool(false),
              x.kbool(false));
-        IrBlock float_arm = ir_block(x.m), integer_arm = ir_block(x.m), join = ir_block(x.m);
-        ir_cbr(x.m, x.eq(element, x.k(SHADOW_ELEMENT_FLOAT)), float_arm, integer_arm);
-        ir_seal(x.m, float_arm);
-        ir_seal(x.m, integer_arm);
-        for (u32 integer = 0; integer < 2; integer++) {
-            ir_set_block(x.m, integer ? integer_arm : float_arm);
+        IrBlock arms[3] = {ir_block(x.m), ir_block(x.m), ir_block(x.m)}, join = ir_block(x.m);
+        u32 cases[2] = {SHADOW_ELEMENT_FLOAT, SHADOW_ELEMENT_FLOAT3};
+        IrBlock targets[2] = {arms[ELEMENT_ARM_FLOAT], arms[ELEMENT_ARM_FLOAT3]};
+        ir_switch(x.m, element, arms[ELEMENT_ARM_INTEGER], cases, targets, 2);
+        for (u32 a = 0; a < 3; a++)
+            ir_seal(x.m, arms[a]);
+        for (u32 a = 0; a < 3; a++) {
+            ir_set_block(x.m, arms[a]);
             emit_typed_heap_access(x, in, read_write, rsrc, element, element_index, comps, store, d16,
-                                   integer != 0);
+                                   (ElementArm)a);
             ir_br(x.m, join);
         }
         ir_seal(x.m, join);

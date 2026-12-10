@@ -198,6 +198,7 @@ struct IrTranslator {
     // (integer or float); the tags before the run.
     bool element_forced;
     bool element_integer;
+    bool element_float3; // in a typed buffer region's arm for SHADOW_ELEMENT_FLOAT3 views
     TagState element_tags;
     // The kind conditions of the regions in one program block (kind_cache_block: that block + 1), by
     // descriptor value: tested once per value (see region_kind_is_uav).

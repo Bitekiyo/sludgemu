@@ -1266,6 +1266,72 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
     bool store = is_store(in.op);
     bool d16 = is_d16_format(in.op);
     if (comps) {
+        // By the type of the slot's elements (see SHADER_SHADOW_ELEMENT_SHIFT): 3-channel 32-bit floats
+        // through their raw view (see emit_float3_heap_access in translate_ir_memory.cpp), integers through a
+        // uint view, the rest through a float view.
+        emit(t, "uint ee_ = (%s >> %uu) & 0x%xu;", shadow_kind_dword(t, rsrc), SHADER_SHADOW_ELEMENT_SHIFT,
+             SHADER_SHADOW_ELEMENT_MASK);
+        emit(t, "if (ee_ == %uu) {", (u32)SHADOW_ELEMENT_FLOAT3);
+        t.depth++;
+        emit(t, "%sRWByteAddressBuffer b_ = ResourceDescriptorHeap[%s];", coherence(t), heap_index);
+        emit(t, "uint a_ = min(%s, 0x%xu) * 12u + %s;", element, SHADER_RAW_VIEW_OFFSET_LIMIT / 12, view_bias(t, rsrc));
+        if (store) {
+            const char* c[3];
+            for (u32 i = 0; i < 3; i++) {
+                if (i >= comps)
+                    c[i] = "0u";
+                else if (d16)
+                    c[i] = fmt(t, "asuint(f16tof32(%s >> %uu))", vgpr(t, in.dst[0].reg + i / 2), 16 * (i & 1));
+                else
+                    c[i] = vgpr(t, in.dst[0].reg + i);
+            }
+            emit(t, "if (%s) b_.Store3(a_, uint3(%s, %s, %s));", exec_cond(t), c[0], c[1], c[2]);
+        } else {
+            emit(t, "uint4 f3_ = uint4(b_.Load3(a_), 0x3f800000u);");
+            static const char k_c[4] = {'x', 'y', 'z', 'w'};
+            if (d16) {
+                for (u32 i = 0; i < comps; i += 2)
+                    write_vgpr(t, in, in.dst[0].reg + i / 2,
+                               i + 1 < comps ? fmt(t, "(f32tof16(asfloat(f3_.%c)) | (f32tof16(asfloat(f3_.%c)) << 16))",
+                                                   k_c[i], k_c[i + 1])
+                                             : fmt(t, "f32tof16(asfloat(f3_.%c))", k_c[i]));
+            } else {
+                for (u32 i = 0; i < comps; i++)
+                    write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "f3_.%c", k_c[i]));
+            }
+        }
+        t.depth--;
+        emit(t, "} else if (ee_ != %uu) {", (u32)SHADOW_ELEMENT_FLOAT);
+        t.depth++;
+        emit(t, "%sRWBuffer<uint4> b_ = ResourceDescriptorHeap[%s];", coherence(t), heap_index);
+        if (store) {
+            const char* c[4];
+            for (u32 i = 0; i < 4; i++) {
+                if (i >= comps)
+                    c[i] = "0u";
+                else if (d16) {
+                    const char* half = fmt(t, "((%s >> %uu) & 0xffffu)", vgpr(t, in.dst[0].reg + i / 2), 16 * (i & 1));
+                    c[i] = fmt(t, "(ee_ == %uu ? uint(int(%s << 16) >> 16) : %s)", (u32)SHADOW_ELEMENT_SINT, half, half);
+                } else
+                    c[i] = vgpr(t, in.dst[0].reg + i);
+            }
+            emit(t, "if (%s) b_[%s] = uint4(%s, %s, %s, %s);", exec_cond(t), element, c[0], c[1], c[2], c[3]);
+        } else {
+            emit(t, "uint4 ri_ = b_[%s];", element);
+            static const char k_c[4] = {'x', 'y', 'z', 'w'};
+            if (d16) {
+                for (u32 i = 0; i < comps; i += 2)
+                    write_vgpr(t, in, in.dst[0].reg + i / 2,
+                               i + 1 < comps ? fmt(t, "((ri_.%c & 0xffffu) | (ri_.%c << 16))", k_c[i], k_c[i + 1])
+                                             : fmt(t, "(ri_.%c & 0xffffu)", k_c[i]));
+            } else {
+                for (u32 i = 0; i < comps; i++)
+                    write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "ri_.%c", k_c[i]));
+            }
+        }
+        t.depth--;
+        emit(t, "} else {");
+        t.depth++;
         emit(t, "%s%s<float4> b_ = ResourceDescriptorHeap[%s];", read_write ? coherence(t) : "",
              read_write ? "RWBuffer" : "Buffer", heap_index);
         if (store) {
@@ -1284,6 +1350,8 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
             }
             emit(t, "if (%s) b_[%s] = float4(%s, %s, %s, %s);", exec_cond(t), element, c[0], c[1], c[2],
                  c[3]);
+            t.depth--;
+            emit(t, "}");
             return true;
         }
         emit(t, "float4 r_ = b_[%s];", element);
@@ -1299,6 +1367,8 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
             for (u32 i = 0; i < comps; i++)
                 write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "asuint(r_.%c)", k_comp[i]));
         }
+        t.depth--;
+        emit(t, "}");
         return true;
     }
     if (is_buffer_atomic(in.op)) {

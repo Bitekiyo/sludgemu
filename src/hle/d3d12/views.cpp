@@ -246,11 +246,21 @@ static void buffer_descriptor_bits(u64 buffer_address, u64 first_element, u32 nu
 
 // What a buffer view's slot marker adds: that raw and structured views are raw views on desktop (whose bias
 // the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW), and the actual desktop format of a live typed view.
+// Typed views of 3-channel 32-bit floats are raw views too, of SHADOW_ELEMENT_FLOAT3 elements.
 static u32 buffer_marker_bits(u32 structure_stride, bool raw, DXGI_FORMAT format, bool viewed,
                               ShadowViewKind kind) {
     if (raw || structure_stride)
         return DESCRIPTOR_MARKER_RAW_VIEW;
+    if (format == DXGI_FORMAT_R32G32B32_FLOAT)
+        return DESCRIPTOR_MARKER_RAW_VIEW | (viewed ? (u32)SHADOW_ELEMENT_FLOAT3 << DESCRIPTOR_MARKER_ELEMENT_SHIFT : 0u);
     return viewed ? typed_buffer_marker_format(kind, format) : 0u;
+}
+
+// The structure stride a typed buffer view's desktop view takes: 12 for 3-channel 32-bit floats, which no
+// device loads through a typed read-write view (a raw view of their bytes, see SHADOW_ELEMENT_FLOAT3), else
+// the view's own.
+static u32 desktop_structure_stride(DXGI_FORMAT format, u32 structure_stride, bool raw) {
+    return !raw && !structure_stride && format == DXGI_FORMAT_R32G32B32_FLOAT ? 12 : structure_stride;
 }
 
 static D3D12_SHADER_RESOURCE_VIEW_DESC null_srv(D3D12_SRV_DIMENSION dimension);
@@ -412,7 +422,7 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
 // raw nor structured.
 static BufferViewPlan title_buffer_plan(ShadowViewKind made, DXGI_FORMAT format, u32 structure_stride,
                                         bool raw) {
-    bool typed = !raw && !structure_stride;
+    bool typed = !raw && !structure_stride && format != DXGI_FORMAT_R32G32B32_FLOAT; // see SHADOW_ELEMENT_FLOAT3
     return buffer_view_plan(made, typed, typed && gpu_typed_uav_load(format));
 }
 
@@ -773,13 +783,15 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     BufferView v =
         plan.unreadable
             ? unreadable_buffer_view(d.Format)
-            : buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_READ);
+            : buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format,
+                          desktop_structure_stride(d.Format, stride, raw), raw, GPU_READ);
     ViewKey key;
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    u32 marker = buffer_marker_bits(stride, raw, v.format, desktop != nullptr, plan.kind);
+    u32 marker = buffer_marker_bits(stride, raw, d.Format == DXGI_FORMAT_R32G32B32_FLOAT ? d.Format : v.format,
+                                    desktop != nullptr, plan.kind);
     finish_buffer_write(slot, plan, bits, marker, &key);
 }
 
@@ -795,13 +807,15 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
     u32 stride = d.Buffer.StructureByteStride;
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_UAV, d.Format, stride, raw);
     BufferView v =
-        buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_WRITE);
+        buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format,
+                    desktop_structure_stride(d.Format, stride, raw), raw, GPU_WRITE);
     ViewKey key;
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    u32 marker = buffer_marker_bits(stride, raw, v.format, desktop != nullptr, plan.kind);
+    u32 marker = buffer_marker_bits(stride, raw, d.Format == DXGI_FORMAT_R32G32B32_FLOAT ? d.Format : v.format,
+                                    desktop != nullptr, plan.kind);
     finish_buffer_write(slot, plan, bits, marker, &key);
 }
 

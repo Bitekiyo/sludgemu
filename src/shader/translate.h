@@ -291,6 +291,10 @@ enum ShadowElement : u32 {
     SHADOW_ELEMENT_FLOAT = 0, // float, unorm and snorm formats
     SHADOW_ELEMENT_UINT = 1,
     SHADOW_ELEMENT_SINT = 2,
+    // A typed buffer view of 3-channel 32-bit floats, which no device loads through a typed read-write view:
+    // a raw view of the console's range (biased, see SHADER_RAW_VIEW_BIAS_MASK), whose elements formatted
+    // accesses read and write as their three dwords (32-bit floats need no conversion).
+    SHADOW_ELEMENT_FLOAT3 = 3,
 };
 
 // The GPU address directory (gpu/address_directory.h): how translated code reads title GPU memory at an
