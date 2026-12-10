@@ -323,6 +323,8 @@ static void on_heap_written(u64 base, u64 size, MemWriteKind kind) {
         u64 first = (base - (u64)heap->memory) / HEAP_WATCH_CHUNK;
         u64 last = (base + size - 1 - (u64)heap->memory) / HEAP_WATCH_CHUNK;
         for (u64 c = first; c <= last && c < heap->watch_chunks; c++) {
+            if (heap->chunk_gen)
+                InterlockedExchange((volatile long*)&heap->chunk_gen[c], 0);
             s64 bit = (s64)(1ull << (c % 64));
             if (!(InterlockedOr64(&heap->written[c / 64], bit) & bit))
                 InterlockedIncrement(&heap->written_pending);
@@ -343,6 +345,7 @@ static void watch_heap(ConsoleDescriptorHeap* heap) {
                        "are seen only through tables");
         return;
     }
+    heap->chunk_gen = (volatile u32*)calloc(heap->watch_chunks, sizeof(u32));
     u64 page_base = ALIGN_DOWN((u64)heap->memory, MEM_PAGE_SIZE);
     u64 watch_end = (u64)heap->memory + bytes;
     u32 page_count = (u32)((ALIGN_UP(watch_end, MEM_PAGE_SIZE) - page_base) >> MEM_PAGE_SHIFT);
@@ -374,6 +377,8 @@ static void unwatch_heap(ConsoleDescriptorHeap* heap) {
     }
     free((void*)heap->written);
     heap->written = nullptr;
+    free((void*)heap->chunk_gen);
+    heap->chunk_gen = nullptr;
     free((void*)heap->writable_pages);
     heap->writable_pages = nullptr;
     heap->writable_page_count = 0;
@@ -550,20 +555,32 @@ struct DescSyncPool {
 };
 static DescSyncPool g_desc_sync_pool = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT};
 
+static void mark_chunk_synced(ConsoleDescriptorHeap* heap, u32 chunk, u32 window_gen) {
+    if (!heap->chunk_gen || chunk >= heap->watch_chunks || !window_gen)
+        return;
+    s64 bit = (s64)(1ull << (chunk % 64));
+    if ((InterlockedCompareExchange64(&heap->written[chunk / 64], 0, 0) & bit) == 0 &&
+        gpu_window_generation() == window_gen)
+        InterlockedExchange((volatile long*)&heap->chunk_gen[chunk], (long)window_gen);
+}
+
 static void desc_sync_run_chunks(ConsoleDescriptorHeap* heap, const u32* chunks, u32 count, u32 per_chunk,
                                  DescSyncScratch* scratch) {
     for (;;) {
         u32 idx = (u32)(InterlockedIncrement(&g_desc_sync_pool.next_idx) - 1);
         if (idx >= count)
             break;
-        u32 first = chunks[idx] * per_chunk;
+        u32 chunk = chunks[idx];
+        u32 first = chunk * per_chunk;
         if (first >= heap->identity_count)
             continue;
         u32 n = per_chunk;
         if (n > heap->identity_count - first)
             n = heap->identity_count - first;
+        u32 wg = gpu_window_generation();
         mirror_range_locked(heap, first, n, first, &scratch->copy_batch, &scratch->psb, &scratch->sb,
                             &scratch->wc);
+        mark_chunk_synced(heap, chunk, wg);
     }
     flush_show_batch(&scratch->sb, heap->desktop_type);
     window_cache_reset(&scratch->wc);
@@ -678,14 +695,17 @@ void console_descriptor_sync_written() {
                 ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
             } else {
                 for (u32 idx = 0; idx < dirty_n; idx++) {
-                    u32 first = dirty_chunks[idx] * per_chunk;
+                    u32 chunk = dirty_chunks[idx];
+                    u32 first = chunk * per_chunk;
                     if (first >= heap->identity_count)
                         continue;
                     u32 n = per_chunk;
                     if (n > heap->identity_count - first)
                         n = heap->identity_count - first;
+                    u32 wg = gpu_window_generation();
                     mirror_range_locked(heap, first, n, first, &caller_scratch.copy_batch,
                                         &caller_scratch.psb, &caller_scratch.sb, &caller_scratch.wc);
+                    mark_chunk_synced(heap, chunk, wg);
                 }
             }
             dirty_n = 0;
@@ -2325,13 +2345,190 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
     }
 }
 
+struct MirrorWork {
+    u32 first;
+    u32 count;
+    u32 desktop_first;
+    u32 mark_chunk;
+    u8 stripe;
+};
+
+static int compare_mirror_work(const void* a, const void* b) {
+    const MirrorWork* x = (const MirrorWork*)a;
+    const MirrorWork* y = (const MirrorWork*)b;
+    if (x->stripe != y->stripe)
+        return x->stripe < y->stripe ? -1 : 1;
+    if (x->desktop_first != y->desktop_first)
+        return x->desktop_first < y->desktop_first ? -1 : 1;
+    return x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
+}
+
+static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommandList::TableUse* tables,
+                               u32 count) {
+    if (!heap->visible)
+        return;
+    u32 window_gen = gpu_window_generation();
+    u32 per_chunk = heap->stride ? HEAP_WATCH_CHUNK / heap->stride : 0;
+    bool can_skip_id =
+        heap->written != nullptr && heap->chunk_gen != nullptr && per_chunk > 0 && heap->identity_count > 0;
+
+    MirrorWork stack_work[256];
+    MirrorWork* work = stack_work;
+    u32 work_cap = ARRAY_COUNT(stack_work);
+    u32 work_count = 0;
+    u64 total_slots = 0;
+
+    auto push_work = [&](u32 first, u32 cnt, u32 desktop_first, u32 mark_chunk) {
+        if (!cnt)
+            return;
+        if (work_count == work_cap) {
+            u32 new_cap = work_cap * 2;
+            MirrorWork* grown = work == stack_work
+                                    ? (MirrorWork*)malloc((usize)new_cap * sizeof(MirrorWork))
+                                    : (MirrorWork*)realloc(work, (usize)new_cap * sizeof(MirrorWork));
+            if (!grown) {
+                if (work != stack_work)
+                    free(work);
+                FATAL("out of memory batching descriptor table mirrors");
+            }
+            if (work == stack_work)
+                memcpy(grown, stack_work, (usize)work_count * sizeof(MirrorWork));
+            work = grown;
+            work_cap = new_cap;
+        }
+        u8 stripe = (u8)((desktop_first >> HEAP_SLOT_LOCK_SHIFT) & (HEAP_SLOT_LOCK_STRIPES - 1));
+        work[work_count++] = {first, cnt, desktop_first, mark_chunk, stripe};
+        total_slots += cnt;
+    };
+
+    for (u32 t = 0; t < count; t++) {
+        const ConsoleCommandList::TableUse& use = tables[t];
+        if (use.heap != heap)
+            continue;
+        if (use.first >= heap->desc.NumDescriptors || use.desktop_first >= heap->visible_count)
+            continue;
+        u32 cnt = use.count;
+        if (cnt > heap->desc.NumDescriptors - use.first)
+            cnt = heap->desc.NumDescriptors - use.first;
+        if (cnt > heap->visible_count - use.desktop_first)
+            cnt = heap->visible_count - use.desktop_first;
+        if (!cnt)
+            continue;
+        if (can_skip_id && use.desktop_first == use.first && use.first + cnt <= heap->identity_count) {
+            u32 c0 = use.first / per_chunk;
+            u32 c1 = (use.first + cnt - 1) / per_chunk;
+            for (u32 c = c0; c <= c1 && c < heap->watch_chunks; c++) {
+                s64 bit = (s64)(1ull << (c % 64));
+                bool dirty = (heap->written[c / 64] & bit) != 0;
+                if (!dirty && *(const volatile u32*)&heap->chunk_gen[c] == window_gen)
+                    continue;
+                u32 cfirst = c * per_chunk;
+                if (!dirty) {
+                    u32 cn = per_chunk;
+                    if (cn > heap->identity_count - cfirst)
+                        cn = heap->identity_count - cfirst;
+                    push_work(cfirst, cn, cfirst, c);
+                } else {
+                    u32 lo = use.first > cfirst ? use.first : cfirst;
+                    u32 cend = cfirst + per_chunk;
+                    u32 uend = use.first + cnt;
+                    u32 hi = uend < cend ? uend : cend;
+                    if (hi > lo)
+                        push_work(lo, hi - lo, lo, ~0u);
+                }
+            }
+            continue;
+        }
+        u32 pos = 0;
+        while (pos < cnt) {
+            u32 d0 = use.desktop_first + pos;
+            u32 stripe_end = (d0 & ~(HEAP_SLOT_LOCK_GRANULARITY - 1)) + HEAP_SLOT_LOCK_GRANULARITY;
+            u32 sub_n = stripe_end - d0;
+            if (sub_n > cnt - pos)
+                sub_n = cnt - pos;
+            push_work(use.first + pos, sub_n, d0, ~0u);
+            pos += sub_n;
+        }
+    }
+
+    if (!work_count) {
+        if (work != stack_work)
+            free(work);
+        return;
+    }
+
+    if (work_count > 1) {
+        if (work_count <= 32) {
+            for (u32 i = 1; i < work_count; i++) {
+                MirrorWork key = work[i];
+                u32 j = i;
+                while (j > 0 && compare_mirror_work(&work[j - 1], &key) > 0) {
+                    work[j] = work[j - 1];
+                    j--;
+                }
+                work[j] = key;
+            }
+        } else {
+            qsort(work, work_count, sizeof(MirrorWork), compare_mirror_work);
+        }
+    }
+
+    bool use_psb = work_count > 1 || total_slots >= 16;
+    DescriptorCopyBatch copy_batch = {};
+    PendingShowBatch psb = {};
+    ShowRecordBatch sb = {};
+    WindowCache wc = {};
+    SRWLOCK* held_lock = nullptr;
+
+    for (u32 i = 0; i < work_count; i++) {
+        const MirrorWork& w = work[i];
+        if (w.mark_chunk != ~0u) {
+            s64 bit = (s64)(1ull << (w.mark_chunk % 64));
+            if ((heap->written[w.mark_chunk / 64] & bit) == 0 &&
+                *(const volatile u32*)&heap->chunk_gen[w.mark_chunk] == window_gen)
+                continue;
+        }
+        SRWLOCK* lock = heap_slot_lock(heap, w.desktop_first);
+        if (lock != held_lock) {
+            if (held_lock) {
+                flush_copy_batch(&copy_batch, heap->desktop_type);
+                if (use_psb)
+                    flush_pending_show(heap, &psb, &sb);
+                ReleaseSRWLockExclusive(held_lock);
+            }
+            AcquireSRWLockExclusive(lock);
+            held_lock = lock;
+        }
+        u32 wg = w.mark_chunk != ~0u ? gpu_window_generation() : 0;
+        mirror_range(heap, w.first, w.count, w.desktop_first, &copy_batch, use_psb ? &psb : nullptr,
+                     use_psb ? &sb : nullptr, &wc);
+        if (w.mark_chunk != ~0u) {
+            flush_copy_batch(&copy_batch, heap->desktop_type);
+            if (use_psb)
+                flush_pending_show(heap, &psb, &sb);
+            mark_chunk_synced(heap, w.mark_chunk, wg);
+        }
+    }
+
+    if (held_lock) {
+        flush_copy_batch(&copy_batch, heap->desktop_type);
+        if (use_psb)
+            flush_pending_show(heap, &psb, &sb);
+        ReleaseSRWLockExclusive(held_lock);
+    }
+    if (use_psb)
+        flush_show_batch(&sb, heap->desktop_type);
+    window_cache_reset(&wc);
+    if (work != stack_work)
+        free(work);
+}
+
 void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count) {
     if (!count)
         return;
     if (count == 1) {
         if (tables[0].heap)
-            console_descriptor_mirror(tables[0].heap, tables[0].first, tables[0].count,
-                                      tables[0].desktop_first);
+            mirror_heap_tables(tables[0].heap, tables, 1);
         return;
     }
     ConsoleDescriptorHeap* heaps[4];
@@ -2355,21 +2552,8 @@ void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables
                 overflow = true;
         }
     }
-    DescriptorCopyBatch copy_batch = {};
-    PendingShowBatch psb = {};
-    ShowRecordBatch sb = {};
-    WindowCache wc = {};
-    for (u32 hi = 0; hi < heap_count; hi++) {
-        ConsoleDescriptorHeap* heap = heaps[hi];
-        for (u32 t = 0; t < count; t++) {
-            const ConsoleCommandList::TableUse& use = tables[t];
-            if (use.heap == heap)
-                mirror_range_locked(heap, use.first, use.count, use.desktop_first, &copy_batch, &psb, &sb,
-                                    &wc);
-        }
-        flush_show_batch(&sb, heap->desktop_type);
-    }
-    window_cache_reset(&wc);
+    for (u32 hi = 0; hi < heap_count; hi++)
+        mirror_heap_tables(heaps[hi], tables, count);
     if (overflow) {
         for (u32 t = 0; t < count; t++) {
             const ConsoleCommandList::TableUse& use = tables[t];
