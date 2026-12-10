@@ -204,11 +204,9 @@ void test_pipeline_store() {
         CHECK(contents && trace_size > 0 &&
               ReadFile(trace, contents, trace_size, &trace_read, nullptr) && trace_read == trace_size);
         if (contents) {
+            // Second makes are live-cache hits: no blob-load or cached-create events for them.
             CHECK(trace_has_event(contents, "\"pso_create_fresh\"", "0x000000000000a11a"));
-            CHECK(trace_has_event(contents, "\"pso_blob_load\"", "0x000000000000a11a"));
-            CHECK(trace_has_event(contents, "\"pso_create_cached\"", "0x000000000000a11a"));
             CHECK(trace_has_event(contents, "\"pso_create_mismatch\"", "0x000000000000b22b"));
-            CHECK(trace_has_event(contents, "\"pso_create_cached\"", "0x000000000000b22b"));
             free(contents);
         }
         CloseHandle(trace);

@@ -360,6 +360,7 @@ void pipeline_store_open(u64 driver) {
           (unsigned long long)(bytes >> 20));
 }
 
+static void live_pso_reset();
 void pipeline_store_close() {
     AcquireSRWLockExclusive(&g_store.lock);
     g_store.open = false;
@@ -375,6 +376,7 @@ void pipeline_store_close() {
     g_store.digest_count = 0;
     g_store.digest_cap = 0;
     ReleaseSRWLockExclusive(&g_store.lock);
+    live_pso_reset();
 }
 
 bool pipeline_store_has(u64 key) {
@@ -601,11 +603,125 @@ static void report_other_description(u64 key, const u64* kept, const PipelineDig
           "compiled again",
           (unsigned long long)key, names);
 }
+// Live pipeline-object cache, by description digest: a pipeline made once in this process is handed
+// out again (AddRef) instead of creating a fresh driver object from its blob on every request.
+// Bounded FIFO: eviction drops our reference only; callers' references keep the object alive.
+#define LIVE_PSO_MAX 512
+struct LivePso {
+    u64 parts[PIPELINE_DIGEST_PARTS];
+    ID3D12PipelineState* pso;
+};
+static SRWLOCK g_live_lock = SRWLOCK_INIT;
+static LivePso* g_live;
+static u32 g_live_count;
+static u32 g_live_cursor;
+
+static ID3D12PipelineState* live_pso_find(const u64* parts) {
+    AcquireSRWLockShared(&g_live_lock);
+    ID3D12PipelineState* found = nullptr;
+    for (u32 i = 0; i != g_live_count; i++) {
+        if (memcmp(g_live[i].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS])) == 0) {
+            found = g_live[i].pso;
+            break;
+        }
+    }
+    if (found)
+        found->AddRef();
+    ReleaseSRWLockShared(&g_live_lock);
+    return found;
+}
+
+static void live_pso_insert(const u64* parts, ID3D12PipelineState* pso) {
+    AcquireSRWLockExclusive(&g_live_lock);
+    for (u32 i = 0; i != g_live_count; i++) {
+        if (memcmp(g_live[i].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS])) == 0) {
+            ReleaseSRWLockExclusive(&g_live_lock);
+            return;
+        }
+    }
+    if (!g_live)
+        g_live = (LivePso*)malloc(LIVE_PSO_MAX * sizeof(LivePso));
+    if (!g_live) {
+        ReleaseSRWLockExclusive(&g_live_lock);
+        return;
+    }
+    u32 slot;
+    if (g_live_count == LIVE_PSO_MAX) {
+        slot = g_live_cursor;
+        g_live_cursor = (g_live_cursor + 1) % LIVE_PSO_MAX;
+        g_live[slot].pso->Release();
+    } else {
+        slot = g_live_count++;
+    }
+    memcpy(g_live[slot].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS]));
+    pso->AddRef();
+    g_live[slot].pso = pso;
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+
+static void live_pso_reset() {
+    AcquireSRWLockExclusive(&g_live_lock);
+    for (u32 i = 0; i != g_live_count; i++)
+        g_live[i].pso->Release();
+    g_live_count = 0;
+    g_live_cursor = 0;
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+// Reuse another key's kept blob for this exact description. True when handled (out/origin set,
+// *hr_out to return); false falls through to compilation.
+static bool store_probe_create(u64 key, const PipelineDigest& digest,
+                               HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                                                 ID3D12PipelineState** out),
+                               void* context, ID3D12PipelineState** out, PipelineOrigin* origin, bool profiling,
+                               HRESULT* hr_out) {
+    if (!g_store.open)
+        return false;
+    u64 other = digest_index_find(digest.parts);
+    if (!other || other == key)
+        return false;
+    u32 size2 = 0;
+    u64 parts2[PIPELINE_DIGEST_PARTS];
+    bool has2 = false;
+    u8* blob2 = load(other, &size2, parts2, &has2);
+    if (!blob2 || !has2 || memcmp(parts2, digest.parts, sizeof(parts2)) != 0) {
+        if (blob2)
+            free(blob2);
+        return false;
+    }
+    D3D12_CACHED_PIPELINE_STATE cached = {blob2, size2};
+    u64 start = profiling ? prof_now_qpc() : 0;
+    create_begin();
+    HRESULT hr2 = create(context, cached, out);
+    if (profiling)
+        prof_record(PROF_PSO_CREATE_CACHED, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
+    create_end();
+    free(blob2);
+    if (SUCCEEDED(hr2)) {
+        if (key)
+            live_pso_insert(digest.parts, *out);
+        *origin = PIPELINE_FROM_STORE;
+        *hr_out = hr2;
+        return true;
+    }
+    if (hr2 == E_OUTOFMEMORY || hr2 == DXGI_ERROR_DEVICE_REMOVED || hr2 == DXGI_ERROR_DEVICE_HUNG ||
+        hr2 == DXGI_ERROR_DEVICE_RESET || hr2 == DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+        *hr_out = hr2;
+        return true;
+    }
+    LOG_W_ONCE("gpu", "pipeline store: kept pipeline %016llx refused for %016llx too; compiled again",
+               (unsigned long long)other, (unsigned long long)key);
+    return false;
+}
 
 HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                               ID3D12PipelineState** out),
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin) {
+    if (ID3D12PipelineState* live = live_pso_find(digest.parts)) {
+        *out = live;
+        *origin = PIPELINE_FROM_STORE;
+        return S_OK;
+    }
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
     bool profiling = prof_enabled();
@@ -638,6 +754,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
             free(blob);
             if (SUCCEEDED(hr)) {
                 *origin = PIPELINE_FROM_STORE;
+                live_pso_insert(digest.parts, *out);
                 return hr;
             }
             // Out of memory or a lost/reset device says nothing about the blob: never delete valid cached
@@ -660,37 +777,9 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
     // Another key may already hold this exact description (the same desktop pipeline reached from a
     // different console identity, whose translation inputs differ only invisibly): reuse its blob
     // rather than compiling the same pipeline again. The kept file stays the canonical copy.
-    if (g_store.open) {
-        u64 other = digest_index_find(digest.parts);
-        if (other && other != key) {
-            u32 size2 = 0;
-            u64 parts2[PIPELINE_DIGEST_PARTS];
-            bool has2 = false;
-            u8* blob2 = load(other, &size2, parts2, &has2);
-            if (blob2 && has2 && memcmp(parts2, digest.parts, sizeof(parts2)) == 0) {
-                D3D12_CACHED_PIPELINE_STATE cached = {blob2, size2};
-                u64 start = profiling ? prof_now_qpc() : 0;
-                create_begin();
-                HRESULT hr2 = create(context, cached, out);
-                if (profiling)
-                    prof_record(PROF_PSO_CREATE_CACHED, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
-                create_end();
-                free(blob2);
-                if (SUCCEEDED(hr2)) {
-                    *origin = PIPELINE_FROM_STORE;
-                    return hr2;
-                }
-                if (hr2 == E_OUTOFMEMORY || hr2 == DXGI_ERROR_DEVICE_REMOVED || hr2 == DXGI_ERROR_DEVICE_HUNG ||
-                    hr2 == DXGI_ERROR_DEVICE_RESET || hr2 == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
-                    return hr2;
-                LOG_W_ONCE("gpu",
-                           "pipeline store: kept pipeline %016llx refused for %016llx too; compiled again",
-                           (unsigned long long)other, (unsigned long long)key);
-            } else if (blob2) {
-                free(blob2);
-            }
-        }
-    }
+    HRESULT phr = S_OK;
+    if (store_probe_create(key, digest, create, context, out, origin, profiling, &phr))
+        return phr;
     D3D12_CACHED_PIPELINE_STATE none = {};
     u64 start = profiling ? prof_now_qpc() : 0;
     create_begin();
@@ -704,6 +793,8 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
     create_end();
     if (SUCCEEDED(hr) && key && g_store.open)
         keep(key, digest, *out);
+    if (SUCCEEDED(hr) && key)
+        live_pso_insert(digest.parts, *out);
     return hr;
 }
 
