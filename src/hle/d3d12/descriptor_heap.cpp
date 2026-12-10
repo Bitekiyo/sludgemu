@@ -3012,3 +3012,20 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
           desc->NumDescriptors, desc->Flags, memory);
     return console_return(heap, iid, out);
 }
+
+u64 console_descriptor_records_bytes(u64* live, u64* highwater) {
+    u64 bytes = 0, live_n = 0, hw = 0;
+    auto acc = [&](RecordTable& t) {
+        for (u32 c = 0; c < VIEW_RECORD_MAX_CHUNKS; c++)
+            if (t.records.chunks[c])
+                bytes += (u64)VIEW_RECORD_CHUNK * sizeof(ViewRecord);
+        live_n += t.records.live;
+        hw += t.records.count;
+    };
+    for (u32 i = 0; i < RESOURCE_RECORD_SHARDS; i++)
+        acc(g_resource_records[i]);
+    acc(g_sampler_records);
+    *live = live_n;
+    *highwater = hw;
+    return bytes;
+}
