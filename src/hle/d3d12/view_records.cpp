@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/log.h"
+
 #define FIRST_BUCKETS 1024u
 
 void view_records_init(ViewRecords* t) {
@@ -155,6 +157,10 @@ static u64 record_id(u32 index, u32 generation) {
     return (u64)generation << 32 | index;
 }
 
+static inline u64 pack_gen_refs(u32 generation, u32 refs) {
+    return ((u64)generation << 32) | refs;
+}
+
 static bool same_key(const ViewKey& a, const ViewKey& b) {
     return memcmp(&a, &b, sizeof(ViewKey)) == 0;
 }
@@ -228,7 +234,7 @@ static u32 reserve(ViewRecords* t) {
         t->chunks[chunk] = records;
     }
     ViewRecord* r = view_record_at(t, index);
-    r->generation = 1;
+    r->gen_refs = (LONG64)pack_gen_refs(1, 0);
     r->state = VIEW_RECORD_RESERVED;
     InterlockedIncrement((volatile long*)&t->count); // after the chunk: lock-free readers check the count
     return index;
@@ -256,11 +262,11 @@ u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* rese
     u32 index = find(t, key, hash);
     if (index != VIEW_RECORD_NONE) {
         ViewRecord* r = view_record_at(t, index);
-        InterlockedIncrement(&r->refs);
+        u64 gr = (u64)InterlockedIncrement64(&r->gen_refs);
         // Taken again, it starts a fresh grace period: a title copy of the slot made just before the slot is
         // written again isn't mirrored yet.
         touch(t, r);
-        u64 id = record_id(index, r->generation);
+        u64 id = record_id(index, (u32)(gr >> 32));
         ReleaseSRWLockExclusive(&t->lock);
         return id;
     }
@@ -279,9 +285,9 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
     u32 other = (r->died != t->insert_seq) ? find(t, key, hash) : VIEW_RECORD_NONE;
     if (other != VIEW_RECORD_NONE) {
         ViewRecord* o = view_record_at(t, other);
-        InterlockedIncrement(&o->refs);
+        u64 gr = (u64)InterlockedIncrement64(&o->gen_refs);
         touch(t, o);
-        u64 id = record_id(other, o->generation);
+        u64 id = record_id(other, (u32)(gr >> 32));
         unreserve_locked(t, index);
         ReleaseSRWLockExclusive(&t->lock);
         *fresh = false;
@@ -293,9 +299,9 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
         *fresh = false;
         return 0;
     }
+    u32 gen = view_record_generation(r);
     r->key = key;
     r->hash = hash;
-    r->refs = 1;
     r->used = t->epoch;
     r->listed = 0;
     r->next = t->buckets[hash & t->bucket_mask];
@@ -303,7 +309,8 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
     t->live++;
     t->insert_seq++;
     r->state = VIEW_RECORD_LIVE;
-    u64 id = record_id(index, r->generation);
+    InterlockedExchange64(&r->gen_refs, (LONG64)pack_gen_refs(gen, 1));
+    u64 id = record_id(index, gen);
     ReleaseSRWLockExclusive(&t->lock);
     *fresh = true;
     return id;
@@ -322,34 +329,42 @@ static ViewRecord* named(ViewRecords* t, u64 id) {
     if (!generation || index >= t->count)
         return nullptr;
     ViewRecord* r = view_record_at(t, index);
-    return r->generation == generation && r->state == VIEW_RECORD_LIVE ? r : nullptr;
+    return view_record_generation(r) == generation && r->state == VIEW_RECORD_LIVE ? r : nullptr;
 }
 
 bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
     if (!count)
         return true;
-    ViewRecord* r = named(t, id);
-    if (!r)
+    u32 index = view_record_index(id);
+    u32 generation = (u32)(id >> 32);
+    if (!generation || index >= t->count)
         return false;
-    // From a count above 0 the record can't die meanwhile: lock-free.
+    ViewRecord* r = view_record_at(t, index);
+    // Lock-free while refs > 0 and generation still matches `id`: atomic 64-bit CAS eliminates the
+    // ABA race where `r` dies, is recycled, and becomes live in a new generation between checking
+    // `generation` and incrementing `refs`.
     for (;;) {
-        long refs = r->refs;
-        if (refs <= 0)
+        u64 cur = (u64) * (const volatile LONG64*)&r->gen_refs;
+        if ((u32)(cur >> 32) != generation)
+            return false;
+        u32 refs = (u32)cur;
+        if (refs == 0)
             break;
-        if (InterlockedCompareExchange(&r->refs, refs + (long)count, refs) == refs) {
+        u64 next = pack_gen_refs(generation, refs + count);
+        if ((u64)InterlockedCompareExchange64(&r->gen_refs, (LONG64)next, (LONG64)cur) == cur) {
             touch(t, r);
             return true;
         }
     }
     // From 0 under the shared lock: ticks kill unreferenced records under the exclusive one.
     AcquireSRWLockShared(&t->lock);
-    r = named(t, id);
-    if (r) {
-        InterlockedExchangeAdd(&r->refs, (long)count);
+    bool ok = view_record_generation(r) == generation && r->state == VIEW_RECORD_LIVE;
+    if (ok) {
+        InterlockedExchangeAdd64(&r->gen_refs, (LONG64)count);
         touch(t, r);
     }
     ReleaseSRWLockShared(&t->lock);
-    return r != nullptr;
+    return ok;
 }
 
 bool view_records_add_ref(ViewRecords* t, u64 id) {
@@ -360,10 +375,30 @@ void view_records_release_n(ViewRecords* t, u64 id, u32 count) {
     if (!id || !count)
         return;
     u32 index = view_record_index(id);
+    u32 generation = (u32)(id >> 32);
+    if (!generation || index >= t->count)
+        return;
     ViewRecord* r = view_record_at(t, index);
     // The grace period starts at the last release: noted before the count can read 0 (ticks read both).
     touch(t, r);
-    if (InterlockedExchangeAdd(&r->refs, -(long)count) != (long)count)
+    u32 prev_refs = 0;
+    for (;;) {
+        u64 cur = (u64) * (const volatile LONG64*)&r->gen_refs;
+        u32 cur_gen = (u32)(cur >> 32);
+        u32 cur_refs = (u32)cur;
+        if (cur_gen != generation || cur_refs < count) {
+            LOG_E_ONCE("d3d12",
+                       "view_records_release_n mismatch on index %u: id_gen=%u cur_gen=%u refs=%u drop=%u",
+                       index, generation, cur_gen, cur_refs, count);
+            return;
+        }
+        u64 next = pack_gen_refs(generation, cur_refs - count);
+        if ((u64)InterlockedCompareExchange64(&r->gen_refs, (LONG64)next, (LONG64)cur) == cur) {
+            prev_refs = cur_refs;
+            break;
+        }
+    }
+    if (prev_refs != count)
         return;
     // Onto the pending stack, once while listed (a tick unlists records referenced again). Lock-free: titles
     // make views in the same staging slots all the time, each dropping the slot's last view.
@@ -396,8 +431,9 @@ static void kill(ViewRecords* t, u32 index) {
         link = &view_record_at(t, *link)->next;
     *link = r->next;
     r->state = VIEW_RECORD_DEAD;
-    u32 generation = r->generation + 1;
-    r->generation = generation ? generation : 1;
+    u32 generation = view_record_generation(r) + 1;
+    generation = generation ? generation : 1;
+    InterlockedExchange64(&r->gen_refs, (LONG64)pack_gen_refs(generation, 0));
     r->died = t->epoch;
     t->live--;
 }
@@ -431,11 +467,11 @@ bool view_records_tick(ViewRecords* t, u64 now_ms) {
     for (u32 i = 0; i < t->orphan_count; i++) {
         u32 index = t->orphans[i];
         ViewRecord* r = view_record_at(t, index);
-        if (r->refs > 0) {
+        if (view_record_refs(r) > 0) {
             // Taken again: unlisted, so its next last release lists it again. One released meanwhile found
             // it still listed and left it here: it stays (relisted) unless a release since pushed it anew.
             InterlockedExchange(&r->listed, 0);
-            if (r->refs != 0 || InterlockedCompareExchange(&r->listed, 1, 0) != 0)
+            if (view_record_refs(r) != 0 || InterlockedCompareExchange(&r->listed, 1, 0) != 0)
                 continue;
         }
         if (epoch - r->used < VIEW_RECORD_GRACE_EPOCHS) {
