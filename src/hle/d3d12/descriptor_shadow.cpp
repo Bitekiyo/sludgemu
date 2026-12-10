@@ -32,9 +32,10 @@ RawViewFit raw_view_range(u64 offset, u64 bytes, u64* first_dword, u32* dword_co
 BufferViewPlan buffer_view_plan(ShadowViewKind made, bool typed, bool typed_uav_load) {
     BufferViewPlan plan;
     plan.gpu_writes = made == SHADOW_VIEW_UAV;
+    plan.kind = SHADOW_VIEW_UAV;
     // An unordered access view of a format the device can't load from still takes typed stores: the title
     // made it to write.
-    plan.kind = typed && !typed_uav_load && !plan.gpu_writes ? SHADOW_VIEW_SRV : SHADOW_VIEW_UAV;
+    plan.unreadable = typed && !typed_uav_load && !plan.gpu_writes;
     return plan;
 }
 
@@ -46,6 +47,7 @@ BufferViewPlan buffer_marker_plan(u32 type_word) {
     BufferViewPlan plan;
     plan.kind = (ShadowViewKind)((type_word >> 8) & 0xFF);
     plan.gpu_writes = !(type_word & DESCRIPTOR_MARKER_READ_ONLY);
+    plan.unreadable = false; // the view record keeps what was made of it
     return plan;
 }
 

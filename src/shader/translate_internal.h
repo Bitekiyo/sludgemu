@@ -742,7 +742,6 @@ bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool s
 // formatted loads (`typed_load`, through a typed view) from a slot the program doesn't write through, which
 // take the kind the shadow records (typed views of formats the device can't load through unordered access
 // views are shader resource views).
-ViewAccess buffer_view_access(const Translator& t, u32 reg, bool typed_load);
 
 // A scalar load of descriptors from a table (its address in src[0]): how far into the table the program
 // reads (TranslatedShader::table_reach). Console tables are plain memory, and programs may read past the

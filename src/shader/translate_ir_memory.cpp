@@ -310,20 +310,11 @@ static bool view_next(IrTranslator& x, ViewPass& v) {
 
 // Whether `in`, with t.tags the state before it, reads through a heap descriptor of `*dwords` dwords from
 // `*reg` whose view the shadow's kind decides: the emitters below take VIEW_BY_SHADOW for it (or fail).
-// Buffer reads take read-write views (see buffer_view_access), but for formatted loads.
+// Buffers take read-write views whatever they hold (see ShadowViewKind): only image reads are decided here.
 static bool reads_by_shadow(const Translator& t, const RdnaInst& in, u32* reg, u32* dwords) {
     u32 r = 0, n = 4, may_change = 0;
     u8 decided_by = SLOT_WRITTEN | SLOT_SAMPLED; // what the program does elsewhere that picks the view
     switch (in.enc) {
-    case ENC_MUBUF:
-        if (!is_format_access(in.op) || is_store(in.op) || in.mem.lds || in.mem.tfe)
-            return false;
-        r = in.src[1].reg;
-        if (tag_kind(sgpr_tag(t, r)) == TAG_VB_DESC || tag_kind(sgpr_tag(t, r + 1)) == TAG_ROOT_HI)
-            return false;
-        may_change = buffer_fields_unused(true, in.mem.idxen);
-        decided_by = SLOT_WRITTEN;
-        break;
     case ENC_MIMG: {
         // Loads and size queries; multisampled images have only read-only views, and cube loads only
         // read-write ones.
@@ -1760,7 +1751,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        ViewAccess access = buffer_view_access(t, rsrc, typed && !store && !atomic);
+        ViewAccess access = VIEW_READ_WRITE; // every buffer view is one (see ShadowViewKind)
         u32 comps = 0;
         IrVal address = IR_NONE;
         if (typed) {

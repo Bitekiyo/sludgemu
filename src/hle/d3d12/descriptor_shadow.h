@@ -50,14 +50,16 @@
 // Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the
 // title made (shader resource, constant buffer or unordered access): programs may read through any of them.
 // So every buffer view is an unordered access view of the same memory on desktop, and translated programs
-// read buffers through read-write handles without testing what a slot holds. The one exception is a typed
-// view of a format the device can't load through unordered access views: it stays a shader resource view,
-// and translated programs test the kind of the slots they make formatted loads from (see ShadowViewKind).
-// The kind of view the title made still says whether GPU work may write the memory, which decides how the
-// page tables keep it (GpuAccess): views made to read leave its pages read-only to the GPU.
+// read buffers through read-write handles without testing what a slot holds: a test would put every
+// formatted load under a branch, which costs the driver's compiler far more than the load. A typed view
+// the title made to read, of a format the device can't load through unordered access views (`unreadable`),
+// is a null view, logged: devices that run translated programs load the common formats that way. The kind
+// of view the title made still says whether GPU work may write the memory, which decides how the page
+// tables keep it (GpuAccess): views made to read leave its pages read-only to the GPU.
 struct BufferViewPlan {
-    ShadowViewKind kind; // SHADOW_VIEW_UAV, or SHADOW_VIEW_SRV for the exception
+    ShadowViewKind kind; // always SHADOW_VIEW_UAV
     bool gpu_writes;     // the title made an unordered access view
+    bool unreadable;     // a typed view made to read, in a format the device can't load through a UAV
 };
 
 // `made`: the kind of view the title made (SHADOW_VIEW_SRV for constant buffer views too); `typed`: a typed

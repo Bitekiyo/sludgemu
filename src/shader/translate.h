@@ -277,9 +277,9 @@ struct InlineSampler {
 // shadow, which therefore holds a record for it. Garbage descriptor addresses then read zeros.
 #define SHADER_HEAP_NULL_SLOT 995904u
 
-// Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views), but
-// for typed views of formats the device can't load through one: translated programs read buffers through
-// read-write handles, and test the kind only for formatted buffer loads and image reads.
+// Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views; typed
+// views the device can't load through one are null views, see BufferViewPlan): translated programs read
+// buffers through read-write handles, and test the kind only for image reads.
 enum ShadowViewKind : u32 {
     SHADOW_VIEW_NONE = 0, // nothing written (slots holding data get a null UAV and SHADOW_VIEW_UAV)
     SHADOW_VIEW_SRV = 1,

@@ -416,6 +416,19 @@ static BufferViewPlan title_buffer_plan(ShadowViewKind made, DXGI_FORMAT format,
     return buffer_view_plan(made, typed, typed && gpu_typed_uav_load(format));
 }
 
+// A typed buffer view the device can't read through (BufferViewPlan::unreadable): a null view, logged once
+// per format.
+static BufferView unreadable_buffer_view(DXGI_FORMAT format) {
+    static volatile LONG logged[8]; // a bit per DXGI format
+    u32 f = (u32)format & 255;
+    if (!(InterlockedOr(&logged[f / 32], (LONG)(1u << (f % 32))) & (LONG)(1u << (f % 32))))
+        LOG_W("d3d12",
+              "typed buffer views in DXGI format %u: the device can't load that format through unordered "
+              "access views, which translated programs read buffers through; they read zeros",
+              f);
+    return BufferView{};
+}
+
 // --- texture views -----------------------------------------------------------------------------------
 //
 // Texture views go through their full description: desktop formats can differ from the console's
@@ -758,7 +771,9 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     u32 stride = d.Buffer.StructureByteStride;
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_SRV, d.Format, stride, raw);
     BufferView v =
-        buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_READ);
+        plan.unreadable
+            ? unreadable_buffer_view(d.Format)
+            : buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw, GPU_READ);
     ViewKey key;
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
     u32 bits[4];

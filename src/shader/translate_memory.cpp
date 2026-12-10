@@ -129,12 +129,6 @@ bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool s
     return true;
 }
 
-ViewAccess buffer_view_access(const Translator& t, u32 reg, bool typed_load) {
-    if (!typed_load || (slot_flags(t, t.tags, reg) & SLOT_WRITTEN))
-        return VIEW_READ_WRITE;
-    return VIEW_BY_SHADOW;
-}
-
 // The shadow's kind dword for the slot of the loaded descriptor in `reg` (the desktop view's kind and bias):
 // a uniform value.
 static const char* shadow_kind_dword(Translator& t, u32 reg) {
@@ -1493,7 +1487,7 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        ViewAccess access = buffer_view_access(t, rsrc, typed && !store && !atomic);
+        ViewAccess access = VIEW_READ_WRITE; // every buffer view is one (see ShadowViewKind)
         // Kept out of the scratch ring: a branch on the view kind emits the access twice.
         char heap_index[64], element[160], address[448] = {};
         snprintf(heap_index, sizeof(heap_index), "min(%s >> 5, %uu)", sgpr(t, rsrc), SHADER_HEAP_NULL_SLOT);

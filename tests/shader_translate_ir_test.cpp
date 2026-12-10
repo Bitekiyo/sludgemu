@@ -676,14 +676,14 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
     CHECK(count(dump, "rawBufferLoad") == 3); // both halves, and the bias once
 
-    // Both halves of both formatted loads under one flat 4-way switch on the descriptor's kind and element
-    // type (the kind dword read once): each of the four arms loads each half's element once through its typed
-    // view (the two loads read the same element).
+    // Both halves of both formatted loads under one branch on the element type the slot's view holds (the
+    // kind dword read once): every buffer view is a read-write view, so there is no kind to test. Each arm
+    // loads each half's element once through its typed view (the two loads read the same element).
     CHECK(translate_with(ir, k_halves_by_kind, sizeof(k_halves_by_kind), memory_info(64), false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "switch i32") == 1 && count(dump, "br i1") == 0 &&
+    CHECK(count(dump, "switch i32") == 0 && count(dump, "br i1") == 1 &&
           count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "dx.op.bufferLoad") == 8);
+    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "dx.op.bufferLoad") == 4);
     CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE));
 
     CHECK(translate_with(ir, k_guarded_root_load, sizeof(k_guarded_root_load), wave32, false, &desc, &out,
