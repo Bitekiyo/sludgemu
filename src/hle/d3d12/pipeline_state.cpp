@@ -1084,7 +1084,7 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
         if (pso->programs[1])
             shader_program_binary_unlock(pso->programs[1]);
         shader_program_binary_unlock(pso->programs[0]);
-        *result = E_OUTOFMEMORY; // must be rebuilt (or its DXIL reload failed): build_variant retries
+        *result = E_FAIL; // its DXIL is gone (logged)
         return nullptr;
     }
     const ShaderBinary& first = *firstp;
@@ -1157,7 +1157,7 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
     const ShaderBinary* csp = shader_program_binary_lock(pso->programs[0]);
     if (!csp) {
         shader_program_binary_unlock(pso->programs[0]);
-        *result = E_OUTOFMEMORY; // must be rebuilt (or its DXIL reload failed): build_variant retries
+        *result = E_FAIL; // its DXIL is gone (logged)
         return nullptr;
     }
     const ShaderBinary& cs = *csp;

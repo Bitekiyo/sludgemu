@@ -40,7 +40,7 @@ struct ShaderProgram {
     u32 code_tag; // shader_code_tag of the code: how translated programs name themselves to the host
 
     ShaderBinary binary; // ready programs (dxil null after a shrink: see binary_lock)
-    SRWLOCK binary_lock; // guards binary.dxil shrink/reload
+    SRWLOCK binary_lock; // binary.dxil: shared while pipeline creations read it, exclusive to let go or reload
     bool stored;         // binary is in the disk cache: dxil may be let go and reloaded
     bool dxil_interned;  // binary.dxil is heap memory owned by the DXIL intern table (never a pack pointer)
     volatile s64 last_use_ms; // last pipeline creation needing the DXIL (GetTickCount64)

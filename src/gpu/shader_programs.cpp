@@ -827,34 +827,36 @@ static bool intern_release(const void* ptr, usize size) {
     return true;
 }
 
+// Pipeline creations read the DXIL under the lock shared, so creations of one program's variants run
+// together; a reload (after a shrink let the DXIL go) takes it exclusive for the moment it takes.
 const ShaderBinary* shader_program_binary_lock(ShaderProgram* p) {
-    AcquireSRWLockExclusive(&p->binary_lock);
     InterlockedExchange64((volatile LONG64*)&p->last_use_ms, (LONG64)GetTickCount64());
-    if (!p->binary.dxil && p->state == PROGRAM_READY) {
-        bool got = false;
-        if (p->stored) {
-            ShaderBinary b = {};
-            if (shader_cache_load(p->key, p->code_size, &b)) {
-                p->dxil_interned = intern_dxil(b);
-                p->binary = b;
-                got = true;
-            }
-        }
-        if (!got) {
-            // Not on disk (or unreadable): build again on the next request instead of handing null DXIL out.
-            InterlockedExchange((volatile LONG*)&p->state, PROGRAM_PENDING);
-            WakeByAddressAll((void*)&p->state);
-            return nullptr;
+    AcquireSRWLockShared(&p->binary_lock);
+    if (p->binary.dxil || p->state != PROGRAM_READY)
+        return p->binary.dxil ? &p->binary : nullptr;
+    ReleaseSRWLockShared(&p->binary_lock);
+    AcquireSRWLockExclusive(&p->binary_lock);
+    if (!p->binary.dxil && p->stored) {
+        ShaderBinary b = {};
+        if (shader_cache_load(p->key, p->code_size, &b)) {
+            p->dxil_interned = intern_dxil(b);
+            p->binary = b;
         }
     }
+    bool loaded = p->binary.dxil != nullptr;
+    ReleaseSRWLockExclusive(&p->binary_lock);
+    if (!loaded)
+        LOG_E("gpu", "the DXIL of program %016llx is gone from the disk cache; its pipelines aren't made",
+              (unsigned long long)p->key);
+    // Shared again (the lock is held on return either way). The DXIL stays: the sweep lets go only of
+    // programs no creation needed for a while, and this one just was.
+    AcquireSRWLockShared(&p->binary_lock);
     return p->binary.dxil ? &p->binary : nullptr;
 }
 
 void shader_program_binary_unlock(ShaderProgram* p) {
-    ReleaseSRWLockExclusive(&p->binary_lock);
+    ReleaseSRWLockShared(&p->binary_lock);
 }
-
-
 
 // The program is built (or failed): waiters are woken and the jobs waiting for it queued.
 static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) {
@@ -1517,7 +1519,10 @@ static void choose_backend(ID3D12Device* device) {
 u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil) {
     if (had_dxil)
         *had_dxil = false;
-    AcquireSRWLockExclusive(&p->binary_lock);
+    // A program a pipeline creation holds is busy: it keeps its DXIL (the sweep must not wait, holding
+    // the program table, for a driver compile).
+    if (!TryAcquireSRWLockExclusive(&p->binary_lock))
+        return 0;
     ShaderBinary& b = p->binary;
     u64 freed = 0;
     if (b.dxil) {
