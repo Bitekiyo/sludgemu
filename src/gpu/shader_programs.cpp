@@ -1517,6 +1517,34 @@ u32 shader_programs_of_code_tag(u32 tag, u64* key) {
     return count;
 }
 
+void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* borrowed_dxil_bytes,
+                                  u64* code_bytes) {
+    u32 n = 0;
+    u64 owned = 0, borrowed = 0, code = 0;
+    if (g_programs) {
+        AcquireSRWLockShared(&g_program_lock);
+        for (u32 i = 0; i < PROGRAM_TABLE_SIZE; i++) {
+            const ShaderProgram* p = g_programs[i];
+            if (!p)
+                continue;
+            n++;
+            if (p->state == PROGRAM_READY && p->binary.dxil) {
+                if (p->binary.dxil_borrowed)
+                    borrowed += p->binary.dxil_size;
+                else
+                    owned += p->binary.dxil_size;
+            }
+            if (p->code)
+                code += p->code_size;
+        }
+        ReleaseSRWLockShared(&g_program_lock);
+    }
+    *count = n;
+    *owned_dxil_bytes = owned;
+    *borrowed_dxil_bytes = borrowed;
+    *code_bytes = code;
+}
+
 // A program a title created that the warm-up created first, from the code store: its use is noted there
 // once (its entry refreshed when due).
 static void note_title_use(ShaderProgram* p) {
