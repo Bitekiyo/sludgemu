@@ -7,6 +7,7 @@
 // better on hybrid CPUs than a fixed console-to-host mapping would.
 
 #include <windows.h>
+#include <intrin.h>
 
 #include "common/log.h"
 #include "common/profile.h"
@@ -256,6 +257,9 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
     LARGE_INTEGER raw;
     if (!QueryPerformanceCounter(&raw))
         return FALSE;
+    // The counter may be read with RDTSC, after which loads aren't ordered: the fast path's test below
+    // must not see the flag from before the counter value it returns.
+    _mm_lfence();
     bool stalled = shader_translation_stall_active();
     // Lock-free fast path while no shader/PSO stall dilation has ever occurred: hardware QPC is already
     // monotonic, avoiding shared-SRWLOCK and global atomic CAS cache-line ping-pong across game threads.
