@@ -702,8 +702,9 @@ static bool page_ready(u32 entry, GpuAccess access) {
     return access == GPU_READ || (entry & PT_ENTRY_WRITABLE);
 }
 
-// Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h): the GPU reads
-// and writes the CPU's memory in place, coherent with its caches line by line, as on console. That is
+// Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h) where the GPU
+// writes it (memory it only reads gets tiles, see gpu_translate): the GPU writes the CPU's memory in place,
+// coherent with its caches line by line, as on console. That is
 // the title's coherent graphics allocations (one block of memory each), committed/lazy virtual sections
 // with MEM_RANGE_GPU_LOCAL (which already have a dedicated host view and otherwise trigger heavy
 // CPU/GPU ping-pong readbacks on tiles), and physical memory something has written. GPU memory gets
@@ -811,7 +812,16 @@ static bool prefers_window(u64 address, u64 size) {
     return prefers_window_ex(address, size, nullptr);
 }
 
+static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
+                      bool reads_window);
+
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table) {
+    return translate(address, size, access, out, out_page_table, false);
+}
+
+// `reads_window`: memory the CPU uses is windowed for reads too (see gpu_page_tables_route).
+static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
+                      bool reads_window) {
     if (out_page_table)
         *out_page_table = false;
     size = size ? size : 1;
@@ -862,7 +872,14 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, boo
     any_tiled = ok && (any_tiled || range_tiled(address, size));
     u32 miss_reason = ROUTE_OTHER;
     bool bound_only = false;
-    bool prefer = ok && !any_tiled && prefers_window_ex(address, size, &miss_reason, &bound_only);
+    // Memory the CPU uses is windowed where the GPU writes it: GPU writes land in title memory, coherent
+    // with the CPU, where tiles would have every CPU access after them copy the page back (and wait for the
+    // work that wrote it). Where the GPU only reads it, tiles: reads of video memory instead of system
+    // memory across the bus, which leave the GPU waiting on memory most of the time; CPU writes go up at
+    // the next submission.
+    bool window_access = access == GPU_WRITE || reads_window;
+    bool prefer =
+        ok && !any_tiled && window_access && prefers_window_ex(address, size, &miss_reason, &bound_only);
     if (ok && !any_tiled && (any_window || prefer)) {
         GpuAddress w;
         // Pages windowed already bind the rest of the access too: one window keeps every view of them
@@ -958,7 +975,11 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
         u32 entry = entries[page];
-        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW ||
+        // Pages tiled for reading that windows would serve for writes are the CPU's too: the guessed
+        // reach doesn't make them written by the GPU.
+        bool cpu_read_tile = entry && (entry & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW &&
+                             !(entry & PT_ENTRY_WRITABLE) && prefers_window(va, 1);
+        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW || cpu_read_tile ||
             (!entry && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {
             end = va;
             break;
@@ -2352,7 +2373,9 @@ bool gpu_page_tables_route(u64 address) {
     if (!g_pt.live || !mem_query_range((const void*)address, &range) || !(range.flags & MEM_RANGE_GPU))
         return false;
     GpuAddress out;
-    return gpu_translate(ALIGN_DOWN(address, MEM_PAGE_SIZE), MEM_PAGE_SIZE, GPU_READ, &out);
+    // Programs reach these pages through addresses they build, which may also write them: windowed as for
+    // writes.
+    return translate(ALIGN_DOWN(address, MEM_PAGE_SIZE), MEM_PAGE_SIZE, GPU_READ, &out, nullptr, true);
 }
 
 // --- taken pages -------------------------------------------------------------------------------------
