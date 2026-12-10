@@ -58,7 +58,9 @@
 #include "shader/dxil_ops.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
+#include "shader/translate_internal.h"
 #include "shader/translate_ir.h"
+#include "shader/translate_rt.h"
 
 static ShaderTarget g_target = {32, 32, true, true};
 
@@ -1368,6 +1370,45 @@ static int code_export(const char* root, const char* out, int count, char** keys
     return missing ? 1 : 0;
 }
 
+// --- ray tracing ------------------------------------------------------------------------------------
+
+// The traversal analysis of every ray tracing program in a dump directory (see translate_rt.h).
+static int rt_report_all(const char* dir) {
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return 1;
+    Text text;
+    do {
+        char key[32] = {};
+        snprintf(key, sizeof(key), "%.16s", fd.cFileName);
+        ShaderInfo info;
+        u8* code = nullptr;
+        u32 size = 0;
+        if (!load_dump(dir, key, &info, &code, &size))
+            continue;
+        TranslatedShader out = {};
+        Translator* t = (Translator*)calloc(1, sizeof(Translator));
+        if (t && translate_prepare(*t, code, size, info, g_target, &out, false) && t->ray_tracing) {
+            text.clear();
+            rt_report(*t, text);
+            printf("%s (%u bytes)\n%s", key, size, text.data ? text.data : "");
+        } else if (t && t->ray_tracing) {
+            printf("%s: %s\n", key, out.error);
+        }
+        if (t)
+            translate_release(*t);
+        free(t);
+        out.hlsl.release();
+        free(code);
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+    text.release();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     rdna_init();
     if (argc >= 4 && strcmp(argv[1], "--wave") == 0) {
@@ -1378,6 +1419,8 @@ int main(int argc, char** argv) {
     }
     if (argc >= 5 && strcmp(argv[1], "code-export") == 0)
         return code_export(argv[2], argv[3], argc - 4, argv + 4);
+    if (argc >= 3 && strcmp(argv[1], "rt-report") == 0)
+        return rt_report_all(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "disasm") == 0)
         return disasm(argv[2]);
     if (argc >= 5 && strcmp(argv[1], "translate") == 0)

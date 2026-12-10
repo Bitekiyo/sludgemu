@@ -781,8 +781,8 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
     // Once per program and run, built or from the cache: what it draws or computes lacks every hit.
     if (ready && b.empty_acceleration_structure)
         LOG_W("gpu",
-              "shader %016llx: %s program traces rays, which run against an empty acceleration structure "
-              "(every ray misses) until ray tracing is translated",
+              "shader %016llx: %s program traces rays in loops the translator can't lift onto desktop ray "
+              "queries; those run against an empty acceleration structure (every ray misses)",
               (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
     if (ready)

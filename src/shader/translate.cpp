@@ -12,6 +12,7 @@
 #include "shader/console_pipeline.h"
 #include "shader/rdna.h"
 #include "shader/translate_internal.h"
+#include "shader/translate_rt.h"
 
 // The wave size went into what used to be padding, so that dumps of older builds still load.
 static_assert(offsetof(ShaderInfo, wave_size) == 3 && offsetof(ShaderInfo, parameters) == 4,
@@ -3355,6 +3356,12 @@ void translate_release(Translator& t) {
     free(t.live_in);
     free(t.lane_write);
     free(t.lane_read_value);
+    exec_nesting_release(t.exec_nesting);
+    t.exec_nesting = nullptr;
+    if (t.rt)
+        rt_release(*t.rt);
+    free(t.rt);
+    t.rt = nullptr;
     t.body.release();
 }
 
@@ -3485,9 +3492,21 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
         find_slot_uses(t);
         find_memory_ordering(t);
     }
-    if (ok && t.ray_tracing) {
+    if (ok && t.ray_tracing)
         ok = find_acceleration_structures(t);
-        out->empty_acceleration_structure = ok;
+    if (ok && t.ray_tracing) {
+        // Traversal loops lifted onto desktop ray queries (translate_rt.h); those that can't be keep tracing
+        // an empty structure, and so does all of a program the analysis can't follow.
+        t.rt = (RtAnalysis*)calloc(1, sizeof(RtAnalysis));
+        if (t.rt && !rt_analyze(t, *t.rt)) {
+            rt_release(*t.rt);
+            free(t.rt);
+            t.rt = nullptr;
+        }
+        bool empty = !t.rt;
+        for (u32 q = 0; t.rt && q < t.rt->query_count; q++)
+            empty |= t.rt->queries[q].failure[0] != 0;
+        out->empty_acceleration_structure = empty;
     }
     return ok;
 }

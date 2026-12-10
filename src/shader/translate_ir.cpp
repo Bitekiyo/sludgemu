@@ -1613,6 +1613,16 @@ static void emit_jump(IrTranslator& x, u32 b) {
     edge_done(x, other);
 }
 
+// A lifted traversal region's header (ti_rt_emit) goes to the region's exit (its only successor now, see
+// ti_rt_redirect). t.tags are the header's own: the region's code isn't emitted, its live-outs are values.
+static void emit_lifted_jump(IrTranslator& x, u32 b) {
+    s32 next = x.t.program.blocks[b].next[0];
+    enter_loops(x, b);
+    join_conversions(x, next, true);
+    ir_br(x.m, next < 0 ? exit_block(x) : x.block_ir[next]);
+    edge_done(x, next);
+}
+
 // --- the prologue ------------------------------------------------------------------------------------
 
 // Wave permutations use LDS hardware but not its memory. DS_NOP uses neither.
@@ -1968,6 +1978,7 @@ static bool build(IrTranslator& x) {
         return false;
     }
     u32 reached = 0;
+    ti_rt_redirect(x);
     const char* why = flow_block_order(t, rpo, &reached, x.loop_cap);
     if (why) {
         free(rpo);
@@ -2047,6 +2058,7 @@ static bool build(IrTranslator& x) {
     if (!x.float_mode_const)
         ir_var_write(m, x.float_mode, x.k(x.float_mode_init));
     emit_prologue(x);
+    ti_rt_prologue(x);
     // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
     // place, which that way out reaches too (see emit_capped).
     x.ends_at_exit = x.store_outputs || (capped && t.info->stage == SHADER_MESH);
@@ -2064,6 +2076,13 @@ static bool build(IrTranslator& x) {
     for (u32 i = 0; i < reached && !t.failed; i++) {
         u32 b = rpo[i];
         ir_set_block(m, x.block_ir[b]);
+        u32 query;
+        if (ti_rt_lifted_header(x, b, &query)) {
+            ti_rt_emit(x, query);
+            if (!t.failed)
+                emit_lifted_jump(x, b);
+            continue;
+        }
         emit_block_body(x, b);
         if (!t.failed)
             emit_jump(x, b);

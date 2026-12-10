@@ -103,6 +103,9 @@ inline Tag bvh_union(Tag a, Tag b) {
 
 #define SHADER_MAX_SPILL_VGPRS 16
 
+struct ExecNesting;
+struct RtAnalysis;
+
 struct TagState {
     Tag sgpr[128];
     Tag vgpr[256];
@@ -371,6 +374,10 @@ struct Translator {
     mutable u16 bvh_descriptor[BVH_MAX_DESCRIPTORS];
     mutable u32 bvh_descriptor_count;
     u32 bvh_structures;
+    ExecNesting* exec_nesting;
+    // The traversal regions and what goes in and out of them (translate_rt.h), for the IR front end, which
+    // lifts them onto desktop ray queries.
+    RtAnalysis* rt;
 
     // Vector writes that may write every lane (see translate_lanes.cpp): per instruction, and for the
     // instruction being emitted. keep_exec_guards turns the analysis off; lane_check_failed: emission
@@ -509,6 +516,15 @@ bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* 
 bool analyze_lane_writes(Translator& t);
 // Whether the analysis takes an instruction's vector write to replace its destination outright (not
 // reading the old value): emission must not read it then (see lane_check_failed).
+// EXEC nesting for other analyses (translate_rt.cpp), which the lane analysis keeps for ray tracing programs
+// (Translator::exec_nesting, null where it doesn't settle): its chains of EXEC versions before each
+// instruction and its liveness of vector registers where blocks start. exec_nesting_inside: whether
+// instruction `use` runs with its EXEC inside the EXEC instruction `def` ran with, assuming no path between
+// them makes `def`'s version again (callers rule out paths around loops). exec_nesting_live: whether some
+// lanes of a vector register are live where a block starts.
+bool exec_nesting_inside(const ExecNesting* n, u32 use, u32 def);
+bool exec_nesting_live(const ExecNesting* n, u32 block, u32 vgpr);
+void exec_nesting_release(ExecNesting* n);
 bool lane_write_replaces(const Translator& t, const RdnaInst& in);
 // Whether emission wrote every destination register the analysis takes an instruction to write
 // (`written`: a bit per register, from write_vgpr).

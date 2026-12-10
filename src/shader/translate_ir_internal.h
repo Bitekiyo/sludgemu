@@ -48,6 +48,7 @@
 #include "shader/dxil_ops.h"
 #include "shader/translate_internal.h"
 #include "shader/translate_ir.h"
+#include "shader/translate_rt.h"
 
 #define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
 #define TI_MAX_WAVE_CACHE 16
@@ -145,6 +146,9 @@ struct IrTranslator {
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
     bool ends_at_exit;
+
+    // Lifted ray queries (translate_ir_rt.cpp): the desktop ray query object of each query and half.
+    IrVal rt_query[RT_MAX_QUERIES][2];
 
     // Values the prologue computes once (they dominate every block).
     IrVal lane;         // WaveGetLaneIndex (masked to 0..31 when mesh_subwave)
@@ -336,6 +340,14 @@ struct IrTranslator {
 
 // One instruction (both halves are the caller's business: see emit_lanes). Dispatches by encoding.
 bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
+// Lifted ray queries (translate_ir_rt.cpp). ti_rt_redirect: before block order is decided, each lifted
+// region's header jumps straight to its exit (the rest of the region is left out). ti_rt_prologue: the
+// desktop ray query objects. ti_rt_lifted_header: whether a program block is a lifted region's header (and
+// which query); ti_rt_emit emits the query there, instead of the block.
+void ti_rt_redirect(IrTranslator& x);
+void ti_rt_prologue(IrTranslator& x);
+bool ti_rt_lifted_header(const IrTranslator& x, u32 block, u32* query);
+void ti_rt_emit(IrTranslator& x, u32 query);
 
 // `f` as a 16-bit float in the low bits, rounded on the bits toward zero (`rtz`) or to nearest even. The host's
 // own conversion (LegacyF32ToF16) may round as it likes, and drivers round toward zero; the console rounds 16-bit

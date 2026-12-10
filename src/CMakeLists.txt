@@ -13,6 +13,8 @@ set(SLUDGE_SHADER_SOURCES
     shader/translate_emit.cpp
     shader/translate_flow.cpp
     shader/translate_lanes.cpp
+    shader/translate_rt.h
+    shader/translate_rt.cpp
     shader/translate_alu.cpp
     shader/translate_memory.cpp
     shader/translate_ir.h
@@ -23,6 +25,7 @@ set(SLUDGE_SHADER_SOURCES
     shader/translate_ir_mesh.cpp
     shader/translate_ir_wave.cpp
     shader/translate_ir_graphics.cpp
+    shader/translate_ir_rt.cpp
     shader/console_pipeline.h
     shader/console_pipeline.cpp
     shader/console_container.h

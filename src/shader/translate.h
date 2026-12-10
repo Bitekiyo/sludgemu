@@ -409,8 +409,9 @@ struct TranslatedShader {
     // The wave size the code itself proves (32 or 64; 0 if it doesn't tell). ShaderInfo::wave_size
     // decides only where the code doesn't.
     u8 code_wave_size;
-    // A ray tracing program, translated to run against an empty acceleration structure (until ray queries
-    // are lifted onto desktop ones): reads of the structure's memory read 0, every intersection misses.
+    // A ray tracing program with traversal loops not lifted onto desktop ray queries (shader/translate_rt.h):
+    // those run against an empty acceleration structure, reads of its memory read 0, every intersection
+    // misses.
     bool empty_acceleration_structure;
     // Reads title GPU memory through the address directory (SHADER_DIRECTORY_SPACE): declares the
     // directory's SRV.

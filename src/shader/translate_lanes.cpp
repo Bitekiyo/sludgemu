@@ -630,6 +630,11 @@ struct LaneAnalysis {
     u32 (*live)[256]; // per block: liveness where it starts
 };
 
+// What ray tracing programs keep of the analysis (see exec_nesting_inside).
+struct ExecNesting {
+    LaneAnalysis a;
+};
+
 // Two liveness values at a point with chain `c`: the wider.
 static u32 live_join(u32 a, u32 b, const ExecChain& c) {
     if (a == DEAD || a == b)
@@ -1001,19 +1006,38 @@ static bool find_predecessors(const Program& p, LaneAnalysis& a) {
     return true;
 }
 
+static void release_analysis(LaneAnalysis& a) {
+    free(a.pred_first);
+    free(a.preds);
+    free(a.exit);
+    free(a.entry);
+    free(a.reached);
+    free(a.chains);
+    free(a.chain_before);
+    free(a.chain_after);
+    free(a.live);
+    memset(&a, 0, sizeof(a));
+}
+
 bool analyze_lane_writes(Translator& t) {
     const Program& p = t.program;
     t.lane_write = (u8*)calloc(p.count + 1, 1);
     if (!t.lane_write)
         return false;
+    // Ray tracing programs keep the analysis for the traversal lifting (see exec_nesting_inside), with
+    // or without the writes it decides.
+    bool keep = t.ray_tracing && t.exact;
     // Graphics programs are short and compile quickly as they are; there, the guarded writes compile to
     // fewer instructions (branches on EXEC the desktop compiler merges into larger ones).
-    if (t.keep_exec_guards || !t.exact)
+    if ((t.keep_exec_guards || !t.exact) && !keep)
         return true;
     for (u32 i = 0; i < p.count; i++)
         if (picks_registers_at_run_time(p.insts[i].op))
             return true; // any register may be read anywhere: every write keeps its guard
-    LaneAnalysis a = {};
+    ExecNesting* n = (ExecNesting*)calloc(1, sizeof(ExecNesting));
+    if (!n)
+        return false;
+    LaneAnalysis& a = n->a;
     u32 snapshots = p.block_count + 1;
     for (u32 i = 0; i < p.count; i++)
         snapshots += changes_exec(p.insts[i]) ? 1u : 0u;
@@ -1027,18 +1051,42 @@ bool analyze_lane_writes(Translator& t) {
     // Out of memory, or an analysis that doesn't settle: every write keeps its guard.
     bool ok = a.exit && a.entry && a.reached && a.chains && a.chain_before && a.chain_after && a.live &&
               find_predecessors(p, a) && forward(t, a) && backward(t, a);
-    if (!ok)
+    if (!ok || t.keep_exec_guards || !t.exact)
         memset(t.lane_write, 0, p.count + 1);
-    free(a.pred_first);
-    free(a.preds);
-    free(a.exit);
-    free(a.entry);
-    free(a.reached);
-    free(a.chains);
-    free(a.chain_before);
-    free(a.chain_after);
-    free(a.live);
+    if (ok && keep) {
+        // The states where blocks start and end aren't needed after.
+        free(a.exit);
+        free(a.entry);
+        a.exit = a.entry = nullptr;
+        t.exec_nesting = n;
+        return true;
+    }
+    release_analysis(a);
+    free(n);
     return true;
+}
+
+// --- EXEC nesting for other analyses -------------------------------------------------------------------
+
+void exec_nesting_release(ExecNesting* n) {
+    if (!n)
+        return;
+    release_analysis(n->a);
+    free(n);
+}
+
+bool exec_nesting_live(const ExecNesting* n, u32 block, u32 vgpr) {
+    return n->a.live[block][vgpr & 255] != DEAD;
+}
+
+bool exec_nesting_inside(const ExecNesting* n, u32 use, u32 def) {
+    const LaneAnalysis& a = n->a;
+    const ExecChain& at_def = a.chains[a.chain_before[def]];
+    const ExecChain& at_use = a.chains[a.chain_before[use]];
+    if (at_def.all)
+        return true;
+    u32 v = current(at_def);
+    return v != NO_VERSION && !at_use.all && chain_has(at_use, v);
 }
 
 bool lane_write_replaces(const Translator& t, const RdnaInst& in) {
