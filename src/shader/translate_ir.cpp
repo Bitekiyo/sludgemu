@@ -1311,14 +1311,16 @@ static void tree_intervals(const u32* parent, u32 root, u32 nn, u32* tin, u32* t
     }
     free(cat); free(kids); free(fill); free(stack);
 }
-static bool scope_inst_ok(const IrTranslator& x, const RdnaInst& in, bool terminator) {
+static bool scope_inst_ok(const IrTranslator& x, const RdnaInst& in, bool terminator, bool is_opener,
+                          bool is_closer) {
     // Whether an instruction may emit inside a branch-guarded divergence scope: nothing that
     // rewrites EXEC (the guard's condition would go stale), crosses lanes, opens its own
     // guard, or orders wave-shared memory.
-    if (inst_writes_exec(in) || is_cmpx(in) || in.has_dpp || in.has_sdwa)
+    if (terminator && (in.op == OP_S_CBRANCH_VCCZ || in.op == OP_S_CBRANCH_VCCNZ))
         return false;
-    if (terminator && (in.op == OP_S_CBRANCH_VCCZ || in.op == OP_S_CBRANCH_VCCNZ ||
-                        in.op == OP_S_CBRANCH_EXECZ || in.op == OP_S_CBRANCH_EXECNZ))
+    if (is_opener || is_closer)
+        return true; // EXEC transitions the walker branches on (nested scopes)
+    if (inst_writes_exec(in) || is_cmpx(in) || in.has_dpp || in.has_sdwa)
         return false;
     RdnaEncoding base = rdna_op_encoding(in.op);
     if (base == ENC_SOPP) {
@@ -1343,12 +1345,6 @@ static bool scope_inst_ok(const IrTranslator& x, const RdnaInst& in, bool termin
     default:
         break;
     }
-    for (u32 k = 0; k != in.num_src; k++) {
-        const RdnaOperand& s = in.src[k];
-        if (s.kind == OPND_SPECIAL &&
-            (s.reg == SRC_VCC_LO || s.reg == SRC_VCC_HI || s.reg == SRC_EXEC_LO || s.reg == SRC_EXEC_HI))
-            return false; // a mask read as bits cannot compute inside the branch
-    }
     (void)x;
     return true;
 }
@@ -1364,9 +1360,9 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     if (!x.in_scope || !reached)
         return;
     const u32 NONE = ~0u;
-    if (x.scope_restore_arr)
-        for (u32 b = 0; b != n; b++)
-            x.scope_restore_arr[b] = NONE;
+    if (x.scope_open_restore)
+        for (u32 i = 0; i != p.count; i++)
+            x.scope_open_restore[i] = NONE;
     u32* pred_at = (u32*)calloc(n + 1, sizeof(u32));
     u32* preds = (u32*)calloc(2 * n + 1, sizeof(u32));
     u32* idom = (u32*)malloc(sizeof(u32) * (n + 1));
@@ -1569,92 +1565,138 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     tree_intervals(ipdom, exit_node, n + 1, tin_p, tout_p);
     u32* saved_stack = (u32*)malloc(sizeof(u32) * (n + 1));
     u32* entry_stack = (u32*)malloc(sizeof(u32) * (n + 1));
-    if (saved_stack && entry_stack) {
+    u32* opener_stack = (u32*)malloc(sizeof(u32) * (n + 1));
+    s32* pending_save = (s32*)malloc(sizeof(s32) * 128);
+    u32* opener_at = (u32*)malloc(sizeof(u32) * (p.count + 1));
+    u32* closer_at = (u32*)malloc(sizeof(u32) * (p.count + 1));
+    if (saved_stack && entry_stack && opener_stack && pending_save && opener_at && closer_at) {
+        for (u32 r = 0; r != 128; r++)
+            pending_save[r] = -1;
+        for (u32 i = 0; i != p.count + 1; i++) {
+            opener_at[i] = NONE;
+            closer_at[i] = NONE;
+        }
         u32 sdepth = 0;
         for (u32 oi = 0; oi != reached; oi++) {
             u32 b = rpo[oi];
             const Block& blk = p.blocks[b];
             for (u32 i = blk.first; i != blk.end; i++) {
                 const RdnaInst& in = p.insts[i];
-                if (in.op == OP_S_AND_SAVEEXEC_B64 && in.dst[0].kind == OPND_SGPR) {
+                bool is_save_mov = in.op == OP_S_MOV_B64 && in.dst[0].kind == OPND_SGPR &&
+                                   in.src[0].kind == OPND_SPECIAL && in.src[0].reg == SRC_EXEC_LO;
+                bool is_restore = in.op == OP_S_MOV_B64 && in.dst[0].kind == OPND_SPECIAL &&
+                                  in.dst[0].reg == SRC_EXEC_LO && in.src[0].kind == OPND_SGPR;
+                bool is_andn2 = in.op == OP_S_ANDN2_B64 && in.dst[0].kind == OPND_SPECIAL &&
+                                in.dst[0].reg == SRC_EXEC_LO && in.src[0].kind == OPND_SPECIAL &&
+                                in.src[0].reg == SRC_EXEC_LO;
+                if (is_save_mov) {
+                    pending_save[in.dst[0].reg & 127] = (s32)i;
+                } else if (in.op == OP_S_AND_SAVEEXEC_B64 && in.dst[0].kind == OPND_SGPR) {
                     if (sdepth != n + 1) {
                         saved_stack[sdepth] = in.dst[0].reg;
                         entry_stack[sdepth] = b;
+                        opener_stack[sdepth] = i;
                         sdepth++;
                     }
-                } else if (in.op == OP_S_MOV_B64 && in.dst[0].kind == OPND_SPECIAL &&
-                           in.dst[0].reg == SRC_EXEC_LO && in.src[0].kind == OPND_SGPR) {
+                    pending_save[in.dst[0].reg & 127] = (s32)i;
+                } else if (is_cmpx(in) || is_andn2) {
+                    u32 best_reg = NONE, best_at = NONE;
+                    for (u32 r = 0; r != 128; r++) {
+                        if (pending_save[r] >= 0 && (best_at == NONE || (u32)pending_save[r] > best_at)) {
+                            best_at = (u32)pending_save[r];
+                            best_reg = r;
+                        }
+                    }
+                    if (best_reg != NONE && sdepth != n + 1) {
+                        saved_stack[sdepth] = best_reg;
+                        entry_stack[sdepth] = b;
+                        opener_stack[sdepth] = i;
+                        sdepth++;
+                    }
+                } else if (is_restore) {
                     u32 found = NONE;
                     for (u32 k = 0; k != sdepth; k++)
                         if (saved_stack[k] == in.src[0].reg)
                             found = k;
                     if (found == NONE) {
                         sdepth = 0;
-                        continue;
-                    }
-                    u32 e = entry_stack[found];
-                    for (u32 bb = 0; bb != n; bb++) {
-                        if (bb == e || bb == b || tin_d[bb] == NONE || tin_p[bb] == NONE)
-                            continue;
-                        if (tin_d[e] != NONE && tin_p[b] != NONE && !(tin_d[e] > tin_d[bb]) &&
-                            !(tout_d[bb] > tout_d[e]) && !(tin_p[b] > tin_p[bb]) &&
-                            !(tout_p[bb] > tout_p[b]))
-                            x.in_scope[bb] = 1;
-                    }
-                    {
-                        bool ok = x.t.lanes == 1 && x.scope_restore_arr && x.scope_restore_arr[e] == NONE;
-                        u32 body_count = 0;
-                        if (ok && x.loop_cap && (x.loop_cap[e] || x.loop_cap[b]))
-                            ok = false;
-                        if (ok) {
-                            const Block& eb = p.blocks[e];
-                            for (u32 k = 0; k != 2; k++) {
-                                s32 s = eb.next[k];
-                                if (s >= 0 && capped_back_edge(x, e, s))
-                                    ok = false;
-                                if (s >= 0 && s != (s32)b) {
-                                    u32 su = (u32)s;
-                                    bool in_body = tin_d[su] != NONE && tin_p[su] != NONE &&
-                                                   !(tin_d[e] > tin_d[su]) && !(tout_d[su] > tout_d[e]) &&
-                                                   !(tin_p[b] > tin_p[su]) && !(tout_p[su] > tout_p[b]);
-                                    if (!in_body)
-                                        ok = false;
-                                }
-                            }
-                        }
+                    } else {
+                        u32 e = entry_stack[found];
+                        u32 oi_at = opener_stack[found];
+                        opener_at[oi_at] = b;
+                        closer_at[i] = e;
                         for (u32 bb = 0; bb != n; bb++) {
                             if (bb == e || bb == b || tin_d[bb] == NONE || tin_p[bb] == NONE)
                                 continue;
-                            if (tin_d[e] == NONE || tin_p[b] == NONE || tin_d[e] > tin_d[bb] ||
-                                tout_d[bb] > tout_d[e] || tin_p[b] > tin_p[bb] || tout_p[bb] > tout_p[b])
-                                continue;
-                            body_count++;
-                            for (u32 k = pred_at[bb]; k != pred_at[bb + 1]; k++) {
-                                u32 q = preds[k];
-                                if (q == e || q == bb)
-                                    continue;
-                                if (tin_d[q] == NONE || tin_p[q] == NONE || tin_d[e] > tin_d[q] ||
-                                    tout_d[q] > tout_d[e] || tin_p[b] > tin_p[q] || tout_p[q] > tout_p[b])
+                            if (tin_d[e] != NONE && tin_p[b] != NONE && !(tin_d[e] > tin_d[bb]) &&
+                                !(tout_d[bb] > tout_d[e]) && !(tin_p[b] > tin_p[bb]) &&
+                                !(tout_p[bb] > tout_p[b]))
+                                x.in_scope[bb] = 1;
+                        }
+                        {
+                            bool ok = x.scope_open_restore && x.scope_open_restore[oi_at] == NONE;
+                            u32 body_count = 0;
+                            u32 body_writes = 0;
+                            if (ok && capped_back_edge(x, e, (s32)b))
+                                ok = false;
+                            if (ok) {
+                                const Block& eb = p.blocks[e];
+                                const RdnaInst& elast = p.insts[eb.end - 1];
+                                if (elast.op == OP_S_CBRANCH_VCCZ || elast.op == OP_S_CBRANCH_VCCNZ)
                                     ok = false;
                             }
-                            const Block& bb_blk = p.blocks[bb];
-                            for (u32 i = bb_blk.first; i != bb_blk.end; i++)
-                                if (!scope_inst_ok(x, p.insts[i], i + 1 == bb_blk.end))
+                            for (u32 bb = 0; bb != n; bb++) {
+                                if (bb == e || bb == b || tin_d[bb] == NONE || tin_p[bb] == NONE)
+                                    continue;
+                                if (tin_d[e] == NONE || tin_p[b] == NONE || tin_d[e] > tin_d[bb] ||
+                                    tout_d[bb] > tout_d[e] || tin_p[b] > tin_p[bb] || tout_p[bb] > tout_p[b])
+                                    continue;
+                                body_count++;
+                                for (u32 k = pred_at[bb]; k != pred_at[bb + 1]; k++) {
+                                    u32 q = preds[k];
+                                    if (q == e || q == bb)
+                                        continue;
+                                    if (tin_d[q] == NONE || tin_p[q] == NONE || tin_d[e] > tin_d[q] ||
+                                        tout_d[q] > tout_d[e] || tin_p[b] > tin_p[q] || tout_p[q] > tout_p[b])
+                                        ok = false;
+                                }
+                                const Block& bb_blk = p.blocks[bb];
+                                for (u32 i2 = bb_blk.first; i2 != bb_blk.end; i2++) {
+                                    if (opener_at[i2] != NONE && !x.scope_open_ok[i2])
+                                        ok = false;
+                                    else if (!scope_inst_ok(x, p.insts[i2], i2 + 1 == bb_blk.end,
+                                                            opener_at[i2] != NONE, closer_at[i2] != NONE))
+                                        ok = false;
+                                    else if (p.insts[i2].dst[0].kind == OPND_VGPR)
+                                        body_writes++;
+                                }
+                            }
+                            if (!body_count)
+                                ok = false;
+                            {
+                                static int min_writes = -1;
+                                if (min_writes == -1) {
+                                    const char* e = getenv("SLUDGE_SCOPE_MINWRITES");
+                                    min_writes = e ? atoi(e) : 8;
+                                }
+                                if (!(body_writes >= (u32)min_writes))
                                     ok = false;
+                            }
+                            if (x.scope_open_restore) {
+                                x.scope_open_restore[oi_at] = b;
+                                x.scope_open_ok[oi_at] = ok ? 1 : 0;
+                            }
                         }
-                        if (!body_count)
-                            ok = false;
-                        if (x.scope_restore_arr) {
-                            x.scope_restore_arr[e] = b;
-                            x.scope_ok_arr[e] = ok ? 1 : 0;
-                        }
+                        sdepth = found;
                     }
-                    sdepth = found;
                 }
+                if (!is_save_mov && in.op != OP_S_AND_SAVEEXEC_B64 && in.dst[0].kind == OPND_SGPR)
+                    pending_save[in.dst[0].reg & 127] = -1;
             }
         }
     }
-    free(saved_stack); free(entry_stack);
+    free(saved_stack); free(entry_stack); free(opener_stack);
+    free(pending_save); free(opener_at); free(closer_at);
     free(rev_post); free(rev_step); free(stack); free(rpo_rev); free(rev_pos);
     free(rpred_at); free(rpreds);
     x.idom_arr = idom;
@@ -1663,6 +1705,9 @@ static void compute_scope_info(IrTranslator& x, const u32* rpo, u32 reached) {
     free(tin_d); free(tout_d); free(tin_p); free(tout_p);
 }
 static void emit_jump(IrTranslator& x, u32 b);
+static bool join_conversions(IrTranslator& x, s32 next, bool emitting);
+static void emit_latch(IrTranslator& x, u32 b, s32 taken);
+static void edge_done(IrTranslator& x, s32 next);
 static bool capped_back_edge(const IrTranslator& x, u32 from, s32 to);
 static void enter_loops(IrTranslator& x, u32 b);
 static IrBlock arm_target(IrTranslator& x, u32 b, s32 next, IrBlock* edge, bool skip_cap);
@@ -1798,28 +1843,28 @@ static void emit_structured_seq(IrTranslator& x, u32 b, u32 stop, u32 header) {
         emit_block_body(x, b);
         if (x.t.failed)
             return;
-        bool jumped = false;
-        if (x.scope_ok_arr && x.scope_ok_arr[b] && x.struct_guard_depth != 64) {
-            u32 R = x.scope_restore_arr[b];
-            enter_loops(x, b);
-            IrVal cond = ti_exec_cond(x);
-            IrBlock eR;
-            IrBlock arm_r = arm_target(x, b, (s32)R, &eR, true);
-            IrBlock body_entry = ir_block(x.m);
-            ir_cbr(x.m, cond, body_entry, arm_r);
-            ir_seal(x.m, body_entry);
-            fill_edge(x, b, eR, (s32)R, true);
-            ir_set_block(x.m, body_entry);
-            emit_jump(x, b);
-            if (x.t.failed)
-                return;
-            x.struct_guard_stack[x.struct_guard_depth++] = R;
-            x.guard_join = x.block_ir[R];
-            x.in_exec_scope = true;
-            jumped = true;
-        }
         const Block& blk = p.blocks[b];
         s32 s0 = blk.next[0], s1 = blk.next[1];
+        bool jumped = false;
+        if (x.struct_guard_depth) {
+            const RdnaInst& last = p.insts[blk.end - 1];
+            if (last.op == OP_S_CBRANCH_EXECZ || last.op == OP_S_CBRANCH_EXECNZ) {
+                // Under the guard every lane reaching here has EXEC set: the wave-empty test
+                // folds to its taken (EXECNZ) or fallthrough (EXECZ) successor.
+                s32 chosen = last.op == OP_S_CBRANCH_EXECNZ ? s0 : s1;
+                if (chosen >= 0) {
+                    enter_loops(x, b);
+                    join_conversions(x, chosen, true);
+                    if (!x.break_at_cap && capped_back_edge(x, b, chosen))
+                        emit_latch(x, b, chosen);
+                    else
+                        ir_br(x.m, x.block_ir[chosen]);
+                    edge_done(x, chosen);
+                    jumped = true;
+                    s1 = s0 = chosen;
+                }
+            }
+        }
         if (!(s0 >= 0)) {
             if (!jumped)
                 emit_jump(x, b);
@@ -1868,6 +1913,7 @@ static void structured_emit_all(IrTranslator& x) {
     x.struct_guard_depth = 0;
     x.guard_join = IR_NO_BLOCK;
     x.in_exec_scope = false;
+    x.structuring = true;
     emit_structured_seq(x, 0, ~0u, 0);
     for (u32 i = 0; i != x.struct_exit_count && !x.t.failed; i++) {
         u32 b = x.struct_exits[i];
@@ -1880,8 +1926,27 @@ static void structured_emit_all(IrTranslator& x) {
     }
     if (x.t.failed)
         x.t.lane_check_failed = true;
+    x.structuring = false;
     free(x.struct_seen); free(x.struct_exits);
     x.struct_seen = nullptr; x.struct_exits = nullptr;
+}
+static void struct_guard_push(IrTranslator& x, u32 inst) {
+    // Branch on the just-narrowed EXEC into the scope body; the restore block is the join.
+    u32 R = x.scope_open_restore[inst];
+    u32 b = x.block;
+    enter_loops(x, b);
+    IrVal bits = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t)), lane_mask_part(x.t));
+    IrVal cond = x.nonzero(x.band(x.lshr(bits, x.lane), x.k(1)));
+    IrBlock eR;
+    IrBlock arm_r = arm_target(x, b, (s32)R, &eR, true);
+    IrBlock body_entry = ir_block(x.m);
+    ir_cbr(x.m, cond, body_entry, arm_r);
+    ir_seal(x.m, body_entry);
+    fill_edge(x, b, eR, (s32)R, true);
+    ir_set_block(x.m, body_entry);
+    x.struct_guard_stack[x.struct_guard_depth++] = R;
+    x.guard_join = x.block_ir[R];
+    x.in_exec_scope = true;
 }
 
 // A block's instructions (emit_block); t.tags ends as the state where it ends.
@@ -1896,8 +1961,18 @@ static void emit_block_body(IrTranslator& x, u32 b) {
     for (u32 i = blk.first; i < blk.end && !t.failed;) {
         // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
         // stores and gathers in runs under one branch on the type of value their view holds.
-        if (!ti_emit_view_region(x, i, blk.end, &i) && !ti_emit_element_region(x, i, blk.end, &i))
-            ti_emit_one(x, i++);
+        if (!ti_emit_view_region(x, i, blk.end, &i) && !ti_emit_element_region(x, i, blk.end, &i)) {
+            const RdnaInst& in = t.program.insts[i];
+            // An EXEC-empty branch terminator under a scope guard folds in the walk's
+            // terminator handling; emitting it here would test the wave mask inside the branch.
+            bool skip_term = x.structuring && x.struct_guard_depth && i + 1 == blk.end &&
+                             (in.op == OP_S_CBRANCH_EXECZ || in.op == OP_S_CBRANCH_EXECNZ);
+            if (!skip_term)
+                ti_emit_one(x, i);
+            if (x.structuring && x.scope_open_ok && x.scope_open_ok[i] && x.struct_guard_depth != 64)
+                struct_guard_push(x, i);
+            i++;
+        }
     }
     ti_flush_lazy_vgprs(x);
 }
@@ -2579,8 +2654,8 @@ static bool build(IrTranslator& x) {
     x.lds_written_at = (u8*)calloc(p.block_count + 1, 1);
     x.no_barrier = (u8*)calloc(p.block_count + 1, 1);
     x.in_scope = (u8*)calloc(p.block_count + 1, 1);
-    x.scope_restore_arr = (u32*)malloc(sizeof(u32) * (p.block_count + 1));
-    x.scope_ok_arr = (u8*)calloc(p.block_count + 1, 1);
+    x.scope_open_restore = (u32*)malloc(sizeof(u32) * (p.count + 1));
+    x.scope_open_ok = (u8*)calloc(p.count + 1, 1);
     if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !x.loop_cap || !x.loop_counter ||
         !x.rpo_index || !x.lds_written_at || !analyze_scc(x)) {
         free(rpo);
@@ -2780,8 +2855,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->lds_written_at);
     free(x->no_barrier);
     free(x->in_scope);
-    free(x->scope_restore_arr);
-    free(x->scope_ok_arr);
+    free(x->scope_open_restore);
+    free(x->scope_open_ok);
     free(x->idom_arr);
     free(x->ipdom_arr);
     free(x->scc_live_after);
