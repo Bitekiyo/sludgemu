@@ -116,7 +116,11 @@ static bool read_signature(const u8* isg, u32 size, ContainerInput* list, u8* li
         u32 name = read_u32(e + 4);
         if (name >= size || !memchr(isg + name, 0, size - name))
             return false;
-        if (read_u32(e + 12) != 0) // system values don't come from the input layout or parameter exports
+        // System values don't come from the input layout or parameter exports, except clip and cull
+        // distances (D3D_NAME_CLIP_DISTANCE, D3D_NAME_CULL_DISTANCE): the console exports those as parameters
+        // too, numbered by register with the others.
+        u32 system_value = read_u32(e + 12);
+        if (system_value != 0 && system_value != 2 && system_value != 3)
             continue;
         if (*list_count == CONTAINER_MAX_INPUTS || read_u32(e + 20) > 255)
             return false;
