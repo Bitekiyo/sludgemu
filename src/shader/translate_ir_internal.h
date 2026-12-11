@@ -97,6 +97,17 @@ struct TiLazyVgpr {
     bool in_list;
 };
 
+// A fed traversal region's state (see translate_ir_rt.cpp), per lane: whether the region was entered (the
+// desktop query traced), whether the lane's query still runs, whether its candidate's triangle node comes
+// next (phase 1) or a new candidate (0), whether the last fed node was a triangle and the committed distance
+// before it, the candidate's triangle node pointer and intersection results, the node and results fed this
+// time (has: any; instance: an instance node), and the values the walk's base and ray registers had where
+// the region was entered (instance nodes start from them) with the top-level structure's address >> 8.
+struct TiFeed {
+    IrVar entered, active, phase, was_triangle, t_before, triangle, results[4], fed_results[4], node, has,
+        instance, base[2], ray[9], tlas;
+};
+
 struct IrTranslator {
     // The analyses and the emission state shared with the HLSL emitter: tags before the instruction being
     // emitted (t.tags), the half (t.half), whether it is a per-lane instruction (t.in_lane_op), the lane
@@ -156,6 +167,9 @@ struct IrTranslator {
 
     // Lifted ray queries (translate_ir_rt.cpp): the desktop ray query object of each query and half.
     IrVal rt_query[RT_MAX_QUERIES][2];
+    // Regions fed candidates (RtQuery::feed, where the translation can: one lane per thread, not flat).
+    bool rt_feeds[RT_MAX_QUERIES];
+    TiFeed rt_feed[RT_MAX_QUERIES];
 
     // Values the prologue computes once (they dominate every block).
     IrVal lane;         // WaveGetLaneIndex (masked to 0..31 when mesh_subwave)
@@ -370,7 +384,19 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
 void ti_rt_redirect(IrTranslator& x);
 void ti_rt_prologue(IrTranslator& x);
 bool ti_rt_lifted_header(const IrTranslator& x, u32 block, u32* query);
-void ti_rt_emit(IrTranslator& x, u32 query);
+// Emits the query (or a fed region's feeder) in place of the header. Fed regions: returns the condition
+// (i1, uniform) under which the header goes to the fed block (its next[0]) rather than the exit (next[1]);
+// IR_NONE for the others, whose header only jumps to the exit.
+IrVal ti_rt_emit(IrTranslator& x, u32 query);
+// Fed regions: the desktop query ends their loop, which walks two nodes per candidate; ti_rt_cap_feeds
+// gives their headers the compute cap whatever the stage, after the block order is decided.
+// ti_rt_fed_block: whether a program block is a fed region's fed block, where ti_rt_feed_enter writes the
+// fed node in before the block's code. ti_rt_fed_intersection: emits a fed region's intersection (the fed
+// results); false for other instructions.
+void ti_rt_cap_feeds(IrTranslator& x);
+bool ti_rt_fed_block(const IrTranslator& x, u32 block, u32* query);
+void ti_rt_feed_enter(IrTranslator& x, u32 query);
+bool ti_rt_fed_intersection(IrTranslator& x, const RdnaInst& in);
 
 // `f` as a 16-bit float in the low bits, rounded on the bits toward zero (`rtz`) or to nearest even. The host's
 // own conversion (LegacyF32ToF16) may round as it likes, and drivers round toward zero; the console rounds 16-bit

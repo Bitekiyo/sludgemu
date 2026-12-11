@@ -1650,6 +1650,22 @@ static void emit_lifted_jump(IrTranslator& x, u32 b) {
     edge_done(x, next);
 }
 
+// A fed region's feeder (ti_rt_emit) goes on to the fed block (next[0]) where `cond` holds, else to the
+// region's exit (next[1]). Its loop is capped as compute programs' are, whatever the stage (ti_rt_cap_feeds).
+static void emit_feed_jump(IrTranslator& x, u32 b, IrVal cond) {
+    const Block& blk = x.t.program.blocks[b];
+    s32 fed = blk.next[0], out = blk.next[1];
+    enter_loops(x, b);
+    IrBlock edges[2];
+    IrBlock if_fed = arm_target(x, b, fed, &edges[0], true);
+    IrBlock if_out = arm_target(x, b, out, &edges[1], true);
+    ir_cbr(x.m, cond, if_fed, if_out);
+    fill_edge(x, b, edges[0], fed, true);
+    fill_edge(x, b, edges[1], out, true);
+    edge_done(x, fed);
+    edge_done(x, out);
+}
+
 // --- flat programs -----------------------------------------------------------------------------------
 //
 // The driver compiler's analyses of control flow keep dense sets per block, which grow with the square of
@@ -2344,6 +2360,7 @@ static bool build(IrTranslator& x) {
         translator_fail(t, "IR: control flow with %s", why);
         return false;
     }
+    ti_rt_cap_feeds(x);
     bool capped = false;
     for (u32 i = 0; i < reached; i++) {
         x.rpo_index[rpo[i]] = i;
@@ -2456,11 +2473,15 @@ static bool build(IrTranslator& x) {
             ir_set_block(m, x.block_ir[b]);
             u32 query;
             if (ti_rt_lifted_header(x, b, &query)) {
-                ti_rt_emit(x, query);
-                if (!t.failed)
+                IrVal fed = ti_rt_emit(x, query);
+                if (!t.failed && fed != IR_NONE)
+                    emit_feed_jump(x, b, fed);
+                else if (!t.failed)
                     emit_lifted_jump(x, b);
                 continue;
             }
+            if (ti_rt_fed_block(x, b, &query))
+                ti_rt_feed_enter(x, query);
             emit_block_body(x, b);
             if (!t.failed)
                 emit_jump(x, b);

@@ -2587,7 +2587,7 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
     a.form = image_form(in.op);
     const ImageForm& form = a.form;
     if (in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY)
-        return emit_empty_intersection(x, in);
+        return ti_rt_fed_intersection(x, in) || emit_empty_intersection(x, in);
     if (m.tfe || m.lwe) {
         translator_fail(t, "%s with residency feedback at 0x%x", rdna_op_name(in.op), in.offset);
         return false;
