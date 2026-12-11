@@ -733,14 +733,15 @@ static StoreNeed store_need(u64 key) {
 
 // Identical DXIL payloads under different program keys are common (the disk pack holds ~28%
 // duplicate bytes): share one owned allocation per distinct payload. The first program keeps
-// ownership (dxil_borrowed false, freed with it at shutdown); joiners point at the same bytes as
-// borrowed and free their own copy here, before the program is published READY below, so no reader
-// can race the free. Byte-compare on hash+size hit, so collisions cannot alias distinct payloads.
+// ownership (freed with it at shutdown); joiners point at the same bytes and free their own copy
+// here, before the program is published READY below, so no reader can race the free.
+// Byte-compare on hash+size hit, so collisions cannot alias distinct payloads.
 struct DxilIntern {
     u64 hash;
     u32 size;
     u32 refs; // programs referencing dxil (owner + joiners); freed at zero
-    const void* dxil;
+    const void* dxil; // payload pointer shown to consumers (may lie inside `owner`)
+    void* owner;      // allocation owning `dxil`; freed at refs==0
 };
 #define DXIL_INTERN_TOMBSTONE ((const void*)(uintptr_t)1)
 #define DXIL_INTERN_SIZE 32768
@@ -750,9 +751,9 @@ static u32 g_dxil_intern_count;
 static SRWLOCK g_dxil_intern_lock = SRWLOCK_INIT;
 
 // True when b.dxil now belongs to the intern table (inserted owner or joined duplicate); false
-// when it stays the caller's own heap buffer (or a pack-borrowed pointer, which is never interned).
+// when it stays the caller's own heap buffer.
 static bool intern_dxil(ShaderBinary& b) {
-    if (!b.dxil || b.dxil_borrowed || b.dxil_size < 16)
+    if (!b.dxil || b.dxil_size < 16)
         return false;
     u64 hash = 0xcbf29ce484222325ull;
     for (u32 i = 0; i < b.dxil_size; i++) {
@@ -767,7 +768,8 @@ static bool intern_dxil(ShaderBinary& b) {
         if (!e.dxil) {
             if (g_dxil_intern_count < DXIL_INTERN_MAX) {
                 u32 at = tombstone != DXIL_INTERN_SIZE ? tombstone : slot;
-                g_dxil_intern[at] = {hash, (u32)b.dxil_size, 1, b.dxil};
+                g_dxil_intern[at] = {hash, (u32)b.dxil_size, 1, b.dxil, b.dxil_owner};
+                b.dxil_owner = nullptr; // the intern table owns the allocation now
                 g_dxil_intern_count++;
                 ReleaseSRWLockExclusive(&g_dxil_intern_lock);
                 return true;
@@ -778,8 +780,9 @@ static bool intern_dxil(ShaderBinary& b) {
             if (tombstone == DXIL_INTERN_SIZE)
                 tombstone = slot;
         } else if (e.hash == hash && e.size == b.dxil_size && memcmp(e.dxil, b.dxil, b.dxil_size) == 0) {
-            free(b.dxil);
-            b.dxil = (void*)e.dxil; // intern-owned heap bytes; dxil_borrowed stays false (pack pointers only)
+            free(b.dxil_owner); // joiner's own allocation; the intern payload stays
+            b.dxil_owner = nullptr;
+            b.dxil = (void*)e.dxil; // intern-owned payload
             e.refs++;
             InterlockedIncrement(&g_stats.interned);
             InterlockedExchangeAdd(&g_stats.interned_bytes, (long)(b.dxil_size >> 10));
@@ -813,7 +816,8 @@ static bool intern_release(const void* ptr, usize size) {
         if (e.dxil != DXIL_INTERN_TOMBSTONE && e.dxil == ptr) {
             bool last = --e.refs == 0;
             if (last) {
-                free((void*)ptr);
+                free(e.owner); // the allocation owning the payload, never the payload pointer itself
+                e.owner = nullptr;
                 e.dxil = DXIL_INTERN_TOMBSTONE;
                 g_dxil_intern_count--;
             }
@@ -823,8 +827,7 @@ static bool intern_release(const void* ptr, usize size) {
         slot = (slot + 1) & (DXIL_INTERN_SIZE - 1);
     }
     ReleaseSRWLockExclusive(&g_dxil_intern_lock);
-    free((void*)ptr); // never interned (tiny, or table full): sole owner
-    return true;
+    return false; // not interned: the caller frees its own dxil_owner (payload ptr may be interior)
 }
 
 // Pipeline creations read the DXIL under the lock shared, so creations of one program's variants run
@@ -1531,14 +1534,12 @@ u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil) {
         if (p->dxil_interned) {
             if (intern_release(b.dxil, b.dxil_size))
                 freed = b.dxil_size;
-        } else if (!b.dxil_borrowed) {
-            free(b.dxil);
+        } else {
+            free(b.dxil_owner);
             freed = b.dxil_size;
         }
-        // Pack-borrowed (dxil_borrowed, never dxil_interned): the pointer lies in the mapped
-        // programs.pack, so it is only dropped here — freeing it would corrupt the heap.
         b.dxil = nullptr;
-        b.dxil_borrowed = false;
+        b.dxil_owner = nullptr;
         p->dxil_interned = false;
     }
     ReleaseSRWLockExclusive(&p->binary_lock);
@@ -1662,10 +1663,9 @@ u32 shader_programs_of_code_tag(u32 tag, u64* key) {
     return count;
 }
 
-void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* borrowed_dxil_bytes,
-                                  u64* code_bytes) {
+void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* code_bytes) {
     u32 n = 0;
-    u64 owned = 0, borrowed = 0, code = 0;
+    u64 owned = 0, code = 0;
     if (g_programs) {
         AcquireSRWLockShared(&g_program_lock);
         for (u32 i = 0; i < PROGRAM_TABLE_SIZE; i++) {
@@ -1674,12 +1674,8 @@ void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* borrow
                 continue;
             n++;
             if (p->state == PROGRAM_READY && TryAcquireSRWLockShared(&p->binary_lock)) {
-                if (p->binary.dxil) {
-                    if (p->binary.dxil_borrowed)
-                        borrowed += p->binary.dxil_size;
-                    else
-                        owned += p->binary.dxil_size;
-                }
+                if (p->binary.dxil)
+                    owned += p->binary.dxil_size;
                 ReleaseSRWLockShared(&p->binary_lock);
             }
             if (p->code)
@@ -1689,7 +1685,6 @@ void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* borrow
     }
     *count = n;
     *owned_dxil_bytes = owned;
-    *borrowed_dxil_bytes = borrowed;
     *code_bytes = code;
 }
 

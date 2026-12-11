@@ -30,6 +30,7 @@ bool shader_build_binary(const TranslatedShader& t, const void* dxil, usize size
     out->dxil = malloc(size);
     if (!out->dxil)
         return false;
+    out->dxil_owner = out->dxil;
     memcpy(out->dxil, dxil, size);
     out->dxil_size = size;
     out->vertex_element_mask = t.vertex_element_mask;

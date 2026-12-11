@@ -82,18 +82,21 @@ static struct {
     u32 failed_cap;           // power of two
     u32 failed_count;
     HANDLE pack_file;         // INVALID_HANDLE_VALUE when unavailable
-    HANDLE pack_map_handle;   // read-only section over initial [0, pack_mapped_size)
-    const u8* pack_map;       // mapped view for lock-free, zero-syscall loads
-    u64 pack_mapped_size;
+    HANDLE pack_read_file;    // overlapped read-only handle: concurrent indexed reads, no seek/lock
     u64 pack_write_pos;
     bool pack_writable;
     SRWLOCK pack_lock;
     PackSlot* pack_slots;
     u32 pack_cap;             // power of two
     u32 pack_count;
+    volatile long pack_reads_in_flight; // overlapped pack reads holding a snapshot of pack_read_file
+    HANDLE* io_events;                  // pooled manual-reset completion events (cache lifetime)
+    u32 io_event_count;
+    u32 io_event_capacity;
+    SRWLOCK io_event_lock;
 } g_cache = {false, 0, {}, {}, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT,
-             nullptr, 0, 0, INVALID_HANDLE_VALUE, nullptr, nullptr, 0, 0, false, SRWLOCK_INIT,
-             nullptr, 0, 0};
+             nullptr, 0, 0, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 0, false, SRWLOCK_INIT,
+             nullptr, 0, 0, 0, nullptr, 0, 0, SRWLOCK_INIT};
 
 static u64 hash_bytes(const void* data, usize size, u64 h) {
     const u8* p = (const u8*)data;
@@ -316,32 +319,76 @@ static void pack_open_locked(bool writable) {
         SetEndOfFile(f);
     }
     g_cache.pack_write_pos = pos;
-    if (pos > 0) {
-        HANDLE map = CreateFileMappingW(f, nullptr, PAGE_READONLY, (DWORD)(pos >> 32), (DWORD)pos, nullptr);
-        if (map) {
-            const void* view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, (SIZE_T)pos);
-            if (view) {
-                g_cache.pack_map_handle = map;
-                g_cache.pack_map = (const u8*)view;
-                g_cache.pack_mapped_size = pos;
-            } else {
-                CloseHandle(map);
-            }
+    g_cache.pack_read_file = CreateFileW(ppath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                         OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    // No mapping of the pack is kept: a whole-file view would stay live for the process's life and
+    // its touched pages could persist as resident file-backed pages (not pinned — Windows may trim
+    // them under pressure), while loads are one indexed pread each (the index above is built the
+    // same way). Programs loaded this way own a copy of their DXIL, shared across identical
+    // payloads by the interning in shader_programs.
+}
+
+// Manual-reset completion events pooled for the cache's lifetime (created on demand, all closed
+// in pack_close_locked after the in-flight drain, when none can be checked out). No handle is
+// retained per reader thread, so transient threads cannot leak events.
+static HANDLE pack_event_checkout() {
+    HANDLE ev = nullptr;
+    AcquireSRWLockExclusive(&g_cache.io_event_lock);
+    if (g_cache.io_event_count)
+        ev = g_cache.io_events[--g_cache.io_event_count];
+    ReleaseSRWLockExclusive(&g_cache.io_event_lock);
+    if (!ev)
+        ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    return ev;
+}
+
+static void pack_event_checkin(HANDLE ev) {
+    if (!ev)
+        return;
+    ResetEvent(ev);
+    AcquireSRWLockExclusive(&g_cache.io_event_lock);
+    if (g_cache.io_event_count == g_cache.io_event_capacity) {
+        u32 capacity = g_cache.io_event_capacity ? g_cache.io_event_capacity * 2 : 16;
+        HANDLE* grown = (HANDLE*)realloc(g_cache.io_events, capacity * sizeof(HANDLE));
+        if (!grown) {
+            ReleaseSRWLockExclusive(&g_cache.io_event_lock);
+            CloseHandle(ev);
+            return;
         }
+        g_cache.io_events = grown;
+        g_cache.io_event_capacity = capacity;
     }
+    g_cache.io_events[g_cache.io_event_count++] = ev;
+    ReleaseSRWLockExclusive(&g_cache.io_event_lock);
+}
+
+static void pack_read_done() {
+    if (InterlockedDecrement(&g_cache.pack_reads_in_flight) == 0)
+        WakeByAddressAll((PVOID)&g_cache.pack_reads_in_flight); // a close drain may be waiting
 }
 
 static void pack_close_locked() {
-    if (g_cache.pack_map)
-        UnmapViewOfFile(g_cache.pack_map);
-    if (g_cache.pack_map_handle)
-        CloseHandle(g_cache.pack_map_handle);
+    // The caller (shader_cache_close) holds pack_lock exclusively, so no new read snapshots can
+    // start; in-flight overlapped reads decrement without the lock. Drain (without spinning on
+    // slow I/O) before closing the handle so it stays live through every pending read (never a
+    // reused HANDLE value), and before closing pooled events (checked-out events are returned
+    // before the decrement).
+    LONG in_flight;
+    while ((in_flight = InterlockedCompareExchange(&g_cache.pack_reads_in_flight, 0, 0)) > 0)
+        WaitOnAddress(&g_cache.pack_reads_in_flight, &in_flight, sizeof(in_flight), INFINITE);
+    AcquireSRWLockExclusive(&g_cache.io_event_lock);
+    for (u32 i = 0; i < g_cache.io_event_count; i++)
+        CloseHandle(g_cache.io_events[i]);
+    free(g_cache.io_events);
+    g_cache.io_events = nullptr;
+    g_cache.io_event_count = g_cache.io_event_capacity = 0;
+    ReleaseSRWLockExclusive(&g_cache.io_event_lock);
+    if (g_cache.pack_read_file != INVALID_HANDLE_VALUE)
+        CloseHandle(g_cache.pack_read_file);
+    g_cache.pack_read_file = INVALID_HANDLE_VALUE;
     if (g_cache.pack_file != INVALID_HANDLE_VALUE)
         CloseHandle(g_cache.pack_file);
-    g_cache.pack_map = nullptr;
-    g_cache.pack_map_handle = nullptr;
     g_cache.pack_file = INVALID_HANDLE_VALUE;
-    g_cache.pack_mapped_size = 0;
     g_cache.pack_write_pos = 0;
     g_cache.pack_writable = false;
     free(g_cache.pack_slots);
@@ -496,18 +543,20 @@ static bool take(ReadCursor* c, void* data, usize size) {
 }
 
 void shader_binary_free(ShaderBinary* b) {
-    if (!b->dxil_borrowed)
-        free(b->dxil);
+    free(b->dxil_owner);
     b->dxil = nullptr;
+    b->dxil_owner = nullptr;
     b->dxil_size = 0;
-    b->dxil_borrowed = false;
 }
 
-// `file` stays readable while the cache is open (the mapped pack) if `borrow`: the DXIL then stays there.
-static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 code_size, bool borrow,
-                                 ShaderBinary* out) {
-    if (file_size <= sizeof(ProgramHeader))
+// Takes ownership of the read record buffer `file` in all outcomes: freed on any parse/checksum
+// failure, transferred to `out` (dxil_owner = file, dxil = the payload inside it) on success. No
+// second copy of the DXIL is made.
+static bool decode_program_owned(u8* file, usize file_size, u64 key, u32 code_size, ShaderBinary* out) {
+    if (file_size <= sizeof(ProgramHeader)) {
+        free(file);
         return false;
+    }
     ProgramHeader h;
     memcpy(&h, file, sizeof(h));
     usize payload = file_size - sizeof(h);
@@ -515,8 +564,10 @@ static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 c
                  h.generation == g_cache.generation && h.key == key && h.code_size == code_size &&
                  h.payload_size == payload && payload > PAYLOAD_FIXED_BYTES &&
                  h.checksum == hash_bytes(file + sizeof(h), payload, HASH_BASIS);
-    if (!valid)
+    if (!valid) {
+        free(file);
         return false;
+    }
     ShaderBinary b;
     memset(&b, 0, sizeof(b));
     ReadCursor c = {file + sizeof(h), file + sizeof(h) + payload};
@@ -526,19 +577,14 @@ static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 c
             take(&c, &writes_depth, 4) && take(&c, &b.sampler_count, 4) &&
             b.sampler_count <= SHADER_MAX_INLINE_SAMPLERS && take(&c, &b.vs_param_mask, 4) &&
             take(&c, &empty_structure, 4) && take(&c, b.element_format, sizeof(b.element_format)) &&
-            take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers));
-    if (valid && borrow) {
-        valid = (usize)(c.end - c.at) >= dxil_size;
-        b.dxil = (void*)c.at;
-        b.dxil_borrowed = true;
-    } else if (valid) {
-        b.dxil = malloc(dxil_size);
-        valid = b.dxil != nullptr && take(&c, b.dxil, dxil_size);
-    }
+            take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers)) &&
+            (usize)(c.end - c.at) == dxil_size;
     if (!valid) {
-        shader_binary_free(&b);
+        free(file);
         return false;
     }
+    b.dxil = (void*)c.at;
+    b.dxil_owner = file;
     b.dxil_size = dxil_size;
     b.ps_writes_depth = writes_depth != 0;
     b.empty_acceleration_structure = empty_structure != 0;
@@ -643,29 +689,70 @@ bool shader_cache_has(u64 key, u32 code_size) {
 bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     if (!g_cache.open)
         return false;
-    // Fast path: indexed lookup in programs.pack (lock-free, zero-syscall mapped read for pre-existing entries).
+    // Indexed lookup in programs.pack, read at its offset.
     u64 offset = 0;
     u32 payload_size = 0;
-    const u8* mapped = nullptr;
-    u64 mapped_size = 0;
+    HANDLE read_file = INVALID_HANDLE_VALUE;
+    bool counted = false;
     AcquireSRWLockShared(&g_cache.pack_lock);
     bool found = pack_index_get_locked(key, code_size, &offset, &payload_size);
     if (found) {
-        mapped = g_cache.pack_map;
-        mapped_size = g_cache.pack_mapped_size;
+        read_file = g_cache.pack_read_file; // snapshot; pack_close_locked drains in-flight reads first
+        if (read_file != INVALID_HANDLE_VALUE) {
+            InterlockedIncrement(&g_cache.pack_reads_in_flight); // under the lock: close cannot miss it
+            counted = true;
+        }
     }
     ReleaseSRWLockShared(&g_cache.pack_lock);
     if (found) {
         usize total = sizeof(ProgramHeader) + (usize)payload_size;
-        if (mapped && offset + total <= mapped_size) {
-            if (decode_program_bytes(mapped + offset, total, key, code_size, true, out))
-                return true;
-        } else {
-            u8* buf = (u8*)malloc(total);
-            if (buf) {
-                bool got = false;
+        u8* buf = (u8*)malloc(total);
+        if (buf) {
+            bool got = false;
+            HANDLE event = nullptr;
+            if (read_file != INVALID_HANDLE_VALUE)
+                event = pack_event_checkout(); // manual-reset, pooled for the cache's lifetime
+            if (event) {
+                // Concurrent indexed reads at explicit offsets: no seek, no lock. Appends only
+                // extend the file past indexed records, so an indexed offset never moves. Each
+                // chunk's OVERLAPPED lives until its own completion (event + GetOverlappedResult);
+                // the buffer is not touched or freed before that.
+                usize done = 0;
+                got = true;
+                while (done < total && got) {
+                    OVERLAPPED ov = {};
+                    ov.hEvent = event;
+                    ov.Offset = (DWORD)(offset + done);
+                    ov.OffsetHigh = (DWORD)((offset + done) >> 32);
+                    DWORD read = 0;
+                    BOOL completed = ReadFile(read_file, buf + done, (DWORD)(total - done), &read, &ov);
+                    if (!completed && GetLastError() == ERROR_IO_PENDING)
+                        completed = GetOverlappedResult(read_file, &ov, &read, TRUE);
+                    if (completed) {
+                        done += read;
+                        got = read > 0;
+                    } else {
+                        got = false;
+                    }
+                }
+                pack_event_checkin(event); // before the in-flight decrement below
+            } else {
+                // No event (checkout failed) or no read handle: drop the in-flight registration
+                // BEFORE taking the exclusive lock — pack_close_locked holds it while draining
+                // the count, so waiting on it here would deadlock against a concurrent close.
+                // The fallback re-looks-up the indexed offset under the exclusive lock, so a
+                // close/reopen in between cannot redirect the read (decode's checksum then
+                // validates generation/key as usual); concurrent reopen is not otherwise promised.
+                if (counted) {
+                    pack_read_done();
+                    counted = false;
+                }
                 AcquireSRWLockExclusive(&g_cache.pack_lock);
-                if (g_cache.pack_file != INVALID_HANDLE_VALUE) {
+                u64 again_offset = 0;
+                u32 again_payload = 0;
+                if (g_cache.pack_file != INVALID_HANDLE_VALUE &&
+                    pack_index_get_locked(key, code_size, &again_offset, &again_payload) &&
+                    again_offset == offset && again_payload == payload_size) {
                     LARGE_INTEGER at;
                     at.QuadPart = (LONGLONG)offset;
                     DWORD read = 0;
@@ -674,11 +761,16 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
                           read == (DWORD)total;
                 }
                 ReleaseSRWLockExclusive(&g_cache.pack_lock);
-                bool ok = got && decode_program_bytes(buf, total, key, code_size, false, out);
-                free(buf);
-                if (ok)
-                    return true;
             }
+            if (counted)
+                pack_read_done();
+            // decode takes ownership of buf on both success (transfer) and failure (free).
+            if (got && decode_program_owned(buf, total, key, code_size, out))
+                return true;
+            if (!got)
+                free(buf);
+        } else if (counted) {
+            pack_read_done();
         }
         // Pack record was damaged; fall through in case a valid legacy .prog exists.
     }
@@ -701,11 +793,10 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
         free(file);
         return false;
     }
-    bool ok = decode_program_bytes(file, (usize)size.QuadPart, key, code_size, false, out);
+    bool ok = decode_program_owned(file, (usize)size.QuadPart, key, code_size, out); // takes ownership
     if (ok)
-        pack_append_bytes(key, code_size, (u32)((usize)size.QuadPart - sizeof(ProgramHeader)), file,
-                          (usize)size.QuadPart);
-    free(file);
+        pack_append_bytes(key, code_size, (u32)((usize)size.QuadPart - sizeof(ProgramHeader)),
+                          (const u8*)out->dxil_owner, (usize)size.QuadPart);
     return ok;
 }
 

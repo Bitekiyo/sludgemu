@@ -12,6 +12,7 @@ static void make_binary(ShaderBinary* b, u32 seed) {
     memset(b, 0, sizeof(*b));
     b->dxil_size = 1000 + seed;
     b->dxil = malloc(b->dxil_size);
+    b->dxil_owner = b->dxil;
     for (usize i = 0; i < b->dxil_size; i++)
         ((u8*)b->dxil)[i] = (u8)(i * 7 + seed);
     b->vertex_element_mask = 0x5 + seed;
@@ -151,7 +152,7 @@ void test_shader_cache() {
     CHECK(load_matches(0xA, 64, b));
     CHECK(shader_cache_store(0xA, 64, a));
 
-    // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append-after-map recovery.
+    // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append recovery.
     wchar_t gen1_folder[MAX_PATH];
     wcscpy(gen1_folder, shader_cache_folder());
     shader_cache_close();
@@ -159,15 +160,14 @@ void test_shader_cache() {
     CHECK(damage_pack(gen1_folder, 0, -1));
     CHECK(shader_cache_open(root, gen1));
     CHECK(!load_matches(0xA, 64, a));
-    CHECK(load_matches(0xB, 96, b)); // earlier record via mapped view still valid
+    CHECK(load_matches(0xB, 96, b)); // earlier record still valid
     {
-        // Loads from the mapped view borrow its DXIL instead of copying it.
+        // Loads read the record at its offset and own a copy of its DXIL (no whole-pack mapping).
         ShaderBinary got;
         CHECK(shader_cache_load(0xB, 96, &got));
-        CHECK(got.dxil_borrowed);
         shader_binary_free(&got);
     }
-    // Storing again appends past the mapped view and restores 0xA immediately.
+    // Storing again appends and restores 0xA immediately.
     CHECK(shader_cache_store(0xA, 64, a));
     CHECK(load_matches(0xA, 64, a));
     shader_cache_close();
@@ -177,7 +177,7 @@ void test_shader_cache() {
     CHECK(load_matches(0xB, 96, b));
     CHECK(shader_cache_store(0xA, 64, a));
     CHECK(load_matches(0xA, 64, a));
-    // Reopen read-only (as warm_pool helpers do) and verify mapped loads work + legacy .prog fallback.
+    // Reopen read-only (as warm_pool helpers do) and verify loads work + legacy .prog fallback.
     shader_cache_close();
     CHECK(shader_cache_open(root, gen1, false));
     CHECK(load_matches(0xA, 64, a));
@@ -263,3 +263,92 @@ void test_shader_cache() {
     shader_binary_free(&b);
     remove_tree(root);
 }
+
+// Loaded DXIL ownership: a loaded binary owns its record allocation, so its bytes survive cache
+// close (no mapping is kept), and concurrent loads of distinct records each verify and free
+// cleanly through the overlapped read path.
+struct OwnWork {
+    u32 tid;
+    volatile long ok;
+};
+
+static u8 own_byte(u32 record, usize j) {
+    return (u8)(record * 13 + j * 3 + 1);
+}
+
+static DWORD WINAPI own_worker(void* param) {
+    OwnWork* w = (OwnWork*)param;
+    long ok = 0;
+    u8 expected[4096];
+    for (u32 i = w->tid; i < 64; i += 8) {
+        usize size = 512 + i * 37;
+        for (usize j = 0; j < size; j++)
+            expected[j] = own_byte(i, j);
+        ShaderBinary got;
+        if (shader_cache_load(0xD000ull + i, 64 + (i % 32), &got)) {
+            ok += got.dxil_size == size && got.dxil && memcmp(got.dxil, expected, size) == 0;
+            shader_binary_free(&got);
+        }
+    }
+    w->ok = ok;
+    return 0;
+}
+
+void test_shader_cache_ownership() {
+    wchar_t temp[MAX_PATH], root[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(root, MAX_PATH, L"%ssludgemu_own_test_%lu", temp, GetCurrentProcessId());
+    remove_tree(root);
+    const u64 gen = 0x0BAD5EED0BAD5EEDull;
+    CHECK(shader_cache_open(root, gen));
+    for (u32 i = 0; i < 64; i++) {
+        ShaderBinary b;
+        memset(&b, 0, sizeof(b));
+        b.dxil_size = 512 + i * 37;
+        b.dxil = malloc(b.dxil_size);
+        CHECK(b.dxil != nullptr);
+        if (!b.dxil)
+            break;
+        b.dxil_owner = b.dxil;
+        for (usize j = 0; j < b.dxil_size; j++)
+            ((u8*)b.dxil)[j] = own_byte(i, j);
+        CHECK(shader_cache_store(0xD000ull + i, 64 + (i % 32), b));
+        shader_binary_free(&b);
+    }
+    shader_cache_close();
+    CHECK(shader_cache_open(root, gen));
+    {
+        ShaderBinary got = {};
+        bool loaded = shader_cache_load(0xD007ull, 64 + 7, &got);
+        CHECK(loaded);
+        shader_cache_close(); // ownership must survive the cache (and any read handle) closing
+        if (loaded) {
+            bool same_bytes = got.dxil_size == 512 + 7 * 37 && got.dxil != nullptr;
+            for (usize j = 0; same_bytes && j < got.dxil_size; j++)
+                same_bytes = ((const u8*)got.dxil)[j] == own_byte(7, j);
+            CHECK(same_bytes);
+            shader_binary_free(&got);
+        }
+    }
+    CHECK(shader_cache_open(root, gen, false)); // read-only, as warm-pool helpers open it
+    {
+        OwnWork works[8] = {};
+        HANDLE handles[8] = {};
+        for (u32 t = 0; t < 8; t++) {
+            works[t].tid = t;
+            handles[t] = CreateThread(nullptr, 0, own_worker, &works[t], 0, nullptr);
+            CHECK(handles[t] != nullptr);
+        }
+        long ok = 0;
+        for (u32 t = 0; t < 8; t++) {
+            WaitForSingleObject(handles[t], INFINITE);
+            CloseHandle(handles[t]);
+            ok += works[t].ok;
+        }
+        CHECK(ok == 64);
+    }
+    shader_cache_close();
+    remove_tree(root);
+}
+
+
