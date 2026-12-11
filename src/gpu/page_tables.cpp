@@ -1089,11 +1089,25 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
             break;
         }
     }
+    // The reach is a guess and root views have no bounds: writes take whole pages from the view on, as
+    // they did before writes were tracked by 4 KiB sub-page, so none past the guess within its last page
+    // goes untracked.
+    if (access == GPU_WRITE) {
+        u64 page_end = ALIGN_UP(end, MEM_PAGE_SIZE);
+        end = page_end < range_end ? page_end : range_end;
+        end = end < segment_end ? end : segment_end;
+    }
     GpuAddress wide;
     if (end > address + 1 &&
         (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE || access == GPU_WRITE) &&
-        gpu_translate(address, end - address, access, &wide))
+        gpu_translate(address, end - address, access, &wide)) {
         *out = wide;
+    } else if (access == GPU_WRITE) {
+        // At least the rest of the view's first page.
+        u64 first_end = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+        if (gpu_translate(address, first_end - address, access, &wide))
+            *out = wide;
+    }
     return true;
 }
 

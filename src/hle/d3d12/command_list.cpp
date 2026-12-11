@@ -235,7 +235,9 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
     u64 base_key = 0;
     u64 need_flags = 0;
     u64 seen = 0;
-    if (reach > 1) {
+    // Writes skip the cache: GPU-written pages are tracked by 4 KiB sub-page, and a view at another offset
+    // in a cached page writes sub-pages the cached one didn't mark.
+    if (reach > 1 && access != GPU_WRITE) {
         u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
         base_key = ((address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 2)) | (epoch << 2);
         need_flags = (reach > ROOT_CBV_REACH ? 2ull : 0ull) | (access == GPU_WRITE ? 1ull : 0ull);
