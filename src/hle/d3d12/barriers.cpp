@@ -800,6 +800,24 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                     needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);
                 if (snapshot)
                     console_barrier_before_injected_read(&b);
+                // Barriers syncing nothing after or before promise the texture isn't accessed after or before them
+                // within the submission, yet titles release a texture that way (to the undefined layout, ending
+                // its use of aliased memory, or to the common one) and take it up again by a barrier syncing
+                // nothing before in a later list of the same submission. Console barriers wait for the work
+                // before them where they stand; on desktop, a release syncing all later work does that, and keeps
+                // the next use of the memory after this one; the barrier taking the texture up then needs to sync
+                // only the work it hands the texture to. Desktop allows no access with a sync only beside the
+                // undefined layout; beside others, every access the layout allows.
+                if (b.SyncAfter == D3D12_BARRIER_SYNC_NONE) {
+                    b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+                    if (b.LayoutAfter != D3D12_BARRIER_LAYOUT_UNDEFINED)
+                        b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+                }
+                if (b.SyncBefore == D3D12_BARRIER_SYNC_NONE) {
+                    b.SyncBefore = b.SyncAfter;
+                    if (b.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED)
+                        b.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+                }
                 eb.tn += twin_barriers((ConsoleResource*)r, title_before, title_after, b, eb.textures + eb.tn,
                                        &copy);
                 if (copy.copy != DEPTH_TWIN_COPY_NONE) {
