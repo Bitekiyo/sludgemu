@@ -421,7 +421,7 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
             }
         }
         if (!ok) {
-            LOG_E("d3d12",
+            LOG_E_ONCE("d3d12",
                   "INVALID write_buffer_view: kind=%d raw=%d fmt=%u first=%llu count=%u res=%p dim=%d "
                   "width=%llu flags=0x%x; falling back to null",
                   (int)kind, (int)v.raw, (u32)format, (unsigned long long)first, count, (void*)res,
@@ -880,6 +880,9 @@ void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddre
             (u64)v.element_count <= total_dwords - v.first_element)
             v.buffer = translated.buffer;
     }
+    if (address && !v.buffer)
+        LOG_E_ONCE("d3d12", "constant buffer view of 0x%llx (%llu bytes) reaches past its memory: null view",
+                   address, size);
     write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, true);
 }
 

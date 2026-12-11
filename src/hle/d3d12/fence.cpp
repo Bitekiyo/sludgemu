@@ -144,7 +144,7 @@ ID3D12Fence* console_sync_fence(u64 address) {
          i = (i + 1) & (COUNTER_CAPACITY - 1), n++) {
         u64 a = (u64) * (const volatile LONG64*)&g_counters[i].address;
         if (a == address)
-            return g_counters[i].fence;
+            return *(ID3D12Fence* const volatile*)&g_counters[i].fence; // read after the address
         if (a == 0)
             break;
     }

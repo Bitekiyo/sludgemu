@@ -1913,11 +1913,11 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
                             ? *(const volatile u64*)&heap->shown[desktop_index]
                             : 0;
         if (!r) {
-            LOG_E("d3d12",
+            LOG_E_ONCE("d3d12",
                   "stale shader-visible slot %u (console %u): seen live record 0x%llx died (shown=0x%llx)",
                   desktop_index, slot, (unsigned long long)id, (unsigned long long)cur_shown);
         } else if (cur_shown != id) {
-            LOG_E("d3d12",
+            LOG_E_ONCE("d3d12",
                   "shader-visible slot %u (console %u): seen record 0x%llx differs from shown 0x%llx; "
                   "re-mirroring",
                   desktop_index, slot, (unsigned long long)id, (unsigned long long)cur_shown);

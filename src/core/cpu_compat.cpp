@@ -41,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/thread_slot.h"
 #include "common/log.h"
 #include "loader/loader.h"
 
@@ -405,7 +406,7 @@ void cpu_compat_init() {
 
 static ULONG g_pcore_ids[MAX_PCORE_SETS];
 static u32 g_pcore_count = 0;
-static DWORD g_pcore_tls = TLS_OUT_OF_INDEXES;
+static ThreadSlot g_pcore_steered; // set once a thread was considered
 static volatile long g_pcore_budget = 0;
 
 void cpu_hybrid_init() {
@@ -452,10 +453,7 @@ void cpu_hybrid_init() {
     free(buf);
     if (count < 4)
         return;
-    DWORD tls = TlsAlloc();
-    if (tls == TLS_OUT_OF_INDEXES)
-        return;
-    g_pcore_tls = tls;
+    g_pcore_steered.init();
     g_pcore_budget = (long)(count > 2 ? count - 2 : count);
     g_pcore_count = count;
     LOG_I("cpu",
@@ -464,9 +462,9 @@ void cpu_hybrid_init() {
 }
 
 void cpu_steer_render_thread() {
-    if (!g_pcore_count || g_pcore_tls == TLS_OUT_OF_INDEXES || TlsGetValue(g_pcore_tls))
+    if (!g_pcore_count || g_pcore_steered.get())
         return;
-    TlsSetValue(g_pcore_tls, (void*)1);
+    g_pcore_steered.set(1);
     long rem = InterlockedDecrement(&g_pcore_budget);
     if (rem < 0)
         return;

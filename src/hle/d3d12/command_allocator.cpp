@@ -302,7 +302,10 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
             self->scratch_used = 0;
             continue;
         }
-        bool large = size > SCRATCH_BYTES || self->scratch_count > 0;
+        // Only requests past a chunk get power-of-two buckets: an allocator that merely fills its first
+        // chunk with small requests takes another small chunk (from the pool if one is idle), not 4 MiB.
+        bool large = size > SCRATCH_BYTES;
+        bool pooled = large || self->scratch_count > 0;
         u32 chunk_size = SCRATCH_BYTES;
         if (large) {
             u64 aligned = ALIGN_UP(size, SCRATCH_BYTES);
@@ -317,7 +320,7 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
             return false;
         self->scratch = grown;
         u32 actual_size = chunk_size;
-        ID3D12Resource* b = large ? scratch_pool_take(chunk_size, &actual_size) : nullptr;
+        ID3D12Resource* b = pooled ? scratch_pool_take(chunk_size, &actual_size) : nullptr;
         if (!b) {
             b = scratch_buffer(chunk_size);
             if (!b)
