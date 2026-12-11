@@ -16,8 +16,9 @@ D3D12_BARRIER_LAYOUT console_layout_from_state(u32 state);
 D3D12_BARRIER_LAYOUT console_desktop_layout(u32 layout);
 
 // The layout a console texture is in on desktop when the title names `layout` (a desktop value).
-// Textures that lose UAV access on desktop (console_texture_loses_uav) take the common layouts in
-// place of the UAV ones.
+// The shader read layouts are all one read layout (titles name them interchangeably; depth textures take
+// the direct queue's, the only one with depth reads), and textures that lose UAV access on desktop
+// (console_texture_loses_uav) take the common layouts in place of the UAV ones.
 D3D12_BARRIER_LAYOUT console_texture_layout(const ConsoleResource* r, D3D12_BARRIER_LAYOUT layout);
 
 // ResourceBarrier: legacy transition, aliasing and UAV barriers, into the list's desktop list. Barriers on

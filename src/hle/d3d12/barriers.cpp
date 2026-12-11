@@ -57,9 +57,34 @@ D3D12_BARRIER_LAYOUT console_desktop_layout(u32 layout) {
     return (D3D12_BARRIER_LAYOUT)layout;
 }
 
+// Titles name the shader read layouts interchangeably: one list leaves a texture in the direct queue's generic
+// read layout and the next names it as coming from the shader resource layout, within one submission. Console
+// barriers take that; desktop ones must name the layout a texture is in. So all of them are one desktop layout
+// allowing every access they do (shader reads, copies from, and depth reads of depth textures): the generic read
+// layout, or for depth textures the direct queue's one, the only read layout with depth reads (which only
+// direct queues do).
+static bool shader_read_layout(D3D12_BARRIER_LAYOUT layout) {
+    switch (layout) {
+    case D3D12_BARRIER_LAYOUT_GENERIC_READ:
+    case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 D3D12_BARRIER_LAYOUT console_texture_layout(const ConsoleResource* r, D3D12_BARRIER_LAYOUT layout) {
     if (texture_sync_tracks(r->desc))
         return D3D12_BARRIER_LAYOUT_COMMON; // contents come from title memory (texture_sync.h)
+    if (shader_read_layout(layout)) {
+        bool depth = r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        return depth ? D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ : D3D12_BARRIER_LAYOUT_GENERIC_READ;
+    }
     if (!console_texture_loses_uav(r->desc))
         return layout;
     switch (layout) {
@@ -528,6 +553,17 @@ static void flush(BarrierBatch* b) {
     b->global = false;
 }
 
+// A depth texture's shader read layouts are the direct queue's (console_texture_layout), which other lists
+// can't name.
+static void check_depth_read_queue(const ConsoleCommandList* self, D3D12_BARRIER_LAYOUT before,
+                                   D3D12_BARRIER_LAYOUT after) {
+    if (self->type != D3D12_COMMAND_LIST_TYPE_DIRECT && (before == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ ||
+                                                         after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ))
+        LOG_W_ONCE("d3d12", "a barrier on a list of type %d names a shader read layout of a depth texture, which "
+                            "desktop keeps in the direct queue's read layout: the list is invalid",
+                   (int)self->type);
+}
+
 static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
     ConsoleResource* r = (ConsoleResource*)t.pResource;
     u64 offset;
@@ -569,6 +605,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     o.SyncAfter = D3D12_BARRIER_SYNC_ALL;
     o.LayoutBefore = console_texture_layout(r, console_layout_from_state(t.StateBefore));
     o.LayoutAfter = console_texture_layout(r, console_layout_from_state(t.StateAfter));
+    check_depth_read_queue(b->self, o.LayoutBefore, o.LayoutAfter);
     o.AccessBefore = texture_access(r, narrowed_access(t.StateBefore, k_texture_access));
     o.AccessAfter = texture_access(r, narrowed_access(t.StateAfter, k_texture_access));
     o.pResource = desktop;
@@ -745,6 +782,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 }
                 b.LayoutBefore = console_texture_layout(r, console_desktop_layout(b.LayoutBefore));
                 b.LayoutAfter = console_texture_layout(r, console_desktop_layout(b.LayoutAfter));
+                check_depth_read_queue(self, b.LayoutBefore, b.LayoutAfter);
                 b.AccessBefore = texture_access(r, b.AccessBefore);
                 b.AccessAfter = texture_access(r, b.AccessAfter);
                 b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
