@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/address_directory.h"
 #include "gpu/rt_structures.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -294,8 +295,9 @@ struct ConsoleBatchedBuildDesc {
 };
 static_assert(sizeof(ConsoleBatchedBuildDesc) == 80, "console batched build description layout");
 
-// The desktop structures a recording builds or copies into become traceable when it is submitted.
-static void note_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes, bool top) {
+// A desktop structure the recording builds, copies into or drops (see ConsoleCommandList::BuiltStructure).
+static void note_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes, bool top,
+                           u32 old_view) {
     if (list->built_structure_count == list->built_structure_capacity) {
         u32 capacity = list->built_structure_capacity ? list->built_structure_capacity * 2 : 16;
         void* grown = realloc(list->built_structures, capacity * sizeof(*list->built_structures));
@@ -306,7 +308,20 @@ static void note_structure(ConsoleCommandList* list, u64 address, u64 location, 
         list->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
         list->built_structure_capacity = capacity;
     }
-    list->built_structures[list->built_structure_count++] = {address, location, nodes, top};
+    list->built_structures[list->built_structure_count++] = {address, location, nodes, old_view, top};
+}
+
+// Top-level structures a target dropped from the directory's table (rt_structure_target).
+static void note_dropped(ConsoleCommandList* list, const RtDroppedTops& dropped) {
+    for (u32 i = 0; i < dropped.count; i++)
+        note_structure(list, dropped.address[i], 0, 0, true, dropped.view[i]);
+}
+
+// Top-level structure `address` traces the desktop structure at `location` from this point of the list on
+// (after the work recorded before is done).
+static void name_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes) {
+    u32 old_view = gpu_directory_record_structure(list->desktop, address, location);
+    note_structure(list, address, location, nodes, true, old_view);
 }
 
 static void global_barrier(ConsoleCommandList* list, D3D12_BARRIER_SYNC sync_before,
@@ -510,8 +525,12 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     }
     u64 location;
     RtNodes leaves;
-    if (!rt_structure_target(b.DestAccelerationStructureData, told.ResultDataMaxSizeInBytes,
-                             info.ResultDataMaxSizeInBytes, top, top ? 0 : nodes_bytes, &location, &leaves)) {
+    RtDroppedTops dropped;
+    bool targeted = rt_structure_target(list->desktop, b.DestAccelerationStructureData,
+                                        told.ResultDataMaxSizeInBytes, info.ResultDataMaxSizeInBytes, top,
+                                        top ? 0 : nodes_bytes, &location, &leaves, &dropped);
+    note_dropped(list, dropped);
+    if (!targeted) {
         free(out->geometries);
         return false;
     }
@@ -642,11 +661,16 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
         if (builds[i].top != (n >= ready))
             continue;
         list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, 0, nullptr);
-        note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
-                       builds[i].nodes_title, builds[i].top);
+        if (!builds[i].top)
+            note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
+                           builds[i].nodes_title, false, 0);
         free(builds[i].geometries);
     }
     barrier_after(list);
+    for (u32 i = 0; i < ready; i++)
+        if (builds[i].top)
+            name_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
+                           builds[i].nodes_title);
     free(builds);
 }
 
@@ -685,7 +709,11 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
         return;
     }
     // The title gave the copy as much memory as the source (the postbuild sizes reported say so).
-    if (!rt_structure_target(dest, title_bytes, capacity, top, source_nodes.bytes, &location, &nodes))
+    RtDroppedTops dropped;
+    bool targeted = rt_structure_target(list->desktop, dest, title_bytes, capacity, top, source_nodes.bytes,
+                                        &location, &nodes, &dropped);
+    note_dropped(list, dropped);
+    if (!targeted)
         return;
     list_end_indirect_batch(list);
     barrier_before(list);
@@ -704,7 +732,10 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes))
         list_restore_state(list);
     barrier_after(list);
-    note_structure(list, dest, location, nodes.title, top);
+    if (top)
+        name_structure(list, dest, location, nodes.title);
+    else
+        note_structure(list, dest, location, nodes.title, false, 0);
 }
 
 // Rehydration builds structures the title serialized offline; their descriptions carry the inputs, so they

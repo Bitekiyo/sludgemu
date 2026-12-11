@@ -407,13 +407,16 @@ struct ConsoleCommandList {
     }* tables;
     u32 table_count;
     u32 table_capacity;
-    // Acceleration structures the recording builds or copies into (bvh_builder.cpp): the address
-    // directory's tables name them when the list is submitted, not before (rays through a structure not built
-    // yet would read whatever its memory holds). Reused across resets.
+    // Acceleration structures the recording builds, copies into or drops (bvh_builder.cpp). The address
+    // directory's bottom-level table names them when the list is submitted, not before (instances of a
+    // structure not built yet would name whatever its memory holds); the list itself changes top-level
+    // entries (gpu_directory_record_structure), whose old views are released when it is first submitted.
+    // Reused across resets.
     struct BuiltStructure {
         u64 address;  // the title's
-        u64 location; // the desktop structure
+        u64 location; // the desktop structure (0: dropped)
         u64 nodes;    // bottom-level: its stand-in nodes' title GPU address (0: none)
+        u32 old_view; // top-level: the view its entry named before (0: none, or released)
         bool top;
     }* built_structures;
     u32 built_structure_count;

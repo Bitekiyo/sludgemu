@@ -22,14 +22,25 @@ struct RtNodes {
     u64 bytes; // 0: none
 };
 
-// The desktop structure title structure `address` gets for a build or copy that writes `title_bytes` there
-// (what the title gave it) and needs `capacity` bytes on desktop, with `node_bytes` of stand-in nodes
-// (bottom-level structures): the one it has if it holds as much and of the same level (`top`), else a new
-// one, every structure over its title memory dropped (out of the directory's tables too). The new one is in
-// no table yet (see gpu_directory_set_structure, gpu_directory_set_bottom). `*nodes` gets none (logged) if
-// there is no room for them. False (logged) without memory.
-bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u64 node_bytes, u64* location,
-                         RtNodes* nodes);
+// Top-level structures a build or copy on a list dropped from the directory's table (see
+// gpu_directory_record_structure): the views their entries named, for the list to release once submitted.
+#define RT_MAX_DROPPED_TOPS 4
+struct RtDroppedTops {
+    u64 address[RT_MAX_DROPPED_TOPS];
+    u32 view[RT_MAX_DROPPED_TOPS];
+    u32 count;
+};
+
+// The desktop structure title structure `address` gets for a build or copy recorded on `list` that writes
+// `title_bytes` there (what the title gave it) and needs `capacity` bytes on desktop, with `node_bytes` of
+// stand-in nodes (bottom-level structures): the one it has if it holds as much and of the same level
+// (`top`), else a new one, every structure over its title memory dropped: out of the directory's tables,
+// the top-level one's in `list`'s queue order (into `*dropped`; a top-level structure the new one replaces
+// at the same address keeps its entry until the build or copy names the new one there). The new one is in
+// no table yet (see gpu_directory_record_structure, gpu_directory_set_bottom). `*nodes` gets none (logged)
+// if there is no room for them. False (logged) without memory.
+bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
+                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped);
 
 // The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
 // is done with it. Called after submitting lists that build or copy structures.
