@@ -50,6 +50,8 @@ ID3D12CommandAllocator* console_allocator_desktop(ConsoleCommandAllocator* self)
                       (unsigned long)hr);
             desktop = nullptr;
         } else {
+            // The console object owns it (released with the object) and forwards names and private data.
+            console_private(self)->desktop = desktop;
             InterlockedExchangePointer((void* volatile*)&self->desktop, desktop);
             InterlockedIncrement(&g_allocator_desktop_live);
         }
@@ -89,9 +91,8 @@ static void allocator_destroy(void* object) {
     free(self->upload);
     console_allocator_release_relocations(self);
     free(self->relocation_runs);
-    if (self->desktop) {
+    if (self->desktop) { // retired with the console object
         InterlockedDecrement(&g_allocator_desktop_live);
-        gpu_retire(self->desktop);
         self->desktop = nullptr;
     }
     InterlockedDecrement(&g_allocator_live);
