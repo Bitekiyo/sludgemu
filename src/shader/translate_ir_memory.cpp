@@ -1265,8 +1265,11 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             ti_write_sgpr(x, in.dst[0], i, values[i]);
         return true;
     }
-    // Nothing else holds the address: an acceleration structure's memory, if computed from its descriptor.
+    // Nothing else holds the address: an acceleration structure's memory, if computed from its descriptor
+    // (its stand-in nodes where the program's queries are lifted, else an empty structure's).
     if (!buffer && bvh_address(t, lo, hi)) {
+        if (t.rt_memory)
+            return emit_directory_scalar_load(x, in);
         for (u32 i = 0; i < dwords; i++)
             ti_write_sgpr(x, in.dst[0], i, x.k(0)); // an empty acceleration structure (its header, its nodes)
         return true;
@@ -3196,8 +3199,11 @@ static bool emit_global(IrTranslator& x, const RdnaInst& in) {
         u32 reg = vector ? in.src[0].reg : saddr.reg;
         Tag lo = vector ? t.tags.vgpr[reg & 255] : sgpr_tag(t, reg);
         Tag hi = vector ? t.tags.vgpr[(reg + 1) & 255] : sgpr_tag(t, reg + 1);
-        if (bvh_address(t, lo, hi))
+        if (bvh_address(t, lo, hi)) {
+            if (t.rt_memory && in.op >= OP_GLOBAL_LOAD_DWORD && in.op <= OP_GLOBAL_LOAD_DWORDX3)
+                return emit_directory_global(x, in); // the stand-in nodes (see Translator::rt_memory)
             return emit_bvh_global(x, in);
+        }
         if (tag_kind(lo) == TAG_PC)
             return emit_code_global(x, in);
         // An address the program computed: through the address directory.

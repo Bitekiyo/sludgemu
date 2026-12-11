@@ -3507,6 +3507,7 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
         for (u32 q = 0; t.rt && q < t.rt->query_count; q++)
             empty |= t.rt->queries[q].failure[0] != 0;
         out->empty_acceleration_structure = empty;
+        t.rt_memory = !empty;
     }
     return ok;
 }
