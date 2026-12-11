@@ -344,9 +344,12 @@ enum ShadowElement : u32 {
 // its title memory, which the desktop structure leaves unused; a bottom-level structure's in memory of their
 // own that title code reads at title GPU addresses no title memory has (gpu/rt_structures.h), as a loaded
 // structure's title memory holds the console's own nodes:
-// - top-level structures: a zeroed header of SHADER_RT_INSTANCE_NODE_BYTES, then instance i's node at
-//   (i + 1) times that: the transform, the InstanceID and mask dword, the hit group contribution and flags
-//   dword, 0, the address >> 8 of its bottom-level structure's nodes, the inverse transform, then i;
+// - top-level structures: a header of SHADER_RT_INSTANCE_NODE_BYTES, zero but for the root node pointer at
+//   SHADER_RT_ROOT_OFFSET (SHADER_RT_ROOT_POINTER: title code walks a structure only if its root pointer
+//   is positive; lifted walks never read the node it names, a box node's type past the header), then
+//   instance i's node at (i + 1) times that: the transform, the InstanceID and mask dword, the hit group
+//   contribution and flags dword, 0, the address >> 8 of its bottom-level structure's nodes, the inverse
+//   transform, then i;
 // - bottom-level structures (nodes of SHADER_RT_NODE_BYTES): a zeroed header node (which title code reads
 //   as an unscaled structure), from SHADER_RT_NODE_BYTES a dword per geometry, the node index of its first
 //   triangle's node, then a node per triangle of each geometry in order (a pointer type of 0): its vertices
@@ -357,6 +360,8 @@ enum ShadowElement : u32 {
 #define SHADER_RT_NODE_BYTES          64u
 #define SHADER_RT_INSTANCE_NODE_BYTES 128u
 #define SHADER_RT_INSTANCE_TYPE       6u
+#define SHADER_RT_ROOT_OFFSET            48u
+#define SHADER_RT_ROOT_POINTER           ((SHADER_RT_INSTANCE_NODE_BYTES / 8) | 5u)
 #define SHADER_RT_LEAF_ORDER          1u
 #define SHADER_DIRECTORY_DESCRIPTORS     0xFFFFu
 #define SHADER_DIRECTORY_SPACE           104
