@@ -75,6 +75,9 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
 // The program for `code` translated with `info`: an existing one, or a new one queued for building
 // (and for keeping in the code store, in the background, where the disk cache is in use). Programs live until shutdown. Returns nullptr only when out of memory.
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info);
+// The program of `p`'s code translated with `info` instead (shader_program_get), from its code while it
+// still has it, else from the code store. Nullptr (logged) if the code is in neither.
+ShaderProgram* shader_program_with_info(ShaderProgram* p, const ShaderInfo& info);
 // shader_program_get for a program read from the code store (the pipeline warm-up): its use isn't noted
 // in the store (an entry only the warm-up reads ages out), until a title creates it too.
 ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info);
@@ -83,8 +86,7 @@ ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const 
 // different inputs share it), with the key of one of them in `*key` (0 if none). Walks every program: for
 // reports, not for hot paths.
 u32 shader_programs_of_code_tag(u32 tag, u64* key);
-void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* borrowed_dxil_bytes,
-                                  u64* code_bytes);
+void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* code_bytes);
 
 // A title thread's wait for what one draw needs (programs, its desktop pipeline), on the budget of
 // gpu/shader_schedule.h. Not for worker threads (jobs use shader_program_then).
@@ -105,9 +107,8 @@ void shader_program_binary_unlock(ShaderProgram* p);
 // variant creation reloads it from the cache on demand, with no translation repeated.
 void shader_programs_shrink_dxil();
 // Lets go of one program's retained DXIL (the shrink sweep's unit): intern-owned heap payloads are
-// reference-released, sole-owned heap payloads freed, and pack-borrowed pointers (dxil_borrowed)
-// only dropped — they lie in the mapped programs.pack and must never reach free(). Returns the
-// heap bytes actually freed; *had_dxil (when given) reports whether a payload was let go.
+// reference-released and sole-owned heap payloads freed. Returns the heap bytes actually freed;
+// *had_dxil (when given) reports whether a payload was let go.
 u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil);
 void shader_wait_begin(ShaderWait* wait, bool dispatch);
 void shader_wait_end(ShaderWait* wait);

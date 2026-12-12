@@ -280,6 +280,8 @@ struct ListState {
     // (which goes back to the pipeline's, as on console).
     bool has_sample_mask_x;
     u16 sample_mask_x;
+    u64 quad_sample_mask_x;  // as OMSetSampleMaskX gave it: 16 bits per pixel of a 2x2 quad
+    bool resolved_quad_mask; // the resolved graphics pipeline reads quad_sample_mask_x (root constants)
     // Variable rate shading: the base rate and combiners (1x1, passthrough when never set), the
     // shading rate image (borrowed: the title keeps it alive while lists use it).
     bool has_shading_rate;
@@ -325,6 +327,14 @@ struct ListSegment {
     DeferredDispatch* deferred; // LIST_SYNC_DEFERRED: the dispatch (referenced)
     // Closed successfully: executing a list whose Close failed removes the device.
     bool closed;
+    // Strong references keeping baked desktop addresses valid until this segment's recording is
+    // reset/destroyed: private window buffers whose VAs were encoded into the segment (root
+    // descriptors, inherited bundle segments), and executed bundle desktop lists themselves.
+    // Released through gpu_retire by release_segment_refs.
+    IUnknown** refs;
+    u32 ref_count;
+    u32 ref_capacity;
+    bool captured; // bundles: a parent segment executed this recording; Reset must not reuse `list`
 };
 
 enum ClProfBucket : u32 {
@@ -407,13 +417,16 @@ struct ConsoleCommandList {
     }* tables;
     u32 table_count;
     u32 table_capacity;
-    // Acceleration structures the recording builds or copies into (bvh_builder.cpp): the address
-    // directory's tables name them when the list is submitted, not before (rays through a structure not built
-    // yet would read whatever its memory holds). Reused across resets.
+    // Acceleration structures the recording builds, copies into or drops (bvh_builder.cpp). The address
+    // directory's bottom-level table names them when the list is submitted, not before (instances of a
+    // structure not built yet would name whatever its memory holds); the list itself changes top-level
+    // entries (gpu_directory_record_structure), whose old views are released when it is first submitted.
+    // Reused across resets.
     struct BuiltStructure {
         u64 address;  // the title's
-        u64 location; // the desktop structure
+        u64 location; // the desktop structure (0: dropped)
         u64 nodes;    // bottom-level: its stand-in nodes' title GPU address (0: none)
+        u32 old_view; // top-level: the view its entry named before (0: none, or released)
         bool top;
     }* built_structures;
     u32 built_structure_count;
@@ -456,6 +469,7 @@ struct ConsoleCommandList {
         u64 end;
         u64 desktop_base;
         u32 gen;
+        ID3D12Resource* buffer; // cache-held reference for private windows (nullptr when permanent)
     } win_cache[8];
     u32 win_cache_count;
     u32 win_cache_evict;
@@ -570,6 +584,7 @@ struct ConsoleResource {
     u32 buf_cache_demote_gen;
     bool buf_cache_writable;
     bool buf_cache_page_table;
+    bool buf_cache_leased; // buf_cache_res is a private window buffer whose lease the cache owns
 };
 
 void console_resource_init();
@@ -913,6 +928,7 @@ struct ConsoleRootSignature {
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
     s8 directory_parameter;                    // the address directory's root SRV, or -1
     s8 misses_parameter;                       // the directory's miss record's root UAV, or -1
+    s8 quad_parameter; // quad sample mask variants: the mask's root constants (ShaderInfo::ps_quad_mask), or -1
 
     // Desktop signatures that also carry pipelines' inline samplers: one per distinct set of sampler
     // sets, found by hash and told apart by the sets themselves (kept flattened, see
@@ -924,6 +940,7 @@ struct ConsoleRootSignature {
         u64 key;
         u8* sets;
         u32 sets_size;
+        bool quad_mask; // with the quad sample mask's root constants
         ID3D12RootSignature* desktop;
         ID3DBlob* blob; // serialized
     }* variants;
@@ -936,11 +953,13 @@ struct SamplerSet {
     D3D12_SHADER_VISIBILITY visibility;
 };
 
-// The desktop signature for pipelines whose programs have these inline samplers: the translated
-// signature itself without any. Nullptr (logged) if it can't be made. `serialized`, if given, gets its
-// serialized form (owned by `rs`).
+// The desktop signature for pipelines whose programs have these inline samplers, and with `quad_mask` the
+// root constants of a per-pixel quad sample mask (ShaderInfo::ps_quad_mask, at rs->quad_parameter): the
+// translated signature itself without either. Nullptr (logged) if it can't be made. `serialized`, if
+// given, gets its serialized form (owned by `rs`).
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count, ID3DBlob** serialized = nullptr);
+                                                    u32 set_count, bool quad_mask,
+                                                    ID3DBlob** serialized = nullptr);
 
 void console_root_signature_init();
 
@@ -1026,6 +1045,10 @@ struct ConsolePipelineState {
     ShaderProgram* programs[2]; // graphics: vertex, pixel (may be null); compute: compute
     PipelineFixedState fixed;
     u16 ps_integer_targets; // the pixel program's target number types (ShaderInfo::ps_integer_targets)
+    // The pixel program translated for per-pixel quad sample masks (ShaderInfo::ps_quad_mask), asked for
+    // when first drawn under one: set (or left null when it can't be) before quad_asked.
+    ShaderProgram* quad_program;
+    volatile long quad_asked;
 
     // Pipelines with the same programs and fixed-function state share it: what desktop pipelines
     // drawn with are remembered by (0: not translated).
@@ -1077,6 +1100,11 @@ HRESULT console_deserialize_pipeline_state(ConsoleDevice* device, bool compute,
 // by the end of the wait (logged once per pipeline): the draw is skipped, and what it needs is made
 // urgently. For the threads recording command lists: workers never wait for those, so the wait can't
 // deadlock.
+// Whether draws with `pso` under a per-pixel quad sample mask can have its quad mask variant
+// (PipelineOutputs::quad_mask): it has a pixel program, which can be translated for them (asked for here,
+// once). False (logged once) otherwise: such draws keep every pixel any of the quad's masks keeps.
+bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso);
+
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
                                               ID3D12RootSignature** signature, bool* building);
 // Logs, once per pipeline, why draws with it are skipped.

@@ -667,6 +667,16 @@ static DxilResource user_data_resource(const Translator& t) {
     return r;
 }
 
+static DxilResource quad_mask_resource() {
+    DxilResource r = {};
+    r.resource_class = DXIL_CLASS_CBV;
+    r.kind = DXIL_KIND_CBUFFER;
+    r.space = SHADER_QUAD_MASK_SPACE;
+    r.count = 1;
+    r.size = 16;
+    return r;
+}
+
 static DxilResource shadow_resource() {
     DxilResource r = {};
     r.resource_class = DXIL_CLASS_SRV;
@@ -714,6 +724,15 @@ IrVal ti_user_data(IrTranslator& x, u32 slot) {
     IrVal handle = binding_handle(x, user_data_resource(x.t));
     IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(slot / 4));
     return ir_extract(x.m, row, slot % 4);
+}
+
+IrVal ti_quad_sample_mask(IrTranslator& x, IrVal px, IrVal py) {
+    x.uses_quad_mask = true;
+    IrVal handle = binding_handle(x, quad_mask_resource());
+    IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(0));
+    // Pixels (0,0) and (1,0) of the quad are the first dword's halves, (0,1) and (1,1) the second's.
+    IrVal pair = x.sel(x.nonzero(x.band(py, x.k(1))), ir_extract(x.m, row, 1), ir_extract(x.m, row, 0));
+    return x.sel(x.nonzero(x.band(px, x.k(1))), x.lshri(pair, 16u), x.band(pair, x.k(0xFFFFu)));
 }
 
 IrVal ti_raw_load(IrTranslator& x, IrVal handle, IrVal offset, u32 mask) {
@@ -1650,6 +1669,22 @@ static void emit_lifted_jump(IrTranslator& x, u32 b) {
     edge_done(x, next);
 }
 
+// A fed region's feeder (ti_rt_emit) goes on to the fed block (next[0]) where `cond` holds, else to the
+// region's exit (next[1]). Its loop is capped as compute programs' are, whatever the stage (ti_rt_cap_feeds).
+static void emit_feed_jump(IrTranslator& x, u32 b, IrVal cond) {
+    const Block& blk = x.t.program.blocks[b];
+    s32 fed = blk.next[0], out = blk.next[1];
+    enter_loops(x, b);
+    IrBlock edges[2];
+    IrBlock if_fed = arm_target(x, b, fed, &edges[0], true);
+    IrBlock if_out = arm_target(x, b, out, &edges[1], true);
+    ir_cbr(x.m, cond, if_fed, if_out);
+    fill_edge(x, b, edges[0], fed, true);
+    fill_edge(x, b, edges[1], out, true);
+    edge_done(x, fed);
+    edge_done(x, out);
+}
+
 // --- flat programs -----------------------------------------------------------------------------------
 //
 // The driver compiler's analyses of control flow keep dense sets per block, which grow with the square of
@@ -2280,6 +2315,8 @@ static bool describe(IrTranslator& x) {
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();
     }
+    if (x.uses_quad_mask)
+        d.resources[n++] = quad_mask_resource();
     if (t.out->uses_address_directory)
         d.resources[n++] = directory_resource(false);
     if (t.out->uses_miss_record)
@@ -2344,6 +2381,7 @@ static bool build(IrTranslator& x) {
         translator_fail(t, "IR: control flow with %s", why);
         return false;
     }
+    ti_rt_cap_feeds(x);
     bool capped = false;
     for (u32 i = 0; i < reached; i++) {
         x.rpo_index[rpo[i]] = i;
@@ -2456,11 +2494,15 @@ static bool build(IrTranslator& x) {
             ir_set_block(m, x.block_ir[b]);
             u32 query;
             if (ti_rt_lifted_header(x, b, &query)) {
-                ti_rt_emit(x, query);
-                if (!t.failed)
+                IrVal fed = ti_rt_emit(x, query);
+                if (!t.failed && fed != IR_NONE)
+                    emit_feed_jump(x, b, fed);
+                else if (!t.failed)
                     emit_lifted_jump(x, b);
                 continue;
             }
+            if (ti_rt_fed_block(x, b, &query))
+                ti_rt_feed_enter(x, query);
             emit_block_body(x, b);
             if (!t.failed)
                 emit_jump(x, b);

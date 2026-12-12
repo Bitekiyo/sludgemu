@@ -16,6 +16,10 @@
 //            +0x13C CB_SHADER_MASK, +0x148 export patch size (dwords), +0x14C the export patches: per
 //            render target, the patch's code offset (dwords, ~0: none), then one variant per export format
 //            (SPI_SHADER_COL_FORMAT order), each EXPORT_VARIANT_DWORDS long
+//            +0x24 the attributes (8 bytes each: semantic kind, input register, mask, attribute, -, second
+//            register of a pair, -, flags: bit 4 two 16-bit registers per attribute), +0x124 their count
+//   vertex and mesh: +0xC8 the parameter exports (6 bytes each: semantic kind, output register, parameter,
+//            -, -, flags: bit 1 two 16-bit registers per parameter), +0x188 their count
 //   compute: +0x24 COMPUTE_PGM_RSRC2, +0x28 the thread group size (3 u32s)
 //   mesh:    +0x194 PA_CL_VS_OUT_CNTL, +0x448 the thread group size in
 //            lanes, maximum vertices, maximum primitives (u16s), user SGPRs (u8), output topology (u8: 1
@@ -38,6 +42,14 @@
 #define PS_TARGET_MASK        0x13C
 #define PS_PATCH_DWORDS       0x148
 #define PS_PATCHES            0x14C
+#define PS_SLOTS              0x24
+#define PS_SLOT_COUNT         0x124
+#define PS_SLOT_BYTES         8
+#define VS_SLOTS              0xC8
+#define VS_SLOT_COUNT         0x188
+#define VS_SLOT_BYTES         6
+#define SLOT_KIND_GENERIC     6 // the semantic kinds the slots link: generic values and clip distances
+#define SLOT_KIND_CLIP        7
 #define CS_RSRC2              0x24
 #define CS_THREADS            0x28
 #define MS_OUT_CNTL           0x194
@@ -132,6 +144,30 @@ static bool read_signature(const u8* isg, u32 size, ContainerInput* list, u8* li
         in.used = e[25] & 0xF;
     }
     return true;
+}
+
+// The stage data's slot table (see ContainerSlot): `count_at` holds the count, entries of `bytes` from `at`.
+// Pixel shaders' entries name the attribute at +3, the second register at +5 and flags at +7 (bit 4: a
+// pair); vertex and mesh shaders' the parameter at +2 and flags at +5 (bit 1: a pair). A table that
+// doesn't read as one leaves none (the linker then works from the signatures).
+static void read_slots(const u8* data, bool pixel, ConsoleContainerShader* out) {
+    u32 count = read_u32(data + (pixel ? PS_SLOT_COUNT : VS_SLOT_COUNT));
+    u32 bytes = pixel ? PS_SLOT_BYTES : VS_SLOT_BYTES;
+    if (count > CONTAINER_MAX_INPUTS ||
+        count * bytes > (pixel ? PS_SLOT_COUNT - PS_SLOTS : VS_SLOT_COUNT - VS_SLOTS))
+        return;
+    u32 n = 0;
+    for (u32 i = 0; i < count; i++) {
+        const u8* e = data + (pixel ? PS_SLOTS : VS_SLOTS) + i * bytes;
+        if (e[0] != SLOT_KIND_GENERIC && e[0] != SLOT_KIND_CLIP)
+            continue;
+        ContainerSlot& s = out->slots[n++];
+        s.row = e[1];
+        s.slot = pixel ? e[3] : e[2];
+        s.row2 = pixel ? e[5] : 0;
+        s.pack2 = pixel ? (e[7] & 0x10) != 0 : (e[5] & 2) != 0;
+    }
+    out->slot_count = (u8)n;
 }
 
 // The compressed shader object inside the DXIL part: "XBCH", version, compressed size, 0,
@@ -249,6 +285,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         const u8* osg = container_part((const u8*)bytecode, size, PART_OSG1, &osg_size);
         if (!osg || !read_signature(osg, osg_size, out->outputs, &out->output_count))
             out->output_count = 0; // pixel inputs then read the exports of their own number
+        read_slots(data, false, out);
         return true;
     }
     if (stage == SHADER_COMPUTE) {
@@ -271,6 +308,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     out->user_sgprs = (u8)((read_u32(data + PS_RSRC2) >> 1) & 31);
     out->ps_input_addr = read_u32(data + PS_INPUT_ADDR);
     out->db_shader_control = read_u32(data + PS_DB_SHADER_CONTROL);
+    read_slots(data, true, out);
     u32 isg_size = 0;
     const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
     if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count))

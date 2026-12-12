@@ -36,6 +36,9 @@ u16 console_quad_sample_mask(u64 quad_mask, bool* uniform);
 // differs from `pipeline_mask` in those samples, so a mask the pipeline already has makes none.
 // `*desktop_mask` is then the desktop pipeline's sample mask.
 bool console_sample_mask_override(u16 mask, u32 pipeline_mask, u32 samples, u16* desktop_mask);
+// Whether the pixels of a 2x2 quad have masks of their own in `quad_mask` (OMSetSampleMaskX, 16 bits per
+// pixel) among the `samples` a target has.
+bool console_quad_sample_mask_per_pixel(u64 quad_mask, u32 samples);
 
 // --- variable rate shading (RSSetShadingRate, RSSetShadingRateX) -------------------------------------
 

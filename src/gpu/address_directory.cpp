@@ -101,6 +101,9 @@ static struct {
     // last upload.
     u32 header[HEADER_DWORDS];
     bool header_dirty;
+    // The top-level structure table went up with the header once; since, lists change its entries
+    // themselves, in queue order (gpu_directory_record_structure), and uploads leave it out.
+    bool structure_table_uploaded;
     u32* blocks[MAX_BLOCKS];
     u32 block_count;
     u32 dirty[MAX_BLOCKS]; // per block, a bit per chunk
@@ -480,45 +483,51 @@ static u32 structure_view(u64 address, u64 location) {
     return 0;
 }
 
-static void free_structure_view(u32 view) {
+void gpu_directory_release_structure_view(u32 view) {
     if (view < GPU_DIRECTORY_FIRST_STRUCTURE_VIEW || view >= SHADER_RT_EMPTY_VIEW)
         return;
+    AcquireSRWLockExclusive(&g_dir.lock);
     StructureView& s = g_dir.structures[view - GPU_DIRECTORY_FIRST_STRUCTURE_VIEW];
     s.address = 0;
     gpu_retire_point(&s.freed); // work submitted until now may still trace through it
+    ReleaseSRWLockExclusive(&g_dir.lock);
 }
 
-bool gpu_directory_set_structure(u64 address, u64 location) {
+u32 gpu_directory_record_structure(ID3D12GraphicsCommandList2* list, u64 address, u64 location) {
     if (!g_dir.directory || !g_dir.structure_views)
-        return false;
+        return 0;
     u32 key = (u32)(address >> 8);
     if (!key)
-        return false;
+        return 0;
     AcquireSRWLockExclusive(&g_dir.lock);
-    bool ok = true;
     u32 e = structure_entry(key, location != 0);
-    if (e != ~0u) {
-        u32 at = SHADER_RT_TABLE_OFFSET / 4 + e * 2;
-        u32 old = g_dir.header[at] == key ? g_dir.header[at + 1] : 0;
-        if (old >= GPU_DIRECTORY_FIRST_STRUCTURE_VIEW && old < SHADER_RT_EMPTY_VIEW &&
-            g_dir.structures[old - GPU_DIRECTORY_FIRST_STRUCTURE_VIEW].location == location && location) {
-            ReleaseSRWLockExclusive(&g_dir.lock);
-            return true; // as it was (structures are rebuilt in place every frame)
-        }
-        free_structure_view(old);
-        u32 view = location ? structure_view(address, location) : 0;
-        g_dir.header[at] = view ? key : 0;
-        g_dir.header[at + 1] = view ? view : SHADER_RT_EMPTY_VIEW;
-        g_dir.header_dirty = true;
-        g_dir.pending = true;
-        ok = view || !location;
-    } else {
-        ok = !location;
+    if (e == ~0u) {
+        ReleaseSRWLockExclusive(&g_dir.lock);
+        if (location)
+            LOG_W_ONCE("gpu",
+                       "no room for more top-level acceleration structures; rays through further ones miss");
+        return 0;
     }
+    u32 at = SHADER_RT_TABLE_OFFSET / 4 + e * 2;
+    u32 old = g_dir.header[at] == key ? g_dir.header[at + 1] : 0;
+    bool kept = old >= GPU_DIRECTORY_FIRST_STRUCTURE_VIEW && old < SHADER_RT_EMPTY_VIEW && location &&
+                g_dir.structures[old - GPU_DIRECTORY_FIRST_STRUCTURE_VIEW].location == location;
+    u32 view = kept ? old : location ? structure_view(address, location) : 0;
+    g_dir.header[at] = view ? key : 0;
+    g_dir.header[at + 1] = view ? view : SHADER_RT_EMPTY_VIEW;
+    // Written by the list after its work so far is done: rays of work before trace what the entry named,
+    // those after the structure built. (Entries the list keeps are written again: the list may run after
+    // another that changed them.)
+    u64 entry = g_dir.directory->GetGPUVirtualAddress() + SHADER_RT_TABLE_OFFSET + (u64)e * 8;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{entry, g_dir.header[at]},
+                                                      {entry + 4, g_dir.header[at + 1]}};
+    D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+                                                D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+    list->WriteBufferImmediate(2, params, modes);
     ReleaseSRWLockExclusive(&g_dir.lock);
-    if (!ok)
+    if (location && !view)
         LOG_W_ONCE("gpu", "no room for more top-level acceleration structures; rays through further ones miss");
-    return ok;
+    return kept ? 0 : old >= GPU_DIRECTORY_FIRST_STRUCTURE_VIEW && old < SHADER_RT_EMPTY_VIEW ? old : 0;
 }
 
 u64 gpu_directory_bottom_offset() {
@@ -580,7 +589,18 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     if (recorded) {
         if (g_dir.header_dirty) {
             memcpy(staging->mapped + at, g_dir.header, SHADER_DIRECTORY_BLOCKS_OFFSET);
-            list->CopyBufferRegion(g_dir.directory, 0, staging->buffer, at, SHADER_DIRECTORY_BLOCKS_OFFSET);
+            if (g_dir.structure_table_uploaded) {
+                // Around the structure table: the copy's entries may be ahead of the queues' (see
+                // gpu_directory_record_structure).
+                const u64 table_end = SHADER_RT_TABLE_OFFSET + SHADER_RT_TABLE_ENTRIES * 8;
+                list->CopyBufferRegion(g_dir.directory, 0, staging->buffer, at, SHADER_RT_TABLE_OFFSET);
+                list->CopyBufferRegion(g_dir.directory, table_end, staging->buffer, at + table_end,
+                                       SHADER_DIRECTORY_BLOCKS_OFFSET - table_end);
+            } else {
+                list->CopyBufferRegion(g_dir.directory, 0, staging->buffer, at,
+                                       SHADER_DIRECTORY_BLOCKS_OFFSET);
+                g_dir.structure_table_uploaded = true;
+            }
             at += SHADER_DIRECTORY_BLOCKS_OFFSET;
         }
         for (u32 b = 1; b < g_dir.block_count; b++) {

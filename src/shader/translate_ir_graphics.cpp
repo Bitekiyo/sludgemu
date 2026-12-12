@@ -557,6 +557,15 @@ void ti_graphics_prologue(IrTranslator& x) {
         }
         ir_var_write(x.m, x.vgpr_var[r][0], init);
     }
+    // Under a per-pixel quad sample mask, pixels the mask leaves no covered sample of are dropped, depth and
+    // stencil writes included (the console masks them in the rasterizer, before any test).
+    if (pixel && info.ps_quad_mask) {
+        IrVal px = ir_cast(x.m, IR_FPTOUI, IR_I32, load_input(x, 0, 0, IR_F32));
+        IrVal py = ir_cast(x.m, IR_FPTOUI, IR_I32, load_input(x, 0, 1, IR_F32));
+        IrVal covered = x.band(ti_quad_sample_mask(x, px, py), ir_dxop(x.m, DXOP_Coverage, IR_I32, nullptr, 0));
+        t.out->ps_discards = true;
+        x.dx(DXOP_Discard, IR_VOID, x.eq(covered, x.k(0)));
+    }
     x.store_outputs = !(pixel && t.ps_without_outputs);
     if (pixel) {
         zero_vars(x, &x.out_target[0][0], 32);
@@ -1126,7 +1135,9 @@ bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s) {
     // ShaderInfo::ps_db_shader_control): never for a program writing depth, which the tests need first.
     const u32 depth_before_shader = 1u << 12, exports = 0x7u | 1u << 8;
     u32 dbsc = t.info->ps_db_shader_control;
-    if (pixel && (dbsc & depth_before_shader) && !(dbsc & exports) && !t.out->ps_writes_depth)
+    // Not under a quad sample mask either: its dropped pixels must not reach depth and stencil.
+    if (pixel && (dbsc & depth_before_shader) && !(dbsc & exports) && !t.out->ps_writes_depth &&
+        !t.info->ps_quad_mask)
         s.flags |= DXIL_FLAG_EARLY_DEPTH_STENCIL;
     return true;
 }

@@ -28,6 +28,9 @@ RWByteAddressBuffer nodes : register(u1); // the title structure's memory
 
 #define NODE_BYTES   128 // SHADER_RT_INSTANCE_NODE_BYTES
 #define DXR_FLAGS    0x0Fu // D3D12_RAYTRACING_INSTANCE_FLAGS desktop GPUs take (consoles add more)
+// The header's root node pointer (SHADER_RT_ROOT_OFFSET, SHADER_RT_ROOT_POINTER).
+#define ROOT_OFFSET  48
+#define ROOT_POINTER 0x15u
 
 // The inverse of the affine transform with rows r0-r2 (a 3x3 matrix and the translation in .w).
 void invert(float4 r0, float4 r1, float4 r2, out float4 o0, out float4 o1, out float4 o2) {
@@ -74,9 +77,11 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     float4 w0, w1, w2;
     invert(asfloat(d0), asfloat(d1), asfloat(d2), w0, w1, w2);
     uint node = (i + 1) * NODE_BYTES; // past the header
-    if (i == 0)
+    if (i == 0) {
         for (uint h = 0; h < NODE_BYTES; h += 16)
             nodes.Store4(h, uint4(0, 0, 0, 0));
+        nodes.Store(ROOT_OFFSET, ROOT_POINTER);
+    }
     nodes.Store4(node, d0);
     nodes.Store4(node + 16, d1);
     nodes.Store4(node + 32, d2);

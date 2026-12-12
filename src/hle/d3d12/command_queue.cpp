@@ -834,12 +834,11 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                 prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - dm0), list->table_count,
                             "d3d12", "DescMirror");
         }
-        // Structures the list builds: traceable from its submission on (uploaded before it runs).
+        // Bottom-level structures the list builds: instances name them from its submission on (the table is
+        // uploaded before it runs). The list itself names top-level ones (see BuiltStructure).
         for (u32 s = 0; s < list->built_structure_count; s++) {
             const ConsoleCommandList::BuiltStructure& bs = list->built_structures[s];
-            if (bs.top)
-                gpu_directory_set_structure(bs.address, bs.location);
-            else
+            if (!bs.top)
                 gpu_directory_set_bottom(bs.address, bs.location, bs.nodes);
         }
         u32 write_cursor = 0; // the list's first target texture write not handed on yet
@@ -907,6 +906,12 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     for (UINT i = 0; i < count; i++) {
         if (lists[i]) {
             built |= lists[i]->built_structure_count != 0;
+            // Views top-level entries named before the list changed them: free of work submitted until now.
+            for (u32 s = 0; s < lists[i]->built_structure_count; s++) {
+                ConsoleCommandList::BuiltStructure& bs = lists[i]->built_structures[s];
+                gpu_directory_release_structure_view(bs.old_view);
+                bs.old_view = 0; // a list run again changes the entries to what they are already
+            }
             lists[i]->submitted_slot = self->slot;
             lists[i]->submitted_generation = self->generation;
             lists[i]->submitted_number = submission;

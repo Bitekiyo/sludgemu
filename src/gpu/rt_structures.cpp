@@ -267,13 +267,24 @@ static u32 lower_bound(u64 address) {
     return lo;
 }
 
-// Drops structure `i`: out of the directory's tables, its memory retired. Lock held.
-static void drop(u32 i) {
+// Drops structure `i` for a build or copy on `list` into `address`, of a top-level structure if `top`: out of
+// the directory's tables (see rt_structure_target), its memory retired. Lock held.
+static void drop(u32 i, u64 address, bool top, ID3D12GraphicsCommandList2* list, RtDroppedTops* dropped) {
     Structure& s = g_rt.structures[i];
-    if (s.top)
-        gpu_directory_set_structure(s.address, 0);
-    else
+    if (!s.top) {
         gpu_directory_set_bottom(s.address, 0, 0);
+    } else if (s.address != address || !top) {
+        u32 view = gpu_directory_record_structure(list, s.address, 0);
+        if (dropped->count < RT_MAX_DROPPED_TOPS) {
+            dropped->address[dropped->count] = s.address;
+            dropped->view[dropped->count++] = view;
+        } else if (view) {
+            LOG_W_ONCE("gpu",
+                       "a build dropped more than %u top-level acceleration structures; the views of "
+                       "further ones are never reused",
+                       RT_MAX_DROPPED_TOPS);
+        }
+    }
     g_rt.dropped.push({HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own});
     if (s.nodes.bytes)
         g_rt.dropped.push({HEAP_NODES, s.node_block,
@@ -284,8 +295,8 @@ static void drop(u32 i) {
     g_rt.structures.count--;
 }
 
-bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u64 node_bytes, u64* location,
-                         RtNodes* nodes) {
+bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
+                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped) {
     capacity = (capacity + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
     if (!capacity)
         capacity = ALIGNMENT;
@@ -293,8 +304,10 @@ bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u
         title_bytes = ALIGNMENT;
     node_bytes = (node_bytes + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
     *nodes = {};
+    dropped->count = 0;
     AcquireSRWLockExclusive(&g_rt.lock);
     u32 i = lower_bound(address);
+    bool replaced_top = false; // a top-level structure at `address` dropped, whose entry still names it
     if (i < g_rt.structures.count) {
         Structure& s = g_rt.structures[i];
         if (s.address == address && s.capacity >= capacity && s.top == top && s.nodes.bytes >= node_bytes) {
@@ -304,12 +317,13 @@ bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u
             ReleaseSRWLockExclusive(&g_rt.lock);
             return true;
         }
+        replaced_top = s.address == address && s.top && top;
     }
     // Structures over the title memory the new one takes.
     if (i > 0 && g_rt.structures[i - 1].address + g_rt.structures[i - 1].title_bytes > address)
-        drop(--i);
+        drop(--i, address, top, list, dropped);
     while (i < g_rt.structures.count && g_rt.structures[i].address < address + title_bytes)
-        drop(i);
+        drop(i, address, top, list, dropped);
     Structure s = {};
     s.address = address;
     s.title_bytes = title_bytes;
@@ -346,6 +360,10 @@ bool rt_structure_target(u64 address, u64 title_bytes, u64 capacity, bool top, u
         g_rt.structures[i] = s;
         *location = s.location;
         *nodes = s.nodes;
+    } else if (replaced_top && dropped->count < RT_MAX_DROPPED_TOPS) {
+        // No new one to name in the entry of the one it replaces: out of the table now.
+        dropped->address[dropped->count] = address;
+        dropped->view[dropped->count++] = gpu_directory_record_structure(list, address, 0);
     }
     ReleaseSRWLockExclusive(&g_rt.lock);
     return ok;
