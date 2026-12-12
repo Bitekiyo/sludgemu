@@ -16,7 +16,7 @@
 
 struct TargetReadback {
     u32 slot;
-    bool float_view;
+    RetileFormat format;
     u64 extent_end; // bytes from the texture's start in title memory that mip 0 of slice 0 reaches
     ConsoleSubresourceAddressing a;
 };
@@ -65,24 +65,49 @@ static u32 take_slot() {
     return g_rb.handed_out < READBACK_SLOTS ? g_rb.handed_out++ : ~0u;
 }
 
-// The view format of a texture whose bits a write-back moves as they are, or UNKNOWN; `float_view` for
-// float ones (their bits read through a float view unchanged: 32-bit channels convert nothing).
-static DXGI_FORMAT readback_format(DXGI_FORMAT console, bool* float_view) {
+// The view format a write-back reads a texture through and how it encodes the texels back into the
+// format's bits, or UNKNOWN. Formats whose channels are in memory order and encode exactly: 32-bit
+// channels move their bits, normalized and 16-bit float channels round-trip their values.
+static DXGI_FORMAT readback_format(DXGI_FORMAT console, RetileFormat* out) {
     DXGI_FORMAT f = format_desktop_shader_read(console);
+    RetileKind kind = RETILE_BITS;
+    bool float_view = false;
+    u8 channels = 0, bits = 0;
     switch (f) {
-    case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R32G32_UINT:
-    case DXGI_FORMAT_R32G32B32A32_UINT:
-        *float_view = false;
-        return f;
-    case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R32G32B32A32_FLOAT:
-        *float_view = true;
-        return f;
-    default:
-        return DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R32_UINT: channels = 1, bits = 32; break;
+    case DXGI_FORMAT_R32G32_UINT: channels = 2, bits = 32; break;
+    case DXGI_FORMAT_R32G32B32A32_UINT: channels = 4, bits = 32; break;
+    case DXGI_FORMAT_R32_FLOAT: channels = 1, bits = 32, float_view = true; break;
+    case DXGI_FORMAT_R32G32_FLOAT: channels = 2, bits = 32, float_view = true; break;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: channels = 4, bits = 32, float_view = true; break;
+    case DXGI_FORMAT_R16_UINT: channels = 1, bits = 16; break;
+    case DXGI_FORMAT_R16G16_UINT: channels = 2, bits = 16; break;
+    case DXGI_FORMAT_R16G16B16A16_UINT: channels = 4, bits = 16; break;
+    case DXGI_FORMAT_R8_UINT: channels = 1, bits = 8; break;
+    case DXGI_FORMAT_R8G8_UINT: channels = 2, bits = 8; break;
+    case DXGI_FORMAT_R8G8B8A8_UINT: channels = 4, bits = 8; break;
+    case DXGI_FORMAT_R16_FLOAT: channels = 1, bits = 16, kind = RETILE_FLOAT16; break;
+    case DXGI_FORMAT_R16G16_FLOAT: channels = 2, bits = 16, kind = RETILE_FLOAT16; break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: channels = 4, bits = 16, kind = RETILE_FLOAT16; break;
+    case DXGI_FORMAT_R16_UNORM: channels = 1, bits = 16, kind = RETILE_UNORM; break;
+    case DXGI_FORMAT_R16G16_UNORM: channels = 2, bits = 16, kind = RETILE_UNORM; break;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: channels = 4, bits = 16, kind = RETILE_UNORM; break;
+    case DXGI_FORMAT_R8_UNORM: channels = 1, bits = 8, kind = RETILE_UNORM; break;
+    case DXGI_FORMAT_R8G8_UNORM: channels = 2, bits = 8, kind = RETILE_UNORM; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: channels = 4, bits = 8, kind = RETILE_UNORM; break;
+    case DXGI_FORMAT_R16_SNORM: channels = 1, bits = 16, kind = RETILE_SNORM; break;
+    case DXGI_FORMAT_R16G16_SNORM: channels = 2, bits = 16, kind = RETILE_SNORM; break;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: channels = 4, bits = 16, kind = RETILE_SNORM; break;
+    case DXGI_FORMAT_R8_SNORM: channels = 1, bits = 8, kind = RETILE_SNORM; break;
+    case DXGI_FORMAT_R8G8_SNORM: channels = 2, bits = 8, kind = RETILE_SNORM; break;
+    case DXGI_FORMAT_R8G8B8A8_SNORM: channels = 4, bits = 8, kind = RETILE_SNORM; break;
+    default: return DXGI_FORMAT_UNKNOWN;
     }
+    out->float_view = float_view || kind != RETILE_BITS;
+    out->kind = kind;
+    out->channels = channels;
+    out->channel_bits = bits;
+    return f;
 }
 
 
@@ -90,13 +115,14 @@ void target_readback_register(ConsoleResource* r) {
     if (r->readback || !r->texture || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         r->desc.SampleDesc.Count != 1)
         return;
-    bool float_view = false;
-    DXGI_FORMAT view = readback_format(r->desc.Format, &float_view);
+    RetileFormat format = {};
+    DXGI_FORMAT view = readback_format(r->desc.Format, &format);
     if (view == DXGI_FORMAT_UNKNOWN) {
         LOG_W_ONCE("d3d12",
-                   "the CPU reads a GPU-written texture of format %u, which write-backs don't carry: it "
-                   "reads title memory as it was",
-                   (u32)r->desc.Format);
+                   "the CPU reads a GPU-written texture (%llux%u, format %u, at 0x%llx), which write-backs "
+                   "don't carry: it reads title memory as it was",
+                   (unsigned long long)r->desc.Width, r->desc.Height, (u32)r->desc.Format,
+                   (unsigned long long)r->gpu_address);
         return;
     }
     ConsoleTextureDesc t = {};
@@ -114,14 +140,14 @@ void target_readback_register(ConsoleResource* r) {
     // Desktop mip 0 is the console's first_mip (textures may leave leading mips out).
     if (!rb || !console_texture_layout(t, &layout) ||
         !console_subresource_addressing(t, layout, 0, r->first_mip, 0, &rb->a, true) ||
-        rb->a.bytes_per_element < 4) {
+        rb->a.bytes_per_element != (u32)format.channels * format.channel_bits / 8) {
         LOG_W_ONCE("d3d12", "a GPU-written texture the CPU reads has a layout write-backs can't address");
         free(rb);
         return;
     }
     u64 start = 0;
     console_subresource_extent(rb->a, &start, &rb->extent_end);
-    rb->float_view = float_view;
+    rb->format = format;
     AcquireSRWLockExclusive(&g_rb.lock);
     u32 slot = heap_ready() && !r->readback ? take_slot() : ~0u;
     if (slot != ~0u) {
@@ -221,7 +247,7 @@ bool target_readback_record(ID3D12GraphicsCommandList7* list, const ConsoleResou
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, read_layout);
     ID3D12DescriptorHeap* heaps[1] = {g_rb.heap};
     list->SetDescriptorHeaps(1, heaps);
-    if (!gpu_retile(list, view, rb->float_view, rb->a, to.desktop_address))
+    if (!gpu_retile(list, view, rb->format, rb->a, to.desktop_address))
         LOG_W_ONCE("d3d12", "a texture write-back couldn't be recorded (the retiling pipeline is missing)");
     texture_barrier(list, texture, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                     read_layout, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout);
