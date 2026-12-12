@@ -10,6 +10,7 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_window.h"
 #include "hle/d3d12/command_args.h"
 #include "hle/d3d12/command_list.h"
 
@@ -139,14 +140,11 @@ static void WINAPI list_rs_set_shading_rate_x(ConsoleCommandList* self,
 static void WINAPI list_om_set_sample_mask_x(ConsoleCommandList* self, UINT64 quad_mask) {
     bool uniform;
     u16 mask = console_quad_sample_mask(quad_mask, &uniform);
-    if (!uniform)
-        LOG_W_ONCE("d3d12",
-                   "sample mask 0x%016llx differs between the pixels of a quad, which desktop sample masks "
-                   "can't; every pixel keeps the samples any of them keeps",
-                   (unsigned long long)quad_mask);
     // It replaces the pipeline's mask until the next SetPipelineState; draws pick a pipeline variant
-    // where the two differ (see PipelineOutputs).
+    // where the two differ (see PipelineOutputs). Desktop sample masks are the same for every pixel: the
+    // union of the quad's masks, and where the pixels differ the pixel program drops the rest itself.
     self->state.sample_mask_x = mask;
+    self->state.quad_sample_mask_x = quad_mask;
     self->state.has_sample_mask_x = true;
     self->state.resolved_pipeline[0] = nullptr;
 }
@@ -242,9 +240,15 @@ static void WINAPI list_so_set_targets(ConsoleCommandList* self, UINT start, UIN
         if (!views || !views[i].BufferLocation)
             continue;
         GpuAddress buffer, filled;
-        if (!gpu_translate(views[i].BufferLocation, views[i].SizeInBytes ? views[i].SizeInBytes : 1,
-                           GPU_WRITE, &buffer) ||
-            !gpu_translate(views[i].BufferFilledSizeLocation, sizeof(u64), GPU_WRITE, &filled)) {
+        // SO target VAs bake into recorded state: escaped disposition atomically with each window.
+        bool buffer_ok = gpu_translate(views[i].BufferLocation,
+                                       views[i].SizeInBytes ? views[i].SizeInBytes : 1, GPU_WRITE, &buffer,
+                                       nullptr, true);
+        bool filled_ok = buffer_ok && gpu_translate(views[i].BufferFilledSizeLocation, sizeof(u64),
+                                                    GPU_WRITE, &filled, nullptr, true);
+        if (!filled_ok) {
+            if (buffer_ok && !buffer.permanent && buffer.buffer)
+                buffer.buffer->Release();
             LOG_W_ONCE("d3d12", "stream output target 0x%llx is outside GPU-visible memory; unbound",
                        views[i].BufferLocation);
             continue;
@@ -253,6 +257,10 @@ static void WINAPI list_so_set_targets(ConsoleCommandList* self, UINT start, UIN
         v.SizeInBytes = views[i].SizeInBytes;
         v.BufferFilledSizeLocation = filled.desktop_address;
         s.stream_output_mask |= 1u << (start + i);
+        if (!buffer.permanent && buffer.buffer)
+            buffer.buffer->Release(); // leases consumed; escaped baselines keep the windows mapped
+        if (!filled.permanent && filled.buffer)
+            filled.buffer->Release();
     }
     if (self->type == D3D12_COMMAND_LIST_TYPE_DIRECT)
         self->desktop->SOSetTargets(start, count, &s.stream_output[start]);

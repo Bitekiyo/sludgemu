@@ -189,6 +189,12 @@ struct ShaderInfo {
     u8 initial_float_mode;
     bool has_initial_float_mode; // older captures and raw code retain the default 0xC0
     u8 vgpr_blocks; // encoded packet VGPRS + 1; translated using the program's wave size
+    // Pixel shaders of pipelines drawn under a per-pixel sample mask (OMSetSampleMaskX gives each pixel of a
+    // 2x2 quad a mask of its own, which desktop sample masks can't): 1 to read the draw's quad mask from
+    // root constants (b0 space SHADER_QUAD_MASK_SPACE: the masks of pixels (0,0), (1,0), (0,1), (1,1), 16
+    // bits each, in two dwords) and drop the pixels it leaves no sample of. 0 elsewhere. It sits where the
+    // struct had padding, so programs translated without it keep their keys and stored entries.
+    u8 ps_quad_mask;
     // Pixel shaders: the number type of each render target the pipeline is made for, 2 bits per target (0
     // float, unorm or snorm; 1 unsigned integer; 2 signed integer). 32-bit exports carry an integer target's
     // bits, which its output is declared as: a float output to an integer target is converted by value.
@@ -344,9 +350,12 @@ enum ShadowElement : u32 {
 // its title memory, which the desktop structure leaves unused; a bottom-level structure's in memory of their
 // own that title code reads at title GPU addresses no title memory has (gpu/rt_structures.h), as a loaded
 // structure's title memory holds the console's own nodes:
-// - top-level structures: a zeroed header of SHADER_RT_INSTANCE_NODE_BYTES, then instance i's node at
-//   (i + 1) times that: the transform, the InstanceID and mask dword, the hit group contribution and flags
-//   dword, 0, the address >> 8 of its bottom-level structure's nodes, the inverse transform, then i;
+// - top-level structures: a header of SHADER_RT_INSTANCE_NODE_BYTES, zero but for the root node pointer at
+//   SHADER_RT_ROOT_OFFSET (SHADER_RT_ROOT_POINTER: title code walks a structure only if its root pointer
+//   is positive; lifted walks never read the node it names, a box node's type past the header), then
+//   instance i's node at (i + 1) times that: the transform, the InstanceID and mask dword, the hit group
+//   contribution and flags dword, 0, the address >> 8 of its bottom-level structure's nodes, the inverse
+//   transform, then i;
 // - bottom-level structures (nodes of SHADER_RT_NODE_BYTES): a zeroed header node (which title code reads
 //   as an unscaled structure), from SHADER_RT_NODE_BYTES a dword per geometry, the node index of its first
 //   triangle's node, then a node per triangle of each geometry in order (a pointer type of 0): its vertices
@@ -357,9 +366,12 @@ enum ShadowElement : u32 {
 #define SHADER_RT_NODE_BYTES          64u
 #define SHADER_RT_INSTANCE_NODE_BYTES 128u
 #define SHADER_RT_INSTANCE_TYPE       6u
+#define SHADER_RT_ROOT_OFFSET            48u
+#define SHADER_RT_ROOT_POINTER           ((SHADER_RT_INSTANCE_NODE_BYTES / 8) | 5u)
 #define SHADER_RT_LEAF_ORDER          1u
 #define SHADER_DIRECTORY_DESCRIPTORS     0xFFFFu
 #define SHADER_DIRECTORY_SPACE           104
+#define SHADER_QUAD_MASK_SPACE           105 // b0: a draw's per-pixel quad sample mask (ShaderInfo::ps_quad_mask)
 #define SHADER_DIRECTORY_PAGE_SHIFT      16
 #define SHADER_DIRECTORY_GRANULE_SHIFT   31
 #define SHADER_DIRECTORY_GRANULES        512 // title GPU addresses below 1 TiB

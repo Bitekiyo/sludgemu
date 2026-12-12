@@ -1146,6 +1146,109 @@ static void find_mask(Scan& s, RtQuery& q) {
     }
 }
 
+// Title memory reads inside a region's loop: what any-hit code (or intersection code) the query's loop holds
+// reads. The walk itself reads only the structure's nodes (global loads) and its LDS stack.
+static u32 title_accesses(const Program& p, const RtFlow& f, u32 loop) {
+    u32 count = 0;
+    for (u32 b = 0; b < p.block_count; b++)
+        if (rt_loop_holds(f, loop, b))
+            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+                const RdnaInst& in = p.insts[i];
+                count += in.enc == ENC_MUBUF || in.enc == ENC_MTBUF ||
+                         (in.enc == ENC_MIMG && !is_intersection(in.op)) ||
+                         (in.enc == ENC_SMEM && in.op >= OP_S_BUFFER_LOAD_DWORD &&
+                          in.op <= OP_S_BUFFER_LOAD_DWORDX16);
+            }
+    return count;
+}
+
+// Whether instructions [first, at) of the program write `reg`.
+static bool written_between(const RtAnalysis& a, u32 reg, u32 first, u32 at) {
+    for (u32 i = first; i < at; i++)
+        if (reg_has(a.writes[i], reg))
+            return true;
+    return false;
+}
+
+// Whether a ShortStack region can take fed nodes (see RtQuery::feed): its intersection's block computes the
+// intersection's address from the node pointer and the base as they are where the block starts, and no path
+// through one iteration comes back to that block but through the header (the code before it, the stack's
+// pop, is what feeding leaves out).
+static void find_feed(const Translator& t, const RtAnalysis& a, RtQuery& q) {
+    const Program& p = t.program;
+    const RtFlow& f = a.flow;
+    q.title_accesses = title_accesses(p, f, q.loop);
+    if (q.failure[0] || !q.title_accesses || q.variant != RT_VARIANT_SHORT_STACK || q.ix_count != 1)
+        return;
+    const RdnaInst& ix = p.insts[q.ix[0]];
+    u32 block = p.block_of[q.ix[0]];
+    u32 first = p.blocks[block].first;
+    if (block == q.header || q.node_reg[0] == ~0u || p.block_of[q.node_at[0]] != block ||
+        written_between(a, q.node_reg[0], first, q.node_at[0]))
+        return;
+    // The base: the add's other operand, a 64-bit shift in this block of a register pair from before it.
+    const RdnaInst& add = p.insts[q.node_at[0]];
+    u32 base = ~0u;
+    for (u32 j = 0; j < 2 && base == ~0u; j++) {
+        u32 reg = operand_register(add.src[j]);
+        if (reg == ~0u || reg == q.node_reg[0])
+            continue;
+        for (u32 i = q.node_at[0]; i-- > first;) {
+            if (!reg_has(a.writes[i], reg))
+                continue;
+            const RdnaInst& shift = p.insts[i];
+            u32 shifted = shift.op == OP_V_LSHLREV_B64 ? operand_register(shift.src[1]) : ~0u;
+            if (shifted != ~0u && shifted >= REG_VGPR(0) && !written_between(a, shifted, first, i))
+                base = shifted;
+            break;
+        }
+    }
+    if (base == ~0u)
+        return;
+    // No way back into the block within an iteration: blocks reached from it without passing the header.
+    u8* seen = (u8*)calloc(p.block_count, 1);
+    u32* stack = (u32*)malloc(p.block_count * sizeof(u32));
+    if (!seen || !stack) {
+        free(seen);
+        free(stack);
+        return;
+    }
+    u32 top = 0;
+    stack[top++] = block;
+    seen[block] = 1;
+    bool back = false;
+    while (top && !back) {
+        u32 b = stack[--top];
+        for (u32 k = 0; k < 2; k++) {
+            s32 next = p.blocks[b].next[k];
+            if (next < 0 || (u32)next == q.header || !rt_loop_holds(f, q.loop, (u32)next))
+                continue;
+            if ((u32)next == block)
+                back = true;
+            if (!seen[next]) {
+                seen[next] = 1;
+                stack[top++] = (u32)next;
+            }
+        }
+    }
+    free(seen);
+    free(stack);
+    if (back)
+        return;
+    q.feed_block = block;
+    q.feed_node = (u16)q.node_reg[0];
+    q.feed_base = (u16)base;
+    q.feed_tmax = (u16)ix_address(ix, 2);
+    for (u32 k = 0; k < 9; k++) {
+        u32 reg = ix_address(ix, 3 + k);
+        if (reg == ~0u)
+            return;
+        q.feed_ray[k] = (u16)reg;
+    }
+    q.feed_result = (u16)REG_VGPR(ix.dst[0].reg);
+    q.feed = q.feed_tmax != 0xFFFF;
+}
+
 // Liveness with each traversal region as one node: it reads its inputs, and everything live after it
 // (what it writes keeps its value from before on misses, the rest passes through), and its own blocks
 // read nothing else. Vector writes count as whole writes elsewhere, as if EXEC held every lane that
@@ -1384,6 +1487,7 @@ bool rt_analyze(const Translator& t, RtAnalysis& a) {
             continue;
         scan_begin(s, t, a, q.loop);
         find_outputs(s, a, q, a.live);
+        find_feed(t, a, q);
     }
     return true;
 }
@@ -1467,6 +1571,8 @@ void rt_report(const Translator& t, Text& out) {
                     }
             if (title)
                 out.put(" AHS(%u)", title);
+            if (q.feed)
+                out.put(" FEED");
         }
         if (q.failure[0])
             out.put(" FAIL: %s", q.failure);

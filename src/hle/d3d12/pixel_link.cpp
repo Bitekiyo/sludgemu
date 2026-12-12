@@ -132,6 +132,58 @@ static bool needs_placeholders(u32 read_attrs, u32 exported) {
     return (exported & below_mask & ~read_attrs) != 0;
 }
 
+// The exporter's output register holding the value pixel input register `row` reads: the output of the
+// same semantic as every input in that register (the console runtime links by semantic). -1 if there is
+// none, or the register's inputs come from different output registers.
+static int linked_output_row(const ConsoleContainerShader& exporter, const ConsoleContainerShader& ps,
+                             u8 row) {
+    int found = -1;
+    for (u32 k = 0; k < ps.input_count; k++) {
+        const ContainerInput& in = ps.inputs[k];
+        if (in.reg != row)
+            continue;
+        int out_row = -1;
+        for (u32 j = 0; j < exporter.output_count && out_row < 0; j++)
+            if (exporter.outputs[j].semantic_index == in.semantic_index &&
+                _stricmp(exporter.outputs[j].semantic, in.semantic) == 0)
+                out_row = exporter.outputs[j].reg;
+        if (out_row < 0 || (found >= 0 && found != out_row))
+            return -1;
+        found = out_row;
+    }
+    return found;
+}
+
+// The link the console runtime makes, from the slots both compilers laid out (ContainerSlot): each
+// attribute the pixel shader reads holds an input register, whose semantic names an output register, which
+// one parameter export holds (as the first of a pair where values are packed in 16-bit halves). False when
+// the stage data doesn't say (older objects) or names a slot nothing matches; the signatures decide then.
+static bool link_by_slots(const ConsoleContainerShader& exporter, const ConsoleContainerShader& ps,
+                          u32 read_attrs, u8 link[32], bool* moved) {
+    if (!ps.slot_count || !exporter.slot_count)
+        return false;
+    memset(link, 0, 32);
+    *moved = false;
+    for (u32 a = 0; a < 32; a++) {
+        if (!((read_attrs >> a) & 1u))
+            continue;
+        const ContainerSlot* attr = nullptr;
+        for (u32 k = 0; k < ps.slot_count && !attr; k++)
+            if (ps.slots[k].slot == a)
+                attr = &ps.slots[k];
+        int out_row = attr ? linked_output_row(exporter, ps, attr->row) : -1;
+        const ContainerSlot* param = nullptr;
+        for (u32 k = 0; k < exporter.slot_count && !param && out_row >= 0; k++)
+            if (exporter.slots[k].row == out_row)
+                param = &exporter.slots[k];
+        if (!param || param->slot >= 32 || param->pack2 != attr->pack2)
+            return false;
+        link[a] = (u8)(param->slot + 1u);
+        *moved |= param->slot != a;
+    }
+    return true;
+}
+
 void console_link_pixel_inputs(const ConsoleContainerShader& exporter, const ConsoleContainerShader& ps,
                                ShaderInfo* info) {
     u8 sig_link[32] = {};
@@ -178,6 +230,14 @@ void console_link_pixel_inputs(const ConsoleContainerShader& exporter, const Con
     u32 read_attrs = scan_pixel_attrs(ps.code, ps.code_size, ps_mask, &ps_f16, &ps_f16_high);
     if (!read_attrs || !exported)
         return;
+
+    u8 slot_link[32];
+    bool slot_moved;
+    if (link_by_slots(exporter, ps, read_attrs, slot_link, &slot_moved)) {
+        if (slot_moved || needs_placeholders(read_attrs, exported))
+            memcpy(info->ps_input_param, slot_link, sizeof(slot_link));
+        return;
+    }
 
     u32 osg_live = count_live_registers(exporter.outputs, exporter.output_count, false);
     u32 isg_live = count_live_registers(ps.inputs, ps.input_count, true);

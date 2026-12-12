@@ -17,11 +17,12 @@
 
 // A built program: its DXIL and what pipelines need to know about it.
 struct ShaderBinary {
-    void* dxil; // malloc'ed, unless borrowed
+    void* dxil; // payload shown to consumers; may lie inside the dxil_owner allocation
+    // Allocation owning `dxil` (a whole read record buffer, or a sole malloc'ed payload), freed by
+    // shader_binary_free / shrink release. nullptr when intern-table-owned (dxil_interned in
+    // ShaderProgram) or not owned at all (COM blob / static test data). Never free `dxil` directly.
+    void* dxil_owner;
     usize dxil_size;
-    // `dxil` lies in the cache's mapped program pack (read-only; valid while the cache is open):
-    // not freed, and the pages stay file-backed, so the system can drop them under memory pressure.
-    bool dxil_borrowed;
     u32 vertex_element_mask;
     u32 element_format[SHADER_MAX_VERTEX_ELEMENTS];
     u32 ps_target_mask;
@@ -37,10 +38,9 @@ struct ShaderBinary {
 // made; the cache then stays closed and every call misses. Without `records`, the record log isn't
 // opened (processes that only load programs leave it to the one running the title).
 bool shader_cache_open(const wchar_t* root, u64 generation, bool records = true);
-// Binaries loaded with borrowed DXIL must be released before this.
 void shader_cache_close();
 
-// Frees the binary's DXIL unless it is borrowed.
+// Frees the binary's owned DXIL.
 void shader_binary_free(ShaderBinary* b);
 
 // The folder in use (with a trailing backslash), or an empty string while closed; the root it is in

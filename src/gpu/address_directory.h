@@ -59,11 +59,16 @@ void gpu_directory_set(u64 address, ID3D12Resource* buffer, u64 offset);
 // memory holds. Removed with the heap; its pages then read nothing until the page tables route them again.
 void gpu_directory_add_descriptors(u64 address, u64 bytes);
 void gpu_directory_remove_descriptors(u64 address);
-// Top-level acceleration structures: title structure `address` (256-byte aligned) traces the desktop
-// structure at GPU address `location` from the next gpu_directory_record on (0 `location`: no longer, its
-// rays miss). A changed structure gets a new view; the old one stays as it was until work submitted until
-// now is done. False (logged once) when the table or the views are full: the structure's rays miss.
-bool gpu_directory_set_structure(u64 address, u64 location);
+// Top-level acceleration structures: records on `list` the change of title structure `address`'s (256-byte
+// aligned) table entry, from which point of the list's queue on its rays trace the desktop structure at
+// GPU address `location` (0: none, they miss): in queue order, after the work recorded before is done, so
+// that no ray traces a structure before it is built, or one dropped before the title stopped tracing it
+// (an upload of the table would land where it lands). A changed entry names a new view; the call returns
+// the old one (0 if none), for gpu_directory_release_structure_view once the list is submitted (it stays
+// as it was until the GPU is done with the work submitted until then). The structure's rays miss (logged
+// once) when the table or the views are full.
+u32 gpu_directory_record_structure(ID3D12GraphicsCommandList2* list, u64 address, u64 location);
+void gpu_directory_release_structure_view(u32 view);
 
 // Bottom-level acceleration structures: a table after the blocks, of GPU_DIRECTORY_BOTTOM_ENTRIES entries of
 // GPU_DIRECTORY_BOTTOM_ENTRY_DWORDS dwords: the title structure address, the desktop structure address and

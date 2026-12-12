@@ -21,6 +21,17 @@ struct ContainerInput {
 
 #define CONTAINER_MAX_INPUTS 32
 
+// How the console compiler laid out a stage's interpolated values in hardware slots (its stage data): a
+// pixel shader's attribute, or a vertex or mesh shader's parameter export, holding signature register
+// `row`. The compiler packs 16-bit values: a slot may hold two registers' values as 16-bit halves
+// (`pack2`; for attributes, `row2` is the second register). Slots aren't in register order.
+struct ContainerSlot {
+    u8 slot; // attribute (v_interp attr<slot>) or parameter (exp param<slot>)
+    u8 row;
+    u8 row2;
+    bool pack2;
+};
+
 struct ConsoleContainerShader {
     u8* object; // the decompressed shader object (owned: console_container_close)
     u32 object_size;
@@ -48,6 +59,10 @@ struct ConsoleContainerShader {
     // out).
     u8 output_count;
     ContainerInput outputs[CONTAINER_MAX_INPUTS];
+    // Pixel shaders: their attributes; vertex and mesh shaders: their parameter exports (0 if the stage
+    // data doesn't list them).
+    u8 slot_count;
+    ContainerSlot slots[CONTAINER_MAX_INPUTS];
 };
 
 // Where the driver's fetch subroutine leaves vertex shader inputs: four VGPRs per input register,

@@ -1077,12 +1077,20 @@ static void dump_failed_pso_blob(u64 pso_key, const char* stage, u64 prog_key, c
 static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
                                           ID3D12RootSignature* signature, u64 key, HRESULT* result,
                                           PipelineOrigin* origin) {
+    // Quad sample mask variants draw with the pixel program translated for them (ready before they're built).
+    ShaderProgram* psprog = o.quad_mask ? pso->quad_program : pso->programs[1];
+    if (o.quad_mask && (!psprog || psprog->state != PROGRAM_READY)) {
+        LOG_W("d3d12", "a quad sample mask variant of pipeline %p is built before its pixel program (%s)",
+              (const void*)pso, psprog ? "not ready" : "none");
+        *result = E_FAIL;
+        return nullptr;
+    }
     const ShaderBinary* firstp = shader_program_binary_lock(pso->programs[0]);
-    const ShaderBinary* psp = pso->programs[1] ? shader_program_binary_lock(pso->programs[1]) : nullptr;
-    if (!firstp || (pso->programs[1] && !psp)) {
+    const ShaderBinary* psp = psprog ? shader_program_binary_lock(psprog) : nullptr;
+    if (!firstp || (psprog && !psp)) {
         // binary_lock returns with the lock held even on failure: release both unconditionally.
-        if (pso->programs[1])
-            shader_program_binary_unlock(pso->programs[1]);
+        if (psprog)
+            shader_program_binary_unlock(psprog);
         shader_program_binary_unlock(pso->programs[0]);
         *result = E_FAIL; // its DXIL is gone (logged)
         return nullptr;
@@ -1094,8 +1102,8 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
         gs = shader_rect_list_gs(first.vs_param_mask);
         if (!gs) {
             shader_program_binary_unlock(pso->programs[0]);
-            if (pso->programs[1])
-                shader_program_binary_unlock(pso->programs[1]);
+            if (psprog)
+                shader_program_binary_unlock(psprog);
             *result = E_FAIL;
             return nullptr;
         }
@@ -1108,10 +1116,10 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
         LOG_W("d3d12", "driver crashed compiling %s pipeline (%s %016llx ps %016llx); retrying via HLSL/DXC",
               pso->mesh ? "mesh" : "graphics", pso->mesh ? "ms" : "vs",
               (unsigned long long)pso->programs[0]->key,
-              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+              psprog ? (unsigned long long)psprog->key : 0ull);
         ShaderBinary fb_first = {}, fb_ps = {};
         bool got_first = shader_program_compile_hlsl(pso->programs[0], &fb_first);
-        bool got_ps = pso->programs[1] && shader_program_compile_hlsl(pso->programs[1], &fb_ps);
+        bool got_ps = psprog && shader_program_compile_hlsl(psprog, &fb_ps);
         if (got_first || got_ps) {
             const ShaderBinary& use_first = got_first ? fb_first : first;
             const ShaderBinary* use_ps = got_ps ? &fb_ps : ps;
@@ -1127,14 +1135,14 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
               "creating a translated %s pipeline failed (0x%08lx): key %016llx %s %016llx (%zu B) ps %016llx (%zu B)",
               pso->mesh ? "mesh" : "graphics", (unsigned long)hr, (unsigned long long)key,
               pso->mesh ? "ms" : "vs", (unsigned long long)pso->programs[0]->key, first.dxil_size,
-              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull, ps ? ps->dxil_size : 0);
+              psprog ? (unsigned long long)psprog->key : 0ull, ps ? ps->dxil_size : 0);
         dump_failed_pso_blob(key, pso->mesh ? "ms" : "vs", pso->programs[0]->key, first.dxil, first.dxil_size);
-        if (ps && pso->programs[1])
-            dump_failed_pso_blob(key, "ps", pso->programs[1]->key, ps->dxil, ps->dxil_size);
+        if (ps && psprog)
+            dump_failed_pso_blob(key, "ps", psprog->key, ps->dxil, ps->dxil_size);
     }
     shader_program_binary_unlock(pso->programs[0]);
-    if (pso->programs[1])
-        shader_program_binary_unlock(pso->programs[1]);
+    if (psprog)
+        shader_program_binary_unlock(psprog);
     return desktop;
 }
 
@@ -1198,6 +1206,8 @@ static PipelineOutputs variant_key(const ConsolePipelineState* pso, const Pipeli
     if (pso->mesh)
         key.rect_list = 0; // the mesh shader decides what it draws
     const ShaderProgram* ps = pso->programs[1];
+    if (!ps)
+        key.quad_mask = 0;
     if (!pso->fixed.depth_stencil.DepthEnable && !pso->fixed.depth_stencil.StencilEnable &&
         !(ps && ps->binary.ps_writes_depth))
         key.depth_format = DXGI_FORMAT_UNKNOWN;
@@ -1855,11 +1865,12 @@ static void cold_compile_promote(const PipelineVariant* v) {
 // shader workers stay free for fast translations and cached pipeline loads.
 static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool urgent, bool remember,
                           bool count_ahead, bool allow_defer) {
-    // The programs' inline samplers go to the root signature, each stage's for that stage.
+    // The programs' inline samplers go to the root signature, each stage's for that stage (a quad sample
+    // mask variant's pixel program is the one translated for it).
     SamplerSet sets[2];
     u32 set_count = 0;
     for (u32 i = 0; i < 2; i++) {
-        const ShaderProgram* p = pso->programs[i];
+        const ShaderProgram* p = i == 1 && v->outputs.quad_mask ? pso->quad_program : pso->programs[i];
         if (p && p->binary.sampler_count)
             sets[set_count++] = {p->binary.samplers, p->binary.sampler_count,
                                  pso->compute ? D3D12_SHADER_VISIBILITY_ALL
@@ -1869,10 +1880,12 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
     }
     ID3DBlob* serialized = nullptr;
     ID3D12RootSignature* signature =
-        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+        console_root_signature_desktop(pso->root_signature, sets, set_count, v->outputs.quad_mask != 0, &serialized);
     if (signature && serialized && pso->compute)
         note_compute_pipeline(pso, serialized, 0);
     if (!signature) {
+        if (v->outputs.quad_mask) // the base signature failing is reported where pipelines are created
+            LOG_W("d3d12", "pipeline %p: no root signature for its quad sample mask variant", (const void*)pso);
         finish_variant(v, nullptr, nullptr);
         if (count_ahead)
             compute_ahead_done(pso);
@@ -2070,27 +2083,65 @@ static void begin_wait(ShaderWait* wait, bool* begun, bool dispatch) {
 
 // Waits for the programs, within the wait. Both are asked for before waiting for either: they build at
 // once, on two workers.
+static ShaderWaitResult wait_program(const ConsolePipelineState* pso, ShaderProgram* p, ShaderWait* wait,
+                                     bool* begun) {
+    if (!p || p->state == PROGRAM_READY)
+        return SHADER_WAIT_READY;
+    if (p->state == PROGRAM_FAILED)
+        return SHADER_WAIT_FAILED;
+    if (p->wait_ran_out && !pso->compute) // dispatches wait for good (see shader_schedule.h)
+        return SHADER_WAIT_LATE;
+    begin_wait(wait, begun, pso->compute);
+    ProfActivityGuard act("wait_program", p->key);
+    u64 wt0 = prof_now_qpc();
+    ShaderWaitResult r = shader_program_wait(p, wait->deadline_us);
+    prof_record(PROF_WAIT_PROGRAM, prof_qpc_to_us(prof_now_qpc() - wt0), p->key, "wait", "wait_program");
+    return r;
+}
+
 static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wait, bool* begun) {
     for (u32 i = 0; i < 2; i++)
         if (pso->programs[i])
             shader_program_hurry(pso->programs[i]);
     for (u32 i = 0; i < 2; i++) {
-        ShaderProgram* p = pso->programs[i];
-        if (!p || p->state == PROGRAM_READY)
-            continue;
-        if (p->state == PROGRAM_FAILED)
-            return SHADER_WAIT_FAILED;
-        if (p->wait_ran_out && !pso->compute) // dispatches wait for good (see shader_schedule.h)
-            return SHADER_WAIT_LATE;
-        begin_wait(wait, begun, pso->compute);
-        ProfActivityGuard act("wait_program", p->key);
-        u64 wt0 = prof_now_qpc();
-        ShaderWaitResult r = shader_program_wait(p, wait->deadline_us);
-        prof_record(PROF_WAIT_PROGRAM, prof_qpc_to_us(prof_now_qpc() - wt0), p->key, "wait", "wait_program");
+        ShaderWaitResult r = wait_program(pso, pso->programs[i], wait, begun);
         if (r != SHADER_WAIT_READY)
             return r;
     }
     return SHADER_WAIT_READY;
+}
+
+// The pixel program of quad sample mask variants (ShaderInfo::ps_quad_mask): the pixel program's code
+// translated for them, asked for on first need (nullptr, logged, if it can't be).
+static ShaderProgram* quad_program(ConsolePipelineState* pso) {
+    if (pso->quad_asked)
+        return pso->quad_program;
+    AcquireSRWLockExclusive(&pso->lock);
+    if (!pso->quad_asked) {
+        ShaderProgram* ps = pso->programs[1];
+        if (ps) {
+            ShaderInfo info = ps->info;
+            info.ps_quad_mask = 1;
+            pso->quad_program = shader_program_with_info(ps, info);
+        }
+        MemoryBarrier();
+        pso->quad_asked = 1;
+    }
+    ReleaseSRWLockExclusive(&pso->lock);
+    return pso->quad_program;
+}
+
+bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso) {
+    if (pso && pso->twin)
+        pso = pso->twin;
+    if (!pso || pso->compute || !pso->programs[1])
+        return false;
+    ShaderProgram* q = quad_program(pso);
+    if (q && q->state != PROGRAM_FAILED)
+        return true;
+    LOG_W_ONCE("d3d12", "a pixel program can't be translated for per-pixel quad sample masks; draws under them "
+                        "keep every pixel any mask keeps");
+    return false;
 }
 
 // Screen passes: full-screen draws (no vertex input, no depth test, render targets, triangles), which titles
@@ -2135,6 +2186,14 @@ static PipelineVariant* wait_screen_pass(ConsolePipelineState* pso, const Pipeli
         if (p->state != PROGRAM_READY && shader_program_wait(p, deadline) != SHADER_WAIT_READY)
             return nullptr;
     }
+    if (outputs && outputs->quad_mask && pso->programs[1]) {
+        ShaderProgram* q = quad_program(pso);
+        if (!q)
+            return nullptr;
+        shader_program_hurry(q);
+        if (q->state != PROGRAM_READY && shader_program_wait(q, deadline) != SHADER_WAIT_READY)
+            return nullptr;
+    }
     PipelineOutputs key = variant_key(pso, outputs);
     PipelineVariant* v = find_variant(pso, key);
     if (!v)
@@ -2156,6 +2215,12 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
     ShaderWait wait = {};
     bool begun = false;
     ShaderWaitResult r = wait_programs(pso, &wait, &begun);
+    if (r == SHADER_WAIT_READY && outputs && outputs->quad_mask && pso->programs[1]) {
+        ShaderProgram* q = quad_program(pso);
+        if (q)
+            shader_program_hurry(q);
+        r = q ? wait_program(pso, q, &wait, &begun) : SHADER_WAIT_FAILED;
+    }
     PipelineVariant* v = nullptr;
     if (r == SHADER_WAIT_READY) {
         PipelineOutputs key = variant_key(pso, outputs);
@@ -2423,7 +2488,9 @@ static void append_record_job(void* context) {
 
 // A variant made for a draw (on the worker that made it), or one the title is stalled on (`stalled`).
 static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key, bool stalled) {
-    if (!pso->identity)
+    // Variants built ahead get only the pipeline's own programs: quad sample mask variants, whose pixel
+    // program is made on first need, are made for draws (from the pipeline store once the warm-up has them).
+    if (!pso->identity || key.quad_mask)
         return;
     AcquireSRWLockExclusive(&g_known_lock);
     bool added = known_add(pso->identity, key);
@@ -2509,7 +2576,7 @@ static void note_compute_pipeline_now(ConsolePipelineState* pso, u32 flags) {
     if (p && p->binary.sampler_count)
         sets[set_count++] = {p->binary.samplers, p->binary.sampler_count, D3D12_SHADER_VISIBILITY_ALL};
     ID3DBlob* serialized = nullptr;
-    console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+    console_root_signature_desktop(pso->root_signature, sets, set_count, false, &serialized);
     if (serialized)
         note_compute_pipeline(pso, serialized, 0, flags);
 }
@@ -2598,8 +2665,9 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
     r.identity = pso->identity;
     r.signature = book_hash(signature->GetBufferPointer(), signature->GetBufferSize());
     for (u32 i = 0; i < 2; i++) {
-        r.programs[i] = pso->programs[i] ? pso->programs[i]->key : 0;
-        r.code_sizes[i] = pso->programs[i] ? pso->programs[i]->code_size : 0;
+        const ShaderProgram* p = i == 1 && outputs.quad_mask ? pso->quad_program : pso->programs[i];
+        r.programs[i] = p ? p->key : 0;
+        r.code_sizes[i] = p ? p->code_size : 0;
     }
     r.flags = pso->mesh ? RECIPE_MESH : 0;
     r.driver_ms = driver_ms;
@@ -2726,7 +2794,7 @@ static void prepare_job(void* context) {
                                                   : D3D12_SHADER_VISIBILITY_VERTEX};
         }
         ID3DBlob* serialized = nullptr;
-        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+        console_root_signature_desktop(pso->root_signature, sets, set_count, false, &serialized);
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
             u64 key = store_key(pso, job->outputs[i], serialized);
@@ -2780,11 +2848,14 @@ static void prepare_job(void* context) {
 
 // The formats the pipeline book's recipes of `identity` were drawn with, after the `count` in `outputs`
 // (KNOWN_PER_PIPELINE at most, none twice). The book carries over to new translator builds, where the
-// shader cache's record log of variants drawn starts empty. Returns the new count.
+// shader cache's record log of variants drawn starts empty. Quad sample mask variants are left to draws
+// (see remember_variant). Returns the new count.
 static u32 add_book_outputs(u64 identity, PipelineOutputs* outputs, u32 count) {
     PipelineOutputs book[KNOWN_PER_PIPELINE];
     u32 found = pipeline_book_recipe_outputs(identity, book, KNOWN_PER_PIPELINE);
     for (u32 i = 0; i < found && count < KNOWN_PER_PIPELINE; i++) {
+        if (book[i].quad_mask)
+            continue;
         bool seen = false;
         for (u32 k = 0; k < count && !seen; k++)
             seen = memcmp(&outputs[k], &book[i], sizeof(book[i])) == 0;

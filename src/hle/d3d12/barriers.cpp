@@ -444,8 +444,11 @@ struct DumpCandidate {
     D3D12_BARRIER_LAYOUT title_after;
 };
 
+// Layouts work writes a texture in: leaving one for a read layout ends a pass that wrote it (copies and
+// resolves included: titles copy targets into textures the CPU reads).
 static bool writes_texture(D3D12_BARRIER_LAYOUT l) {
     return l == D3D12_BARRIER_LAYOUT_RENDER_TARGET || l == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ||
+           l == D3D12_BARRIER_LAYOUT_COPY_DEST || l == D3D12_BARRIER_LAYOUT_RESOLVE_DEST ||
            l == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS || l == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
            l == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
 }

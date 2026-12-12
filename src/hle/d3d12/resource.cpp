@@ -48,18 +48,24 @@ static const ConsoleClass k_resource_class = {"ID3D12Resource", k_resource_iids,
 static void* const* g_resource_table = nullptr;
 
 bool console_translate_gpu_address(u64 address, u64 size, GpuAccess access, u64* desktop_address) {
+    // The returned VA may be baked into state that outlives this call without a segment reference:
+    // escaped disposition atomically with the exact window returned (retained until mapping change).
     GpuAddress a;
-    if (!gpu_translate(address, size, access, &a))
+    if (!gpu_translate(address, size, access, &a, nullptr, true))
         return false;
     *desktop_address = a.desktop_address;
+    if (!a.permanent && a.buffer)
+        a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     return true;
 }
 
 bool console_translate_coherent(u64 address, u64 size, u64* desktop_address) {
     GpuAddress a;
-    if (!gpu_window_translate(address, size, &a))
+    if (!gpu_window_translate_escaped(address, size, true, &a))
         return false;
     *desktop_address = a.desktop_address;
+    if (!a.permanent && a.buffer)
+        a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     return true;
 }
 
@@ -803,8 +809,9 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         u32 win_before = gpu_window_generation();
         u32 demote_before = gpu_page_tables_demote_generation();
         bool page_table = false;
+        bool cache_took = false;
         GpuAddress a;
-        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table))
+        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true))
             return nullptr;
         if (map_before == (u32) * (const volatile long*)&g_buf_map_epoch &&
             (page_table || (win_before == gpu_window_generation() &&
@@ -817,7 +824,10 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
                                  r->buf_cache_page_table == page_table &&
                                  (page_table || (r->buf_cache_win_gen == win_before &&
                                                  r->buf_cache_demote_gen == demote_before));
+            ID3D12Resource* old_res = r->buf_cache_res;
+            bool old_leased = r->buf_cache_leased;
             r->buf_cache_res = a.buffer;
+            r->buf_cache_leased = !a.permanent && a.buffer != nullptr; // cache takes ownership of a's lease
             r->buf_cache_offset = a.offset;
             r->buf_cache_map_epoch = map_before;
             r->buf_cache_win_gen = win_before;
@@ -828,7 +838,14 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
             u32 done = seq + 2;
             r->buf_cache_seq = done ? done : 2;
             ReleaseSRWLockExclusive(&r->lock);
+            if (old_leased && old_res && old_res != a.buffer)
+                gpu_retire(old_res); // the cache's lease on the overwritten entry
+            if (old_res == a.buffer && !a.permanent && a.buffer)
+                a.buffer->Release(); // duplicate lease: the cache already owns one on this buffer
+            cache_took = true;
         }
+        if (!cache_took && !a.permanent && a.buffer)
+            a.buffer->Release(); // exact window already escaped by gpu_translate(escape_window=true)
         *offset = a.offset;
         return a.buffer;
     }
@@ -860,6 +877,8 @@ static void resource_destroy(void* object) {
     gpu_retire(r->texture);
     gpu_retire(r->depth_twin);
     gpu_retire(r->stencil_twin);
+    if (r->buf_cache_leased && r->buf_cache_res)
+        gpu_retire(r->buf_cache_res); // the cache's lease on a private window buffer
     gpu_retire(r->twin_through);
     gpu_slots_free(r->slots); // handed out again once the GPU is done with the texture
     if (r->owned_memory)
@@ -1990,10 +2009,10 @@ void console_memory_report(const char* why) {
         u32 alloc_n = 0, alloc_desktop = 0, rep_n = 0, prog_n = 0;
         u64 alloc_scratch = 0, alloc_upload = 0;
         u64 rep_lazy = 0, rep_nonlazy = 0;
-        u64 dxil_owned = 0, dxil_borrowed = 0, prog_code = 0;
+        u64 dxil_owned = 0, prog_code = 0;
         console_command_allocator_usage(&alloc_n, &alloc_desktop, &alloc_scratch, &alloc_upload);
         gpu_window_replaced_stats(&rep_n, &rep_lazy, &rep_nonlazy);
-        shader_programs_memory_usage(&prog_n, &dxil_owned, &dxil_borrowed, &prog_code);
+        shader_programs_memory_usage(&prog_n, &dxil_owned, &prog_code);
         LOG_I("d3d12", "memory:   view records %llu MiB of chunks (live %llu, high-water %llu)",
               (unsigned long long)(rec_bytes >> 20), (unsigned long long)rec_live,
               (unsigned long long)rec_hw);
@@ -2002,13 +2021,13 @@ void console_memory_report(const char* why) {
         gpu_tile_class_usage(&tex_used, &tex_reserved, &tex_reclaimed);
         LOG_I("d3d12",
               "memory:   details: allocators %u (desktop %u, scratch %llu MiB VRAM, upload %llu MiB shared); "
-              "replaced windows %u (lazy %llu MiB, non-lazy %llu MiB); "
-              "shaders %u (owned DXIL %llu MiB, pack-borrowed %llu MiB, guest code %llu MiB); "
+              "replaced windows kept (escaped) %u (lazy %llu MiB, non-lazy %llu MiB); "
+              "shaders %u (owned DXIL %llu MiB, guest code %llu MiB); "
               "tex tiles %llu / %llu MiB (reclaimed %u heaps)",
               alloc_n, alloc_desktop, (unsigned long long)(alloc_scratch >> 20),
               (unsigned long long)(alloc_upload >> 20), rep_n, (unsigned long long)(rep_lazy >> 20),
               (unsigned long long)(rep_nonlazy >> 20), prog_n, (unsigned long long)(dxil_owned >> 20),
-              (unsigned long long)(dxil_borrowed >> 20), (unsigned long long)(prog_code >> 20),
+              (unsigned long long)(prog_code >> 20),
               (unsigned long long)(tex_used >> 20), (unsigned long long)(tex_reserved >> 20), tex_reclaimed);
     }
     LOG_I("d3d12",

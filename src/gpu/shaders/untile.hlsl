@@ -12,9 +12,11 @@
 // elements) for 1 and 2-byte elements, so every store is a whole dword.
 
 // Built with RETILE_UINT or RETILE_FLOAT, it goes the other way (cs_retile): mip 0 of slice 0 of a desktop
-// texture, read through a view of its own format (unsigned integers, or floats with 32-bit channels whose
-// bits are kept), is written into title memory where the console layout puts each element. For CPU reads
-// of textures the GPU writes (hle/d3d12/target_readback.h); elements of 4 bytes and more only.
+// texture, read through a view of its own format (unsigned integers or floats), is written into title
+// memory where the console layout puts each element, its channels encoded back into the format's bits
+// (`units` holds the encoding: RETILE_* below). For CPU reads of textures the GPU writes
+// (hle/d3d12/target_readback.h). One thread per element; elements under 4 bytes share dwords with
+// others, so they are merged into their dword atomically.
 
 #if defined(RETILE_UINT) || defined(RETILE_FLOAT)
 #define RETILE
@@ -40,7 +42,7 @@ struct Params {
     uint slice_stride;    // volumes: bytes from one block slice to the next
     uint block_xor;
     uint tail;            // x | y << 10 | z << 20
-    uint units;           // per destination row: elements, or dwords for small elements
+    uint units;           // per destination row: elements, or dwords for small elements (cs_retile: encoding)
     uint4 bits[5];        // 16-bit patterns: x bits 0-13, y bits 14-27, z bits 28-39
 };
 
@@ -86,6 +88,24 @@ uint4 texel(uint x, uint y) {
 }
 #endif
 
+// The encoding (Params::units for cs_retile; RetileFormat in gpu/texture_untile.h): channels in bits 0-3,
+// bits per channel (8, 16 or 32) in bits 4-9, how a channel's bits come from its texel value in bits 12-15.
+#define RETILE_BITS    0 // the value's bits (unsigned integer views; floats of 32-bit channels)
+#define RETILE_UNORM   1
+#define RETILE_SNORM   2
+#define RETILE_FLOAT16 3
+
+uint encode_channel(uint value, uint kind, uint mask) {
+    float f = asfloat(value);
+    if (kind == RETILE_UNORM)
+        return (uint)round(saturate(f) * mask);
+    if (kind == RETILE_SNORM)
+        return (uint)(int)round(clamp(f, -1.0, 1.0) * (mask >> 1)) & mask;
+    if (kind == RETILE_FLOAT16)
+        return f32tof16(f);
+    return value & mask;
+}
+
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(64, 1, 1)]
 void cs_retile(uint3 id : SV_DispatchThreadID) {
@@ -93,12 +113,40 @@ void cs_retile(uint3 id : SV_DispatchThreadID) {
         return;
     uint4 v = texel(id.x, id.y);
     uint at = element_address(id.x, id.y, 0);
-    if (p.element_shift == 2)
-        dst.Store(at, v.x);
-    else if (p.element_shift == 3)
-        dst.Store2(at, v.xy);
-    else
-        dst.Store4(at, v);
+    uint channels = p.units & 15, bits = (p.units >> 4) & 63, kind = p.units >> 12;
+    if (bits == 32) {
+        if (channels == 1)
+            dst.Store(at, v.x);
+        else if (channels == 2)
+            dst.Store2(at, v.xy);
+        else
+            dst.Store4(at, v);
+        return;
+    }
+    // 8 and 16-bit channels: packed low channel first, into one or (four 16-bit channels) two dwords.
+    uint mask = (1u << bits) - 1;
+    uint2 packed = 0;
+    for (uint i = 0; i < channels; i++) {
+        uint c = encode_channel(v[i], kind, mask);
+        uint shift = i * bits;
+        if (shift < 32)
+            packed.x |= c << shift;
+        else
+            packed.y |= c << (shift - 32);
+    }
+    uint element_bits = channels * bits;
+    if (element_bits == 64) {
+        dst.Store2(at, packed);
+    } else if (element_bits == 32) {
+        dst.Store(at, packed.x);
+    } else {
+        // 1 or 2 bytes of a dword other threads write the rest of.
+        uint shift = (at & 3) * 8;
+        uint keep = ~(((1u << element_bits) - 1) << shift);
+        uint old;
+        dst.InterlockedAnd(at & ~3u, keep, old);
+        dst.InterlockedOr(at & ~3u, packed.x << shift, old);
+    }
 }
 
 #else

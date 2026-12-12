@@ -378,6 +378,10 @@ struct Translator {
     // The traversal regions and what goes in and out of them (translate_rt.h), for the IR front end, which
     // lifts them onto desktop ray queries.
     RtAnalysis* rt;
+    // Every traversal region is lifted: the structures' memory holds the stand-in nodes builds write (see
+    // SHADER_RT_NODE_BYTES), which reads through the descriptors go to as to any title memory (through
+    // the address directory) rather than reading 0.
+    bool rt_memory;
 
     // Vector writes that may write every lane (see translate_lanes.cpp): per instruction, and for the
     // instruction being emitted. keep_exec_guards turns the analysis off; lane_check_failed: emission

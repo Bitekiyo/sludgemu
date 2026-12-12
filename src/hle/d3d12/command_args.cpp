@@ -24,6 +24,15 @@ bool console_sample_mask_override(u16 mask, u32 pipeline_mask, u32 samples, u16*
     return true;
 }
 
+bool console_quad_sample_mask_per_pixel(u64 quad_mask, u32 samples) {
+    u64 present = samples >= 16 ? 0xFFFFu : (1u << (samples ? samples : 1)) - 1;
+    u64 first = quad_mask & present;
+    for (u32 i = 1; i < 4; i++)
+        if (((quad_mask >> (16 * i)) & present) != first)
+            return true;
+    return false;
+}
+
 D3D12_SHADING_RATE console_shading_rate(u32 rate, bool additional_rates) {
     switch (rate) {
     case D3D12_SHADING_RATE_1X1:

@@ -151,14 +151,16 @@ bool gpu_untile(ID3D12GraphicsCommandList* list, u64 source, const ConsoleSubres
            gpu_untile_dispatch(list, source, a, destination, row_pitch, slice_pitch, nullptr);
 }
 
-bool gpu_retile(ID3D12GraphicsCommandList* list, D3D12_GPU_DESCRIPTOR_HANDLE view, bool float_view,
+bool gpu_retile(ID3D12GraphicsCommandList* list, D3D12_GPU_DESCRIPTOR_HANDLE view, const RetileFormat& format,
                 const ConsoleSubresourceAddressing& a, u64 destination) {
-    if (a.bytes_per_element < 4 || a.base > 0xFFFFFFFFull || a.slice_stride > 0xFFFFFFFFull || !retile_ready())
+    if (a.bytes_per_element != (u32)format.channels * format.channel_bits / 8 || a.base > 0xFFFFFFFFull ||
+        a.slice_stride > 0xFFFFFFFFull || !retile_ready())
         return false;
     UntileParams p;
     make_params(a, 0, 0, &p);
+    p.units = (u32)format.channels | (u32)format.channel_bits << 4 | (u32)format.kind << 12; // the encoding
     list->SetComputeRootSignature(g_retile_signature);
-    list->SetPipelineState(g_retile[float_view ? 1 : 0]);
+    list->SetPipelineState(g_retile[format.float_view ? 1 : 0]);
     list->SetComputeRoot32BitConstants(ROOT_PARAMS, sizeof(p) / 4, &p, 0);
     list->SetComputeRootDescriptorTable(ROOT_SOURCE, view);
     list->SetComputeRootUnorderedAccessView(ROOT_DESTINATION, destination);
