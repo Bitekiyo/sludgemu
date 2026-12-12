@@ -3537,8 +3537,9 @@ bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const 
     // program would read root data the desktop signature doesn't have. The linked parameters of mesh
     // pipelines are narrower than a row, each on a row of its own (ShaderInfo::mesh_param_link), which DXC
     // doesn't keep when it packs HLSL declarations: the IR front end declares them.
+    // Quad sample masks (ShaderInfo::ps_quad_mask) are read by the IR front end only.
     bool unknown_root = info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info);
-    if (unknown_root || mesh_params_linked(info)) {
+    if (unknown_root || mesh_params_linked(info) || info.ps_quad_mask) {
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
@@ -3547,6 +3548,8 @@ bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const 
             snprintf(out->error, sizeof(out->error),
                      "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
                      mesh_user_end(info));
+        else if (info.ps_quad_mask)
+            snprintf(out->error, sizeof(out->error), "a pixel shader under a per-pixel quad sample mask");
         else
             snprintf(out->error, sizeof(out->error), "a program of a mesh pipeline with linked parameters");
         return false;

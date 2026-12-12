@@ -645,6 +645,26 @@ static void release_code(ShaderProgram* p) {
     }
 }
 
+ShaderProgram* shader_program_with_info(ShaderProgram* p, const ShaderInfo& info) {
+    u8* code = nullptr;
+    u32 size = 0;
+    AcquireSRWLockShared(&g_code_lock);
+    if (p->code && (code = (u8*)malloc(p->code_size)) != nullptr) {
+        memcpy(code, p->code, p->code_size);
+        size = p->code_size;
+    }
+    ReleaseSRWLockShared(&g_code_lock);
+    ShaderInfo stored;
+    if (!code && !code_store_get(p->key, &code, &size, &stored)) {
+        LOG_W("gpu", "program %016llx: its code is gone, so it can't be translated with other inputs",
+              (unsigned long long)p->key);
+        return nullptr;
+    }
+    ShaderProgram* other = shader_program_get(code, size, info);
+    free(code);
+    return other;
+}
+
 bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
     if (!p || !out || !g_ready || !g_dxc_create || g_backend != BACKEND_DXIL)
         return false;

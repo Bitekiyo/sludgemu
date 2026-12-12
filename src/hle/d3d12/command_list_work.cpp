@@ -88,6 +88,11 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         s.bound = desktop;
     }
     list_flush_user_data(self, graphics);
+    // Quad sample mask variants read the draw's quad mask (two dwords) after the rest of the root arguments.
+    if (graphics && s.resolved_quad_mask) {
+        u32 quad[2] = {(u32)s.quad_sample_mask_x, (u32)(s.quad_sample_mask_x >> 32)};
+        self->desktop->SetGraphicsRoot32BitConstants((UINT)s.pipeline->root_signature->quad_parameter, 2, quad, 0);
+    }
     if (!self->table_unplaced)
         return true;
     if (graphics)
@@ -125,7 +130,7 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     // A sample mask from OMSetSampleMaskX makes a variant only where it differs from the pipeline's
     // in the samples the targets have.
     outputs.sample_mask_override = 0;
-    outputs.unused = 0;
+    outputs.quad_mask = 0;
     outputs.sample_mask = 0;
     u16 mask;
     if (graphics && s.has_sample_mask_x && s.pipeline &&
@@ -134,6 +139,11 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
         outputs.sample_mask_override = 1;
         outputs.sample_mask = mask;
     }
+    // Masks of their own for the pixels of each quad (dithered fades): the pixel program drops pixels.
+    if (graphics && s.has_sample_mask_x &&
+        console_quad_sample_mask_per_pixel(s.quad_sample_mask_x, outputs.sample_count) &&
+        console_pipeline_quad_mask_usable(s.pipeline))
+        outputs.quad_mask = 1;
     bool building = false;
     u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
     ID3D12PipelineState* desktop =
@@ -154,6 +164,8 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     s.resolved_pipeline[g] = s.pipeline;
     s.resolved_desktop[g] = desktop;
     s.resolved_signature[g] = signature;
+    if (graphics)
+        s.resolved_quad_mask = outputs.quad_mask != 0;
     return bind_pipeline(self, graphics, desktop, signature);
 }
 

@@ -254,6 +254,7 @@ struct IrTranslator {
     // Root-bound resources the program uses (root descriptors are t.root_used; user data is declared where
     // a read of it survives ir_optimize).
     bool uses_shadow;
+    bool uses_quad_mask; // reads the draw's quad sample mask (ShaderInfo::ps_quad_mask)
     u32 inline_samplers_used; // by index
 
     // Mesh shaders (translate_ir_mesh.cpp): each vertex output's element in desc->outputs (0xFF where the
@@ -498,6 +499,9 @@ void ti_end_guard(IrTranslator& x);
 
 // User data dword `slot` (the user SGPR image's dword, b0 space100).
 IrVal ti_user_data(IrTranslator& x, u32 slot);
+// The draw's sample mask for the pixel at integer position (`px`, `py`), from its 2x2 quad's masks
+// (ShaderInfo::ps_quad_mask): 16 bits, one per sample.
+IrVal ti_quad_sample_mask(IrTranslator& x, IrVal px, IrVal py);
 // The descriptor shadow's dword at console heap byte address `address` (shadow_at is applied here).
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address);
 // The descriptor shadow at shadow byte offset `offset` (no shadow_at): for the kind dword of a record.

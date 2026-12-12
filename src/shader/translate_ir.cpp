@@ -667,6 +667,16 @@ static DxilResource user_data_resource(const Translator& t) {
     return r;
 }
 
+static DxilResource quad_mask_resource() {
+    DxilResource r = {};
+    r.resource_class = DXIL_CLASS_CBV;
+    r.kind = DXIL_KIND_CBUFFER;
+    r.space = SHADER_QUAD_MASK_SPACE;
+    r.count = 1;
+    r.size = 16;
+    return r;
+}
+
 static DxilResource shadow_resource() {
     DxilResource r = {};
     r.resource_class = DXIL_CLASS_SRV;
@@ -714,6 +724,15 @@ IrVal ti_user_data(IrTranslator& x, u32 slot) {
     IrVal handle = binding_handle(x, user_data_resource(x.t));
     IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(slot / 4));
     return ir_extract(x.m, row, slot % 4);
+}
+
+IrVal ti_quad_sample_mask(IrTranslator& x, IrVal px, IrVal py) {
+    x.uses_quad_mask = true;
+    IrVal handle = binding_handle(x, quad_mask_resource());
+    IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(0));
+    // Pixels (0,0) and (1,0) of the quad are the first dword's halves, (0,1) and (1,1) the second's.
+    IrVal pair = x.sel(x.nonzero(x.band(py, x.k(1))), ir_extract(x.m, row, 1), ir_extract(x.m, row, 0));
+    return x.sel(x.nonzero(x.band(px, x.k(1))), x.lshri(pair, 16u), x.band(pair, x.k(0xFFFFu)));
 }
 
 IrVal ti_raw_load(IrTranslator& x, IrVal handle, IrVal offset, u32 mask) {
@@ -2296,6 +2315,8 @@ static bool describe(IrTranslator& x) {
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();
     }
+    if (x.uses_quad_mask)
+        d.resources[n++] = quad_mask_resource();
     if (t.out->uses_address_directory)
         d.resources[n++] = directory_resource(false);
     if (t.out->uses_miss_record)

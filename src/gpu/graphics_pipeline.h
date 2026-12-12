@@ -28,7 +28,9 @@ struct PipelineOutputs {
     // OMSetSampleMaskX replaces the pipeline's sample mask with `sample_mask`. Set only where the two
     // differ in the targets' samples, so the default (0) stays the pipeline's own mask.
     u8 sample_mask_override;
-    u8 unused; // 0: keys are compared byte by byte
+    // OMSetSampleMaskX gives the pixels of each 2x2 quad masks of their own: the pixel program is the one
+    // dropping pixels per the draw's quad mask (ShaderInfo::ps_quad_mask), given in root constants.
+    u8 quad_mask;
     u16 sample_mask;
 };
 

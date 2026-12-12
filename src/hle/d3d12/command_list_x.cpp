@@ -140,14 +140,11 @@ static void WINAPI list_rs_set_shading_rate_x(ConsoleCommandList* self,
 static void WINAPI list_om_set_sample_mask_x(ConsoleCommandList* self, UINT64 quad_mask) {
     bool uniform;
     u16 mask = console_quad_sample_mask(quad_mask, &uniform);
-    if (!uniform)
-        LOG_W_ONCE("d3d12",
-                   "sample mask 0x%016llx differs between the pixels of a quad, which desktop sample masks "
-                   "can't; every pixel keeps the samples any of them keeps",
-                   (unsigned long long)quad_mask);
     // It replaces the pipeline's mask until the next SetPipelineState; draws pick a pipeline variant
-    // where the two differ (see PipelineOutputs).
+    // where the two differ (see PipelineOutputs). Desktop sample masks are the same for every pixel: the
+    // union of the quad's masks, and where the pixels differ the pixel program drops the rest itself.
     self->state.sample_mask_x = mask;
+    self->state.quad_sample_mask_x = quad_mask;
     self->state.has_sample_mask_x = true;
     self->state.resolved_pipeline[0] = nullptr;
 }

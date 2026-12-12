@@ -75,6 +75,9 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
 // The program for `code` translated with `info`: an existing one, or a new one queued for building
 // (and for keeping in the code store, in the background, where the disk cache is in use). Programs live until shutdown. Returns nullptr only when out of memory.
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info);
+// The program of `p`'s code translated with `info` instead (shader_program_get), from its code while it
+// still has it, else from the code store. Nullptr (logged) if the code is in neither.
+ShaderProgram* shader_program_with_info(ShaderProgram* p, const ShaderInfo& info);
 // shader_program_get for a program read from the code store (the pipeline warm-up): its use isn't noted
 // in the store (an entry only the warm-up reads ages out), until a title creates it too.
 ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info);
