@@ -126,6 +126,26 @@ static void test_ring_space() {
     CHECK(s.count == RING_SPACE_MAX_USES);
     ring_space_reclaim(&s, ~0ull);
     CHECK(s.count == 1 && s.uses[s.first].submission == 0);
+
+    // Growth is sized by what is in use, not by the ring's size: at least in_use + bytes, grown
+    // to 2*in_use + bytes, the growth term capped by soft_cap but never below the floor.
+    ring_space_reset(&s, 8192);
+    CHECK(ring_space_take(&s, 1000, 16, &at) && at == 0);
+    CHECK(ring_space_in_use(&s) == 1000);
+    CHECK(ring_space_grown_size(&s, 500, 0) == 2500);    // not 2*8192: size alone would double
+    CHECK(ring_space_grown_size(&s, 500, 2000) == 2000); // growth term capped
+    CHECK(ring_space_grown_size(&s, 500, 1200) == 1500); // ...never below in_use + bytes
+    ring_space_submitted(&s, 1);
+    ring_space_reclaim(&s, 1); // in use back to 0: only the request itself is needed
+    CHECK(ring_space_in_use(&s) == 0);
+    CHECK(ring_space_grown_size(&s, 500, 0) == 500);
+
+    // In use ≈ size (the queue far behind): the same doubling as growing by size.
+    ring_space_reset(&s, 1024);
+    CHECK(ring_space_take(&s, 1000, 16, &at));
+    CHECK(ring_space_grown_size(&s, 100, 0) == 2100);    // 2*1000 + 100, above the old 2*1024
+    CHECK(ring_space_grown_size(&s, 100, 4096) == 2100); // cap above the growth term changes nothing
+    CHECK(ring_space_grown_size(&s, 5000, 4096) == 6000); // cap below in_use + bytes: floor wins
 }
 
 // A ring a burst grew gives the memory back at the next look once the work after needs far less, whether

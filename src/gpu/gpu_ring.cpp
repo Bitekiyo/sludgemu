@@ -155,13 +155,14 @@ bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     }
     // Waiting for the GPU to finish older regions could wait for work that waits for the caller's
     // thread to submit more: grow instead, to what is in flight and the request (they stay in the old
-    // buffer, so the new one holds them again once the work settles), at least doubling so a ring that
-    // keeps growing takes few steps. gpu_ring_trim gives back what a burst left unused.
-    u64 need = ALIGN_UP(ring_space_in_use(&r->space) + bytes, MiB(1));
-    u64 doubled = r->space.size * 2;
-    if (r->soft_cap && doubled > r->soft_cap)
-        doubled = r->soft_cap;
-    u64 size = doubled > need ? doubled : need;
+    // buffer, so the new one holds them again once the work settles). ring_space_grown_size bases
+    // the new size on what is in flight, not on the ring's current size: doubling the size would
+    // double twice the trim peak a burst left retained (or the slack a fragmented take failed in),
+    // on top of the old buffer still alive, retired, while the queue is behind. When in use ≈
+    // size it is that doubling, so a ring that keeps growing still takes few steps.
+    // gpu_ring_trim gives back what a burst left unused.
+    u64 size = ALIGN_UP(ring_space_grown_size(&r->space, bytes, r->soft_cap), MiB(1));
+
     if (size >= RING_LARGE_SIZE)
         LOG_W("gpu", "a GPU ring grows to %llu MiB: its queue is far behind", size >> 20);
     if (!create(r, size))

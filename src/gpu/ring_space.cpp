@@ -77,6 +77,15 @@ u64 ring_space_in_use(const RingSpace* s) {
     return s->head > tail ? s->head - tail : s->size - tail + s->head;
 }
 
+u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap) {
+    u64 in_use = ring_space_in_use(s);
+    u64 need = bytes > ~0ull - in_use ? ~0ull : in_use + bytes;
+    u64 grown = in_use > (~0ull - bytes) / 2 ? ~0ull : 2 * in_use + bytes;
+    if (soft_cap && grown > soft_cap)
+        grown = soft_cap;
+    return grown > need ? grown : need;
+}
+
 u64 ring_space_look(RingSpace* s, u64 least) {
     bool idle = s->takes == 0;
     u64 want = ALIGN_UP(s->peak * 2, MiB(1));

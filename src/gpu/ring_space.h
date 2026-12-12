@@ -47,6 +47,16 @@ void ring_space_submitted(RingSpace* s, u64 number);
 // at the end count too: the ring needed them).
 u64 ring_space_in_use(const RingSpace* s);
 
+// The size to grow the ring to when `bytes` don't fit: at least what is in use plus the request
+// (`in_use + bytes`, the floor the triggering allocation and the carried peak accounting need),
+// grown to twice the in-flight working set plus the request so a ring that keeps growing still
+// takes geometric steps. `soft_cap` (0: none) caps the growth term only, never the floor.
+// Basing growth on what is in use, not on the ring's current size, keeps a take that fails on
+// fragmentation (or right after trim retained twice the peak) from allocating twice an
+// already-inflated size while the old buffer is still alive, retired. When in use ≈ size (the
+// queue far behind) this is the same doubling as growing by size. Saturates at ~0.
+u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap);
+
 // A ring grows instead of waiting for the GPU, so a burst of work leaves it far larger than the work
 // after needs, and its memory counts against the system's commit for as long as it lives. Its owner
 // looks now and then, after ring_space_reclaim: this returns the size to recreate the ring at when the
