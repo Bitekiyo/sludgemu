@@ -239,8 +239,14 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done);
 bool warm_log_append(u64 id, WarmOutcome outcome);
 void warm_log_close();
 // Loads the failures from `folder`\warmed.log read-only (no-op if warm_log_open already opened it),
-// so runs with --no-warm-pipelines can still query warm_log_is_bad.
+// so runs with --no-warm-pipelines can still query warm_log_is_bad. When it can hold warmed.log
+// exclusively (no warmer running), it also removes the warm.*.list files ended runs left behind.
 void warm_log_load_bad(const wchar_t* folder, u64 fingerprint);
+// Removes the warm.*.list files of `folder` (trailing backslash, as from shader_cache_folder) left by
+// runs that ended while warming. The caller must hold warmed.log against other warmers (warm_log_open
+// succeeded, or an equivalent exclusive hold): then no warmer — and so no helper, which lives only
+// under its warmer — is running, and every such list is stale by construction.
+void warm_lists_remove_stale(const wchar_t* folder);
 // Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation.
 bool warm_log_is_bad(u64 id);
 // Marks `id` as WARM_OUTCOME_BAD in memory immediately and appends it to `folder`\warmed.log

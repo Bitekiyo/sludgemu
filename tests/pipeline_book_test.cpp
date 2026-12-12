@@ -778,6 +778,18 @@ static void test_recipe_files() {
     RemoveDirectoryW(root);
 }
 
+static bool touch_file(const wchar_t* path) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    CloseHandle(f);
+    return true;
+}
+
+static bool file_exists(const wchar_t* path) {
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
 static void test_warm_log_bad_query() {
     wchar_t temp[MAX_PATH], folder[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
@@ -836,6 +848,23 @@ static void test_warm_log_bad_query() {
 
     warm_log_load_bad(folder, fp);
     CHECK(warm_log_is_bad(cold_bad_id));
+    warm_log_close();
+
+    // A list an ended run left behind: untouched while a warmer owns the log, removed by a no-warm
+    // load that can hold the log exclusively (the ended run is then the only possible author).
+    wchar_t stale[MAX_PATH];
+    _snwprintf(stale, MAX_PATH, L"%swarm.111.list", folder);
+    stale[MAX_PATH - 1] = 0;
+    CHECK(touch_file(stale));
+    WarmSet held = {};
+    CHECK(warm_log_open(folder, fp, &held));
+    warm_log_load_bad(folder, fp); // no-op while this process owns the log: nothing removed
+    CHECK(file_exists(stale));
+    warm_log_close();
+    held.ids.release();
+    warm_log_load_bad(folder, fp);
+    CHECK(!file_exists(stale));
+    CHECK(warm_log_is_bad(cold_bad_id)); // the load itself still works
     warm_log_close();
 
     remove_folder(folder);

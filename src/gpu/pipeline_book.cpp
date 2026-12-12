@@ -1079,6 +1079,22 @@ void warm_log_close() {
     ReleaseSRWLockExclusive(&g_book.file_lock);
 }
 
+void warm_lists_remove_stale(const wchar_t* folder) {
+    wchar_t pattern[MAX_PATH], path[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH, L"%swarm.*.list", folder);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        _snwprintf(path, MAX_PATH, L"%s%s", folder, fd.cFileName);
+        path[MAX_PATH - 1] = 0;
+        DeleteFileW(path);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
 void warm_log_load_bad(const wchar_t* folder, u64 fingerprint) {
     if (!folder || !folder[0])
         return;
@@ -1090,6 +1106,16 @@ void warm_log_load_bad(const wchar_t* folder, u64 fingerprint) {
     wchar_t path[MAX_PATH];
     _snwprintf(path, MAX_PATH, L"%s%s", folder, WARM_FILE);
     path[MAX_PATH - 1] = 0;
+    // An exclusive hold proves no warmer is running: warm_log_open needs GENERIC_WRITE against our
+    // FILE_SHARE_READ, so it would fail while we hold this, and any warmer already running would have
+    // made this open fail. Under the hold, every warm.*.list is one an ended run left behind.
+    // OPEN_EXISTING: without a warmed.log no warmer ever ran here, so there is nothing to prove.
+    HANDLE hold = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hold != INVALID_HANDLE_VALUE) {
+        warm_lists_remove_stale(folder);
+        CloseHandle(hold);
+    }
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE)

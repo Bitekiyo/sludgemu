@@ -272,23 +272,6 @@ static bool on_tick(void* context) {
 
 // --- the warm-up -------------------------------------------------------------------------------------
 
-// Removes the lists of runs that ended while warming (only the warm log's owner warms: none is in use).
-static void remove_stale_lists(const wchar_t* folder) {
-    wchar_t pattern[MAX_PATH], path[MAX_PATH];
-    _snwprintf(pattern, MAX_PATH, L"%swarm.*.list", folder);
-    pattern[MAX_PATH - 1] = 0;
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW(pattern, &fd);
-    if (find == INVALID_HANDLE_VALUE)
-        return;
-    do {
-        _snwprintf(path, MAX_PATH, L"%s%s", folder, fd.cFileName);
-        path[MAX_PATH - 1] = 0;
-        DeleteFileW(path);
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
-}
-
 // A program the warm-up asked for: built from the code store, or nullptr when it couldn't be.
 struct WarmProgram {
     u64 key;
@@ -931,7 +914,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         LOG_I("gpu", "pipeline warm-up: skipped (another sludgemu uses this shader cache)");
         return;
     }
-    remove_stale_lists(shader_cache_folder());
+    warm_lists_remove_stale(shader_cache_folder());
 
     Warmup w = {};
     w.display_name = display_name && display_name[0] ? display_name : L"sludgemu";
